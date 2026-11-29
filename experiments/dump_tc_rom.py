@@ -29,6 +29,15 @@
 #
 #  Send back the .bin, .words AND .log files.
 #
+#  --system-rom dumps the system (boot) PROM at 0xbfc00000 instead, as
+#  whole 32-bit words, into an image for "boot": { "rom": "FILE" }.  On
+#  the 5000/240 and /260 this is the only ROM in slot 3 (the KN03 system
+#  board):  its built-in SCSI and Ethernet have no option ROMs of their
+#  own, the PROM drives them.  It is 256 KB, which takes about 30
+#  minutes at 9600 bps, and it resumes from the .log like a slot dump:
+#
+#	python3 dump_tc_rom.py --port /dev/ttyUSB0 --system-rom -o kn03.bin
+#
 #  If no option ROM header is found (some boards, e.g. the PXG family
 #  PMAG-DA/EA/FA, may not have one where it is expected), the script
 #  still dumps something:  it reads the header area at each of the usual
@@ -76,6 +85,8 @@ ROM_OFFSETS = [0x3c0000, 0x0c0000, 0x000000, 0x1c0000, 0x380000,
 	0x240000, 0x280000, 0x2c0000, 0x300000, 0x340000]
 
 PATTERN = [0x55, 0x00, 0xaa, 0xff]
+SYSTEM_ROM = 0xbfc00000		#  the boot PROM, on all of them
+SYSTEM_ROM_SIZE = 0x40000	#  256 KB on the KN02-BA, KN03 and KN05
 CHUNK = 0x400		#  ROM bytes per e command (4 KB of address space)
 #  A line of e -x output.  It has to start the line, or the echo of the
 #  e -x command itself would look like one:
@@ -292,6 +303,59 @@ def default_size(hdr):
 	return max(hdr["size"] * 8192, 65536)
 
 
+def dump_system_rom(con, log, read, words, args, logname):
+	"""Dumps (or, from a log, converts) the system PROM, and writes it
+	as little-endian words, as it is in memory."""
+	rom = SYSTEM_ROM
+	size = args.size or SYSTEM_ROM_SIZE
+	size &= ~3
+	print("system PROM at 0x%08x, %d KB" % (rom, size // 1024))
+	if con is not None:
+		con.command("setenv more 0")
+		t0 = time.time()
+		step = 4 * CHUNK
+		for i in range(0, size, step):
+			n = min(step, size - i)
+			read(rom + i, rom + i + n - 4)
+			sys.stdout.write("\r%6d / %d bytes, %d s"
+			    % (i + n, size, time.time() - t0))
+			sys.stdout.flush()
+		print()
+		#  Read the start again, as a check that nothing was
+		#  garbled:
+		again = examine(con, log, rom, rom + 0x3c)
+		for a, w in again.items():
+			if words.get(a) != w:
+				print("WARNING: 0x%08x read as 0x%08x and then"
+				    " 0x%08x" % (a, words.get(a), w))
+
+	image = bytearray(size)
+	missing = []
+	for i in range(0, size, 4):
+		a = rom + i
+		if a in words:
+			image[i:i + 4] = words[a].to_bytes(4, "little")
+		else:
+			missing.append(a)
+	if missing:
+		print("WARNING: %d of %d words are missing (the first is at"
+		    " 0x%08x); they are written as 0" % (len(missing),
+		    size // 4, missing[0]))
+	#  The reset vector is normally a j to somewhere in the PROM:
+	first = words.get(rom)
+	if first is not None and (first >> 26) != 2:
+		print("NOTE: the first word, 0x%08x, is not a j instruction;"
+		    " is this really the PROM?" % first)
+	with open(args.output, "wb") as f:
+		f.write(image)
+	print("wrote %s (%d bytes); use it with \"boot\": {"
+	    " \"prom_emulation\": false, \"rom\": \"%s\" }"
+	    % (args.output, size, os.path.basename(args.output)))
+	if missing:
+		print("(send %s too)" % logname)
+	return 0 if not missing else 2
+
+
 def main():
 	ap = argparse.ArgumentParser(description=__doc__ or
 	    "Dumps a DECstation TURBOchannel option ROM over the console.")
@@ -305,6 +369,9 @@ def main():
 	ap.add_argument("--slot", type=int,
 	    help="the slot (default: 5 on a 5000/200; on the others, the"
 	    " one option that cnfg lists)")
+	ap.add_argument("--system-rom", action="store_true",
+	    help="dump the system PROM at 0xbfc00000 instead of a slot's"
+	    " option ROM")
 	ap.add_argument("--offset", type=lambda x: int(x, 0),
 	    help="offset of the ROM in the slot (default: search)")
 	ap.add_argument("--size", type=lambda x: int(x, 0),
@@ -331,11 +398,44 @@ def main():
 				ap.error("--slot is needed (cnfg lists %s)"
 				    % (", ".join("%d: %s" % (n, listed[n])
 				    for n in options) or "no options"))
+		cpu = listed.get(args.slot, "")
+		if args.slot not in bases and any(cpu.startswith(m)
+		    for m in MACHINES[machine][1]):
+			ap.error("slot %d is the system board (%s), which has"
+			    " no option ROM:  its built-in devices are driven"
+			    " by the system PROM, which --system-rom dumps"
+			    % (args.slot, cpu))
 		if args.slot not in bases:
 			ap.error("a %s has no slot %d (it has %s)" % (name,
 			    args.slot, ", ".join(str(n) for n in
 			    sorted(bases))))
 		return bases[args.slot]
+
+	if args.print_commands and args.system_rom:
+		size = (args.size or SYSTEM_ROM_SIZE) & ~3
+		print("""\
+At the >> prompt, type these.  First, note what printenv says "more"
+is, so that it can be set back at the end:
+
+    printenv
+    cnfg
+    setenv more 0
+
+Start capturing the console output to a file now, and dump the PROM
+(%d KB; at 9600 bps this takes about %d minutes):
+
+    e -x 0x%08x:0x%08x
+
+Stop capturing, set more back to what printenv said (normally 24):
+
+    setenv more 24
+
+and convert the capture with:
+
+    python3 dump_tc_rom.py --from-log LOG --system-rom -o prom.bin
+""" % (size // 1024, size // 4 * 22 // 960 // 60 + 1, SYSTEM_ROM,
+		    SYSTEM_ROM + size - 4))
+		return 0
 
 	if args.print_commands:
 		machine = args.machine or "kn02"
@@ -451,6 +551,9 @@ and convert the capture with:
 			log.write(cnfg)
 			print(cnfg.strip())
 
+		if args.system_rom:
+			return dump_system_rom(con, log, read, words, args,
+			    logname)
 		detected, listed = machine_from_cnfg(cnfg)
 		machine = args.machine or detected
 		if machine is None:
