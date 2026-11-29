@@ -1440,48 +1440,19 @@ static int fpu_op(struct cpu *cpu, struct mips_coproc *cp, int op, int fmt,
 		if (float_value[0].nan || float_value[1].nan)
 			unordered = 1;
 
-		switch (cond) {
-		case 2:	/*  Equal  */
-			return (float_value[0].f == float_value[1].f);
-		case 4:	/*  Ordered or Less than  */
-			return (float_value[0].f < float_value[1].f)
-			    || !unordered;
-		case 5:	/*  Unordered or Less than  */
-			return (float_value[0].f < float_value[1].f)
-			    || unordered;
-		case 6:	/*  Ordered or Less than or Equal  */
-			return (float_value[0].f <= float_value[1].f)
-			    || !unordered;
-		case 7:	/*  Unordered or Less than or Equal  */
-			return (float_value[0].f <= float_value[1].f)
-			    || unordered;
-		case 12:/*  Less than  */
-			return (float_value[0].f < float_value[1].f);
-		case 14:/*  Less than or equal  */
-			return (float_value[0].f <= float_value[1].f);
+		/*
+		 *  The condition's bits choose what makes it true: bit 0
+		 *  unordered (one of the values is not a number), bit 1
+		 *  equal, bit 2 less than.  (Bit 3, "signaling", makes an
+		 *  unordered compare an invalid operation; the result is the
+		 *  same.)  Values that are unordered are neither equal nor
+		 *  less.
+		 */
+		if (unordered)
+			return cond & 1;
 
-		/*  The following are not commonly used, so I'll move these out
-		    of the if-0 on a case-by-case basis.  */
-#if 0
-case 0:	return 0;					/*  False  */
-case 1:	return 0;					/*  Unordered  */
-case 3:	return (float_value[0].f == float_value[1].f);
-			/*  Unordered or Equal  */
-case 8:	return 0;				/*  Signaling false  */
-case 9:	return 0;	/*  Not Greater than or Less than or Equal  */
-case 10:return (float_value[0].f == float_value[1].f);	/*  Signaling Equal  */
-case 11:return (float_value[0].f == float_value[1].f);	/*  Not Greater
-		than or Less than  */
-case 13:return !(float_value[0].f >= float_value[1].f);	/*  Not greater
-		than or equal */
-case 15:return !(float_value[0].f > float_value[1].f);	/*  Not greater than  */
-#endif
-
-		default:
-			fatal_error_cpu(cpu, SUBSYS_CPU, "cpu", "fpu_op(): unimplemented condition "
-			    "code %i. see cpu_mips_coproc.c", cond);
-		}
-		break;
+		return ((cond & 2) && float_value[0].f == float_value[1].f) ||
+		    ((cond & 4) && float_value[0].f < float_value[1].f);
 	default:
 		fatal_error_cpu(cpu, SUBSYS_CPU, "cpu", "fpu_op(): unimplemented op %i", op);
 	}

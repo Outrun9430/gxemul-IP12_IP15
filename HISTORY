@@ -6066,3 +6066,7 @@ Changelog for GXemul:
 		  fail).
 		SCSI: SEND DIAGNOSTIC, WRITE BUFFER and READ BUFFER (a host's
 		  test of the path to the drive).
+		MIPS FPU: all 16 conditions of the compare instructions. The
+		  "unordered" ones stopped the emulation (IRIX's "insect"
+		  demo), and "ordered or less than (or equal)" was true for
+		  all ordered values.
