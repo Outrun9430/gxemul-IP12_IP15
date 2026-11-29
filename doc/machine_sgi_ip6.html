@@ -71,14 +71,14 @@ Emulated hardware:
 	<li>Two SCN2681 DUARTs: two serial ports, the keyboard and the
 		mouse.
 	<li>GR1 graphics board, 1280x1024, with 24 bitplanes, overlay and
-		window ID planes, and the hardware cursor. The board's HQ1
-		processor runs the microcode that the PROM and IRIX load
-		into it.
+		window ID planes, the Z-buffer, and the hardware cursor. The
+		board's HQ1 processor runs the microcode that the PROM and
+		IRIX load into it.
 </ul>
 
-<p>Not emulated: the Z-buffer and the turbo option of the graphics board
-(the board tells IRIX that it has neither), antialiased lines and zoom,
-the VME bus, and audio. There is no PROM emulation for this
+<p>Not emulated: the turbo option of the graphics board (the board tells
+IRIX that it has none), antialiased lines and zoom, the VME bus, and
+audio. There is no PROM emulation for this
 machine: it needs an image of its PROM.
 
 <p>This page has instructions for:
@@ -138,6 +138,7 @@ addresses start with 08:00:69):
 	             CPU board: IP6
 	         System option: Floating Point Processor
 	         System option: Bit-Plane Expansion
+	         System option: Z-Buffer
 	             SCSI Disk: dksc(0,1)
 </pre>
 
@@ -158,7 +159,9 @@ always stops at the menu: type <b>1</b> and Enter to start the system.
 
 <p>IRIX 4.0.5 installs from an image of its CD-ROM, and runs multi-user
 with networking, the X server with the graphical login, the 4Dwm window
-manager, and IRIS GL programs that need no Z-buffer.
+manager, and IRIS GL programs (the demos in <tt>/usr/demos/bin</tt>, such
+as <tt>flight_8bit</tt>, <tt>buttonfly</tt>, <tt>newave</tt> and
+<tt>powerflip</tt>).
 
 <p>This PROM boots from disks only, so the CD-ROM image is given to the
 machine as a second (read-only) disk, with SCSI ID 6. Create an empty
@@ -250,7 +253,6 @@ and wait for the PROM's "Okay to power off the system now."
 
 <p>Known problems:
 <ul>
-	<li>IRIS GL programs that need a Z-buffer do not work.
 	<li>IRIX sometimes logs "ec0: died and restarted" (the network
 		goes on after that).
 	<li>IRIX's date is one day ahead after February 2000 (its leap

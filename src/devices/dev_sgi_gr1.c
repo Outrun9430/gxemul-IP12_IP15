@@ -76,9 +76,10 @@
  *	o)  Pixel type 1 is RGB with 4 bits of each component for each of
  *	    two buffers (the GL's RGB mode with double buffer), and the
  *	    raster engine can dither it.
+ *	o)  The Z buffer: see re2_depth().  A shaded span stays on its
+ *	    line, whatever the Y step register has.
  *
- *  TODO: Z buffer (the board says that it has none), antialiased lines,
- *  zoom, the turbo option.
+ *  TODO: antialiased lines, zoom, the turbo option.
  */
 
 #include <stdio.h>
@@ -339,8 +340,8 @@ struct re2 {
 	int		nopup;
 	unsigned int	pupdata;
 	uint32_t	pat;
-	int32_t		dz, dr, dg, db;
-	int64_t		z;
+	int32_t		dr, dg, db;
+	int64_t		z, dz;		/*  (24 bits, and 14 of fraction)  */
 	uint32_t	r, g, b;
 	int32_t		dx, dy;
 	unsigned int	numpix;
@@ -1157,6 +1158,56 @@ static inline uint32_t re2_color(const struct re2 *re)
 }
 
 
+/*
+ *  The Z buffer's test of a pixel that is drawn into the frame buffer.
+ *  This is how IRIX's GL uses it (there is no description of it):
+ *
+ *	o)  Bit 3 of the depth function register enables the test; bits
+ *	    0-2 are the function, with the GL's numbers (1 less, 2 equal,
+ *	    4 greater, and their sums).
+ *
+ *	o)  The window ID then has 3 bits, and the lowest of the 4 window
+ *	    ID bitplanes tells that a pixel's Z is cleared.  The GL clears
+ *	    the Z buffer of a window by setting that bit, and each pixel
+ *	    that it draws clears it.  A pixel with the bit set passes any
+ *	    test.
+ *
+ *	o)  Bit 8 of the aux mask enables the write of the Z value.
+ *
+ *  Returns 1 if the pixel is to be drawn.
+ */
+static inline int re2_depth(struct re2 *re, int x, int y)
+{
+	uint32_t *zp, z;
+	int32_t zo, zn;
+	unsigned int fn = re->reg[RE_DEPTHFN];
+	int pass;
+
+	if (!(fn & 8) || !(re->reg[RE_ZBOPTION] & 1) ||
+	    re->reg[RE_RWMODE] != RE_RWMODE_FB)
+		return 1;
+
+	zp = &re->zram[y * GR1_XSIZE + x];
+
+	/*  (Z values are 24 bits with a sign; the GL's default range is
+	    all of it.)  */
+	z = (re->z >> 14) & 0xffffff;
+	zo = (int32_t) (*zp << 8) >> 8;
+	zn = (int32_t) (z << 8) >> 8;
+
+	if (re->vram[y * GR1_XSIZE + x] & 0x10000000)
+		pass = 1;
+	else
+		pass = (zn < zo && (fn & 1)) || (zn == zo && (fn & 2)) ||
+		    (zn > zo && (fn & 4));
+
+	if (pass && (re->reg[RE_AUXMASK] & 0x100))
+		*zp = z;
+
+	return pass;
+}
+
+
 /*  A span or a line: one pixel a step, along dx and dy.  */
 static void re2_draw_span(struct sgi_gr1_data *d, int line)
 {
@@ -1181,7 +1232,8 @@ static void re2_draw_span(struct sgi_gr1_data *d, int line)
 		}
 
 		if (draw && re2_pattern(re, x, n) &&
-		    re2_wid(re, re->vram[y * GR1_XSIZE + x], line))
+		    re2_wid(re, re->vram[y * GR1_XSIZE + x], line) &&
+		    re2_depth(re, x, y))
 			re2_put(d, x, y, aux | re2_color_at(re, x, y), mask);
 
 		re2_increment(re);
@@ -1220,7 +1272,8 @@ static void re2_draw_flat_span(struct sgi_gr1_data *d, int block)
 
 			if (x >= re->clip_x0 && x <= re->clip_x1 &&
 			    re2_pattern(re, x, i) &&
-			    re2_wid(re, re->vram[y * GR1_XSIZE + x], 0))
+			    re2_wid(re, re->vram[y * GR1_XSIZE + x], 0) &&
+			    (block || re2_depth(re, x, y)))
 				re2_put(d, x, y, aux | (dither?
 				    re2_color_at(re, x, y) : color), mask);
 		}
@@ -1345,8 +1398,8 @@ static void re2_execute(struct sgi_gr1_data *d)
 	re->nopup = reg[RE_NOPUP];
 	re->pupdata = reg[RE_PUPDATA];
 	re->pat = (reg[RE_PATH] << 16) | reg[RE_PATL];
-	re->dz = (int32_t) (((int64_t) ((uint64_t) reg[RE_DZI] << 40) >> 26) |
-	    reg[RE_DZF]);
+	re->dz = ((int64_t) ((uint64_t) reg[RE_DZI] << 40) >> 26) |
+	    reg[RE_DZF];
 	re->dr = (int32_t) (reg[RE_DR] << 8) >> 8;
 	re->dg = (int32_t) (reg[RE_DG] << 12) >> 12;
 	re->db = (int32_t) (reg[RE_DB] << 12) >> 12;
@@ -1365,7 +1418,8 @@ static void re2_execute(struct sgi_gr1_data *d)
 	    "numpix %i dx 0x%x dy 0x%x color 0x%06x rwmode %i upac %i "
 	    "pixmask 0x%06x auxmask 0x%03x func %i xyfrac %x haddr %x "
 	    "pat %08x/%i/%i stip %04x/%i/%i/%i wid %i/%x/%x aux %x/%x "
-	    "pixtype %i rgb %i dith %i readbuf %i fbopt %i depthfn %x",
+	    "pixtype %i rgb %i dith %i readbuf %i fbopt %i depthfn %x "
+	    "zbopt %x z %06x dz %06x.%04x",
 	    re->ir, re->x >> 14,
 	    re->y >> 14, re->numpix, re->dx, re->dy, re2_color(re),
 	    reg[RE_RWMODE], reg[RE_UPACMODE], reg[RE_PIXMASK],
@@ -1376,10 +1430,15 @@ static void re2_execute(struct sgi_gr1_data *d)
 	    reg[RE_WIDDATA], reg[RE_UAUXDATA], reg[RE_PUPDATA],
 	    reg[RE_PIXTYPE], reg[RE_ENABRGB], reg[RE_ENABDITH],
 	    reg[RE_READBUF],
-	    reg[RE_FBOPTION], reg[RE_DEPTHFN]);
+	    reg[RE_FBOPTION], reg[RE_DEPTHFN], reg[RE_ZBOPTION], reg[RE_Z],
+	    reg[RE_DZI], reg[RE_DZF]);
 
 	switch (re->ir) {
 	case RE_IR_SHADED:
+		/*  A span is on one line (the Y step register has what
+		    the last line left in it: the GL's shaded polygons
+		    come with any value there).  */
+		re->dy = 0;
 		re2_draw_span(d, 0);
 		break;
 	case RE_IR_FLAT:
@@ -1693,8 +1752,14 @@ static void ge5_run(struct sgi_gr1_data *d, int max_instrs)
 
 			switch (ge->source) {
 			case 0:	/*  the raster engine  */
-				if (ge->reptr == 0x20 && !re->drq)
-					return;
+				/*
+				 *  (The raster engine has its data at once
+				 *  here, so there is no wait for it.  The
+				 *  microcode also reads the data register
+				 *  when no read is going on: its context
+				 *  save does, when the process was stopped
+				 *  while it wrote pixels.)
+				 */
 				ge->bus = re2_reg_read(d, ge->reptr);
 				break;
 			case 1:	/*  the FIFO  */
@@ -2124,11 +2189,11 @@ static void gr1_reset(struct sgi_gr1_data *d)
 	d->msb = 0;
 
 	/*  The options (these status bits are active low): a large
-	    monitor, the bitplane option (24 bitplanes, of 1M video RAMs);
-	    no turbo option and no Z buffer:  */
+	    monitor, the bitplane option (24 bitplanes, of 1M video RAMs),
+	    and the Z buffer; no turbo option:  */
 	d->dr[0] = DR0_GRF1EN | DR0_SMALLMON0;
 	d->dr[1] = DR1_TURBO;
-	d->dr[2] = DR2_ZBUF;
+	d->dr[2] = 0;
 	d->dr[3] = 0;
 	d->dr[4] = DR4_MEGOPT;
 

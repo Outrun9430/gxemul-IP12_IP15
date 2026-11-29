@@ -6076,3 +6076,9 @@ Changelog for GXemul:
 		  of "flight" were huge triangles). Pixel type 1: RGB with 4
 		  bits of each component for each of two buffers, with
 		  dither ("buttonfly" had wrong colours while it moved).
+		SGI GR1: the Z-buffer option (the raster engine's depth test,
+		  with the cleared flag in the lowest window ID bitplane, as
+		  IRIX's GL uses it): "newave", "curve" and "powerflip" run. A
+		  shaded span stays on its line. A read of the raster engine's
+		  data register does not wait when no read is going on (the
+		  microcode's context save hung there).
