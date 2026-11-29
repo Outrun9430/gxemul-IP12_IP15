@@ -534,8 +534,13 @@ static void le_tx(struct net *net, struct le_data *d)
 			return;
 		if ((tx_descr[2] & 0xf000) != 0xf000)
 			return;
-		/*  (The DEC 3000 console's loopback test uses 8 bytes.)  */
-		if (buflen < (d->mode & LE_MODE_LOOP? 1 : 12) ||
+		/*
+		 *  (The DEC 3000 console's loopback test uses 8 bytes.  A
+		 *  buffer that goes on with a packet can have any length:
+		 *  IRIX 4's driver sends the last 8 bytes of some packets
+		 *  in a buffer of their own.)
+		 */
+		if (buflen < (stp && !(d->mode & LE_MODE_LOOP)? 12 : 1) ||
 		    buflen > 1900) {
 			debugmsg(d->subsys, "tx", VERBOSITY_WARNING, "buflen = %i", buflen);
 			return;

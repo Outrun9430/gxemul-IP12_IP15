@@ -6082,3 +6082,8 @@ Changelog for GXemul:
 		  shaded span stays on its line. A read of the raster engine's
 		  data register does not wait when no read is going on (the
 		  microcode's context save hung there).
+		LANCE: a transmit buffer that goes on with a packet (no STP)
+		  can be shorter than 12 bytes. IRIX 4's driver sends the last
+		  8 bytes of some packets in a buffer of their own; the LANCE
+		  stopped there, and after 2 seconds IRIX said "ec0: died and
+		  restarted".
