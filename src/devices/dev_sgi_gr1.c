@@ -67,9 +67,18 @@
  *	    Contexts of graphics processes are saved and loaded that way.
  *	o)  The raster engine's block write fills 4 lines; its X is 12
  *	    bits; lines have a stipple (X draws text with it).
+ *	o)  The FPU's "C bus" operand (of the multiplier and of the ALU) is
+ *	    the result of the instruction 3 before, not the word that was
+ *	    loaded last.  IRIX's GL normalizes the edges of the polygons
+ *	    that it culls by their facing with it (a Newton iteration for
+ *	    1/sqrt, which otherwise does not converge: hills in "flight"
+ *	    came out as huge triangles).
+ *	o)  Pixel type 1 is RGB with 4 bits of each component for each of
+ *	    two buffers (the GL's RGB mode with double buffer), and the
+ *	    raster engine can dither it.
  *
  *  TODO: Z buffer (the board says that it has none), antialiased lines,
- *  dithering, zoom, the turbo option.
+ *  zoom, the turbo option.
  */
 
 #include <stdio.h>
@@ -192,7 +201,7 @@ struct wtl3132 {
 
 	uint64_t	c_port;
 	uint32_t	x_port;
-	uint32_t	x_in;
+	uint32_t	c_in;		/*  the C bus, as an operand  */
 	uint32_t	x_out;
 	uint32_t	x_stored;	/*  what an fstore puts on the X port  */
 	int		x_valid;	/*  ... during this cycle only  */
@@ -775,7 +784,6 @@ static void wtl3132_stage1(struct wtl3132 *w, uint64_t code)
 	switch (W_IOCT(code)) {
 	case 1:	/*  floadrc  */
 		w->f[W_DADD(code)] = w->x_port;
-		w->x_in = w->x_port;
 		break;
 	case 2:	/*  fstore  */
 		if ((w->mode & WMODE_OBP) && !w->c_bus_cwen &&
@@ -807,8 +815,17 @@ static void wtl3132_stage1(struct wtl3132 *w, uint64_t code)
 			break;
 		}
 
+	/*
+	 *  The C bus as an operand (of the multiplier, or of the ALU) is
+	 *  what the C bus has now: the result of the instruction 3 before
+	 *  this one, or the word that this instruction loads with floadrc
+	 *  (which goes to its register over the C bus).  IRIX's microcode
+	 *  adds up products with it, and its square root code needs it.
+	 */
+	w->c_in = W_IOCT(code) == 1? w->x_port : w->c_bus_data;
+
 	w->ma_in = a_bus;
-	w->mb_in = W_MBIN(code)? w->x_in : b_bus;
+	w->mb_in = W_MBIN(code)? w->c_in : b_bus;
 
 	w->aa_in[0] = a_bus;
 	w->ab_in[0] = b_bus;
@@ -820,7 +837,7 @@ static void wtl3132_stage2(struct wtl3132 *w, uint64_t code)
 	w->aa_in[1] = (W_F(code) & 4)? w->m_out : w->aa_in[0];
 
 	switch (W_ABIN(code)) {
-	case 0:	w->ab_in[1] = w->x_in; break;
+	case 0:	w->ab_in[1] = w->c_in; break;
 	case 1:	w->ab_in[1] = w->ab_in[0]; break;
 	case 2:	w->ab_in[1] = w->t2; break;
 	case 3:	w->ab_in[1] = w->t1; break;
@@ -1080,25 +1097,63 @@ static void re2_aux(const struct re2 *re, uint32_t *aux, uint32_t *mask)
 /*
  *  A pixel's 24 bits, by the pixel type.  Double buffered pixels have the
  *  color twice, once for each buffer (the pixel mask then selects the
- *  buffer that is written): type 2 is a 12-bit color index in bits 0-11
- *  and 12-23 (IRIX's GL draws with it), and type 3 is taken to be RGB with
- *  4 bits in each half of the 3 bytes.
+ *  buffer that is written):
+ *
+ *	1	RGB with 4 bits of each component, in both halves of the
+ *		3 bytes (IRIX's GL: RGB mode with double buffer)
+ *	2	a 12-bit color index, in bits 0-11 and 12-23 (IRIX's GL:
+ *		color map mode with double buffer)
+ *
+ *  (Type 3 is taken to be as type 1.)
  */
 static inline uint32_t re2_pixel(const struct re2 *re, uint32_t c)
 {
 	switch (re->reg[RE_PIXTYPE]) {
 	case 2:	c &= 0xfff;
 		return c | (c << 12);
+	case 1:
 	case 3:	return (c & 0xf0f0f0) | ((c >> 4) & 0x0f0f0f);
 	}
 
 	return c & 0xffffff;
 }
 
+/*
+ *  The color of a drawn pixel.  With 4 bits for a component, the raster
+ *  engine can dither: the 4 bits that are lost choose, with the pixel's
+ *  place in a 4x4 matrix, between this level and the next one.  (The real
+ *  matrix is not known; this is the usual ordered one.)
+ */
+static inline uint32_t re2_color_at(const struct re2 *re, int x, int y)
+{
+	static const uint8_t dither[4][4] = {
+		{  0,  8,  2, 10 },
+		{ 12,  4, 14,  6 },
+		{  3, 11,  1,  9 },
+		{ 15,  7, 13,  5 } };
+	uint32_t c[3], t;
+	int i;
+
+	c[0] = (re->r >> 11) & 0xff;
+	c[1] = (re->g >> 11) & 0xff;
+	c[2] = (re->b >> 11) & 0xff;
+
+	if ((re->reg[RE_PIXTYPE] & 1) && re->reg[RE_ENABDITH]) {
+		t = dither[y & 3][x & 3];
+		for (i = 0; i < 3; i++) {
+			uint32_t level = c[i] >> 4;
+			if ((c[i] & 15) > t && level < 15)
+				level ++;
+			c[i] = level << 4;
+		}
+	}
+
+	return re2_pixel(re, c[0] | (c[1] << 8) | (c[2] << 16));
+}
+
 static inline uint32_t re2_color(const struct re2 *re)
 {
-	return re2_pixel(re, (re->r >> 11) | ((re->g >> 11) << 8) |
-	    ((re->b >> 11) << 16));
+	return re2_color_at(re, 0, 0);
 }
 
 
@@ -1127,8 +1182,7 @@ static void re2_draw_span(struct sgi_gr1_data *d, int line)
 
 		if (draw && re2_pattern(re, x, n) &&
 		    re2_wid(re, re->vram[y * GR1_XSIZE + x], line))
-			re2_put(d, x, y, aux | (re2_color(re) & 0xffffff),
-			    mask);
+			re2_put(d, x, y, aux | re2_color_at(re, x, y), mask);
 
 		re2_increment(re);
 	}
@@ -1145,8 +1199,9 @@ static void re2_draw_span(struct sgi_gr1_data *d, int line)
 static void re2_draw_flat_span(struct sgi_gr1_data *d, int block)
 {
 	struct re2 *re = &d->re;
-	uint32_t aux, mask, color = re2_color(re) & 0xffffff;
+	uint32_t aux, mask, color = re2_color(re);
 	int x0 = re->x >> 14, y0 = re->y >> 14, y1 = y0, y;
+	int dither = (re->reg[RE_PIXTYPE] & 1) && re->reg[RE_ENABDITH];
 	unsigned int i;
 
 	re2_aux(re, &aux, &mask);
@@ -1166,7 +1221,8 @@ static void re2_draw_flat_span(struct sgi_gr1_data *d, int block)
 			if (x >= re->clip_x0 && x <= re->clip_x1 &&
 			    re2_pattern(re, x, i) &&
 			    re2_wid(re, re->vram[y * GR1_XSIZE + x], 0))
-				re2_put(d, x, y, aux | color, mask);
+				re2_put(d, x, y, aux | (dither?
+				    re2_color_at(re, x, y) : color), mask);
 		}
 	}
 }
@@ -1309,7 +1365,7 @@ static void re2_execute(struct sgi_gr1_data *d)
 	    "numpix %i dx 0x%x dy 0x%x color 0x%06x rwmode %i upac %i "
 	    "pixmask 0x%06x auxmask 0x%03x func %i xyfrac %x haddr %x "
 	    "pat %08x/%i/%i stip %04x/%i/%i/%i wid %i/%x/%x aux %x/%x "
-	    "pixtype %i rgb %i readbuf %i fbopt %i depthfn %x",
+	    "pixtype %i rgb %i dith %i readbuf %i fbopt %i depthfn %x",
 	    re->ir, re->x >> 14,
 	    re->y >> 14, re->numpix, re->dx, re->dy, re2_color(re),
 	    reg[RE_RWMODE], reg[RE_UPACMODE], reg[RE_PIXMASK],
@@ -1318,7 +1374,8 @@ static void re2_execute(struct sgi_gr1_data *d)
 	    reg[RE_ENABSTIP], reg[RE_REPSTIP], reg[RE_STIPCOUNT],
 	    reg[RE_ENABWID], reg[RE_CURWID],
 	    reg[RE_WIDDATA], reg[RE_UAUXDATA], reg[RE_PUPDATA],
-	    reg[RE_PIXTYPE], reg[RE_ENABRGB], reg[RE_READBUF],
+	    reg[RE_PIXTYPE], reg[RE_ENABRGB], reg[RE_ENABDITH],
+	    reg[RE_READBUF],
 	    reg[RE_FBOPTION], reg[RE_DEPTHFN]);
 
 	switch (re->ir) {

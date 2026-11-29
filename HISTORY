@@ -6070,3 +6070,9 @@ Changelog for GXemul:
 		  "unordered" ones stopped the emulation (IRIX's "insect"
 		  demo), and "ordered or less than (or equal)" was true for
 		  all ordered values.
+		SGI GR1: the WTL3132's C bus operand is the result of the
+		  instruction 3 before (IRIX's GL normalizes the edges of the
+		  polygons that it culls by their facing with it: the hills
+		  of "flight" were huge triangles). Pixel type 1: RGB with 4
+		  bits of each component for each of two buffers, with
+		  dither ("buttonfly" had wrong colours while it moved).
