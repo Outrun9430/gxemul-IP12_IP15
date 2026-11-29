@@ -241,6 +241,8 @@ static void diskimage__switch_tape(struct diskimage *d)
 #define	SENSE_FLAG_ILI		0x20
 
 /*  Additional sense codes:  */
+#define	SCSI_BUFFER_SIZE		65536	/*  WRITE and READ BUFFER  */
+
 #define	ASC_WRITE_ERROR			0x0c
 #define	ASC_INVALID_COMMAND		0x20
 #define	ASC_LBA_OUT_OF_RANGE		0x21
@@ -1831,6 +1833,63 @@ xferp->data_in[4] = 0x2c - 4;	/*  Additional length  */
 		/*  int result = */  diskimage__internal_access(d, 1, ofs, xferp->data_out, size);
 
 		/*  TODO: how about return code?  */
+
+		diskimage__return_default_status_and_message(xferp);
+		break;
+
+	case SCSICMD_SEND_DIAGNOSTIC:
+		/*  The drive's self-test finds nothing wrong.  (The
+		    parameter list of other tests is not taken.)  */
+		debugmsg(scsi_subsys, "scsi", VERBOSITY_DEBUG,
+		    "id=%i: SEND_DIAGNOSTIC\n", id);
+		diskimage__return_default_status_and_message(xferp);
+		break;
+
+	case SCSICMD_WRITE_BUFFER:
+	case SCSICMD_READ_BUFFER:
+		/*
+		 *  The drive's data buffer, which a host writes and reads
+		 *  back to test the path to the drive (the SGI PROMs' "DMA
+		 *  test").  Mode 0 (combined header and data): a header of
+		 *  4 bytes, with the buffer's capacity in READ BUFFER, and
+		 *  then the data.
+		 */
+		size = ((size_t) xferp->cmd[6] << 16) + (xferp->cmd[7] << 8) +
+		    xferp->cmd[8];
+		if ((xferp->cmd[1] & 7) != 0 || size > SCSI_BUFFER_SIZE + 4) {
+			check_condition(d, xferp, SENSE_KEY_ILLEGAL_REQUEST,
+			    ASC_INVALID_FIELD_IN_CDB);
+			break;
+		}
+		if (d->scsi_buffer == NULL) {
+			CHECK_ALLOCATION(d->scsi_buffer = (unsigned char *)
+			    malloc(SCSI_BUFFER_SIZE));
+			memset(d->scsi_buffer, 0, SCSI_BUFFER_SIZE);
+		}
+
+		if (xferp->cmd[0] == SCSICMD_WRITE_BUFFER) {
+			if (size > 0 && xferp->data_out_offset != size) {
+				xferp->data_out_len = size;
+				return 2;
+			}
+			if (size > 4)
+				memcpy(d->scsi_buffer, xferp->data_out + 4,
+				    size - 4);
+			debugmsg(scsi_subsys, "scsi", VERBOSITY_DEBUG,
+			    "id=%i: WRITE_BUFFER, %i bytes\n", id, (int) size);
+		} else if (size > 0) {
+			scsi_transfer_allocbuf(&xferp->data_in_len,
+			    &xferp->data_in, size, 1);
+			if (size >= 4) {
+				xferp->data_in[1] = SCSI_BUFFER_SIZE >> 16;
+				xferp->data_in[2] = (SCSI_BUFFER_SIZE >> 8) & 255;
+				xferp->data_in[3] = SCSI_BUFFER_SIZE & 255;
+				memcpy(xferp->data_in + 4, d->scsi_buffer,
+				    size - 4);
+			}
+			debugmsg(scsi_subsys, "scsi", VERBOSITY_DEBUG,
+			    "id=%i: READ_BUFFER, %i bytes\n", id, (int) size);
+		}
 
 		diskimage__return_default_status_and_message(xferp);
 		break;

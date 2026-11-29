@@ -1717,6 +1717,105 @@ void mips_cpu_interrupt_deassert(struct interrupt *interrupt)
 
 
 /*
+ *  mips_cpu_set_r3000_cache_sizes():
+ *
+ *  Gives an R2000/R3000 the primary caches of its board (they are chips
+ *  outside the CPU, so a CPU type has no fixed sizes).  The sizes are in
+ *  bytes, and powers of two.
+ */
+void mips_cpu_set_r3000_cache_sizes(struct cpu *cpu, int icache_size,
+	int dcache_size)
+{
+	int i, j;
+
+	for (i=CACHE_DATA; i<=CACHE_INSTRUCTION; i++) {
+		int size = i == CACHE_DATA? dcache_size : icache_size;
+		int n_lines = size / cpu->cd.mips.cache_linesize[i];
+		struct r3000_cache_line *rp;
+
+		for (j = 0; (1 << j) < size; j++)
+			;
+		if (i == CACHE_DATA)
+			cpu->cd.mips.cache_pdcache = j;
+		else
+			cpu->cd.mips.cache_picache = j;
+
+		cpu->cd.mips.cache_size[i] = size;
+		cpu->cd.mips.cache_mask[i] = size - 1;
+
+		free(cpu->cd.mips.cache[i]);
+		CHECK_ALLOCATION(cpu->cd.mips.cache[i] = (unsigned char *)
+		    malloc(size));
+		memset(cpu->cd.mips.cache[i], 0, size);
+
+		free(cpu->cd.mips.cache_tags[i]);
+		CHECK_ALLOCATION(cpu->cd.mips.cache_tags[i] =
+		    malloc(n_lines * sizeof(struct r3000_cache_line)));
+		rp = (struct r3000_cache_line *) cpu->cd.mips.cache_tags[i];
+		for (j = 0; j < n_lines; j++) {
+			rp[j].tag_paddr = 0;
+			rp[j].tag_valid = 0;
+		}
+	}
+
+	/*  A board with real cache sizes also gets the model of stale
+	    words in the data cache (see memory_r3000_stale()):  */
+	if (cpu->cd.mips.r3000_stale == NULL) {
+		struct r3000_stale *st;
+		int n = dcache_size / 4;
+
+		CHECK_ALLOCATION(st = (struct r3000_stale *)
+		    malloc(sizeof(*st)));
+		memset(st, 0, sizeof(*st));
+		st->n_lines = n;
+		st->n_pages = cpu->machine->physical_ram_in_mb << 8;
+		CHECK_ALLOCATION(st->valid = (uint8_t *) calloc(n, 1));
+		CHECK_ALLOCATION(st->paddr = (uint32_t *)
+		    calloc(n, sizeof(uint32_t)));
+		CHECK_ALLOCATION(st->value = (uint32_t *)
+		    calloc(n, sizeof(uint32_t)));
+		CHECK_ALLOCATION(st->when = (int64_t *)
+		    calloc(n, sizeof(int64_t)));
+		CHECK_ALLOCATION(st->page_cached = (uint8_t *)
+		    calloc(st->n_pages, 1));
+		CHECK_ALLOCATION(st->page_stale = (uint16_t *)
+		    calloc(st->n_pages, sizeof(uint16_t)));
+		cpu->cd.mips.r3000_stale = st;
+	}
+}
+
+
+/*
+ *  mips_cpu_reset():
+ *
+ *  A hardware reset: the CPU starts at the reset vector in kernel mode,
+ *  with interrupts disabled and the bootstrap exception vectors.  Call it
+ *  between instructions (from a device's tick function), not from a
+ *  device access.
+ */
+void mips_cpu_reset(struct cpu *cpu)
+{
+	uint64_t *reg = cpu->cd.mips.coproc[0]->reg;
+
+	reg[COP0_STATUS] = (int32_t)
+	    (((uint32_t)0x3 << STATUS_CU_SHIFT) | STATUS_BEV);
+	reg[COP0_CAUSE] &= CAUSE_IP_MASK;
+	cpu->delay_slot = NOT_DELAYED;
+	cpu->pc = (int32_t)0xbfc00000;
+
+	/*  Forget every translation: the reset leaves kernel mode with
+	    the cache not isolated.  */
+	cpu->invalidate_translation_caches(cpu, 0, INVALIDATE_ALL);
+	cpu_create_or_reset_tc(cpu);
+
+	if (cpu->is_32bit)
+		mips32_pc_to_pointers(cpu);
+	else
+		mips_pc_to_pointers(cpu);
+}
+
+
+/*
  *  mips_cpu_exception():
  *
  *  Cause an exception in a CPU.  This sets a couple of coprocessor 0

@@ -578,7 +578,32 @@ void coproc_register_read(struct cpu *cpu,
 	int unimpl = 1;
 
 	if (cp->coproc_nr==0 && reg_nr==COP0_INDEX)	unimpl = 0;
-	if (cp->coproc_nr==0 && reg_nr==COP0_RANDOM)	unimpl = 0;
+	if (cp->coproc_nr==0 && reg_nr==COP0_RANDOM) {
+		unimpl = 0;
+		if (cpu->cd.mips.cpu_type.exc_model == EXC3K) {
+			/*
+			 *  The R2000/R3000's Random register counts down
+			 *  from 63 to 8 at every clock cycle.  Firmware
+			 *  (the SGI Personal IRIS PROM) reads it twice to
+			 *  time the CPU, so it goes down by the number of
+			 *  instructions since the last read when that is
+			 *  known (straight-line code), and by one
+			 *  otherwise.
+			 */
+			int64_t n = ((int64_t) cpu->pc -
+			    (int64_t) cpu->cd.mips.random_read_pc) / 4;
+			int index = (cp->reg[COP0_RANDOM] &
+			    R2K3K_RANDOM_MASK) >> R2K3K_RANDOM_SHIFT;
+
+			if (n <= 0 || n > 1024)
+				n = 1;
+			if (index < 8 || index > 63)
+				index = 63;
+			index = 8 + (((index - 8 - n) % 56) + 56) % 56;
+			cp->reg[COP0_RANDOM] = index << R2K3K_RANDOM_SHIFT;
+			cpu->cd.mips.random_read_pc = cpu->pc;
+		}
+	}
 	if (cp->coproc_nr==0 && reg_nr==COP0_ENTRYLO0)	unimpl = 0;
 	if (cp->coproc_nr==0 && reg_nr==COP0_ENTRYLO1)	unimpl = 0;
 	if (cp->coproc_nr==0 && reg_nr==COP0_CONTEXT)	unimpl = 0;

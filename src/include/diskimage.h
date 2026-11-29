@@ -81,6 +81,10 @@ struct diskimage {
 
 	int64_t		nr_of_logical_blocks;		// in logical blocks
 
+	/*  The buffer of the SCSI WRITE BUFFER and READ BUFFER commands
+	    (a host's test of the data path), allocated when first used:  */
+	unsigned char	*scsi_buffer;
+
 	/*  SCSI INQUIRY strings, NULL = the machine's usual ones:  */
 	char		*inq_vendor;	/*  up to 8 characters  */
 	char		*inq_product;	/*  up to 16  */
@@ -223,6 +227,9 @@ extern unsigned long diskimage_media_generation;
 #define	SCSICMD_MODE_SENSE10		0x5a
 
 #define	SCSICMD_SYNCHRONIZE_CACHE	0x35
+#define	SCSICMD_SEND_DIAGNOSTIC		0x1d
+#define	SCSICMD_WRITE_BUFFER		0x3b
+#define	SCSICMD_READ_BUFFER		0x3c
 
 /*  SCSI block device commands:  */
 #define	SCSIBLOCKCMD_READ_CAPACITY	0x25

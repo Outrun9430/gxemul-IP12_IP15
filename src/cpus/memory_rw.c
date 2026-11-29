@@ -76,6 +76,9 @@ int MEMORY_RW(struct cpu *cpu, struct memory *mem, uint64_t vaddr,
 	int ok = 2;
 	uint64_t paddr;
 	int cache, no_exceptions, offset;
+#ifdef MEM_MIPS
+	int r3000_mapflags = 0;
+#endif
 	unsigned char *memblock;
 	int dyntrans_device_danger = 0;
 
@@ -406,10 +409,18 @@ not just the device in question.
 
 	switch (cpu->cd.mips.cpu_type.mmu_model) {
 	case MMU3K:
-		/*  if not uncached addess  (TODO: generalize this)  */
+		/*
+		 *  If not an uncached address (TODO: generalize this).
+		 *  While the cache is isolated, though, no load or store
+		 *  reaches memory, not through kseg1 either: the SGI
+		 *  Personal IRIS PROM flushes the data cache for buffers
+		 *  that it addresses through kseg1.
+		 */
 		if (!(misc_flags & PHYSICAL) && cache != CACHE_NONE &&
-		    !((vaddr & 0xffffffffULL) >= 0xa0000000ULL &&
-		      (vaddr & 0xffffffffULL) <= 0xbfffffffULL)) {
+		    (!((vaddr & 0xffffffffULL) >= 0xa0000000ULL &&
+		      (vaddr & 0xffffffffULL) <= 0xbfffffffULL) ||
+		     cpu->cd.mips.coproc[0]->reg[COP0_STATUS] &
+		     MIPS1_ISOL_CACHES)) {
 			if (memory_cache_R3000(cpu, cache, paddr,
 			    writeflag, len, data))
 				goto do_return_ok;
@@ -500,6 +511,17 @@ not just the device in question.
 	}
 
 
+#ifdef MEM_MIPS
+	/*  Words of an R2000/R3000's data cache that differ from memory:  */
+	if (cpu->cd.mips.r3000_stale != NULL && !(misc_flags & PHYSICAL)
+	    && !no_exceptions && cache != CACHE_NONE
+	    && !(cpu->cd.mips.coproc[0]->reg[COP0_STATUS] & MIPS1_ISOL_CACHES)
+	    && memory_r3000_stale(cpu, vaddr, paddr,
+	    cache == CACHE_DATA? writeflag : MEM_READ,
+	    cache == CACHE_DATA? len : 99, data, &r3000_mapflags))
+		goto do_return_ok;
+#endif
+
 	/*
 	 *  Uncached access:
 	 *
@@ -526,6 +548,7 @@ not just the device in question.
 	    /*  Ugly hack for R2000/R3000 caches:  */
 	    && (cpu->cd.mips.cpu_type.mmu_model != MMU3K ||
             !(cpu->cd.mips.coproc[0]->reg[COP0_STATUS] & MIPS1_ISOL_CACHES))
+	    && !(r3000_mapflags & R3000_STALE_NO_MAP)
 #endif
 #ifdef MEM_M88K
 	    && (cpu->cd.m88k.cr[M88K_CR_PSR] & M88K_PSR_MODE)
@@ -536,7 +559,11 @@ not just the device in question.
 		cpu->update_translation_table(cpu, vaddr & ~offset_mask,
 		    memblock, (misc_flags & MEMORY_USER_ACCESS) |
 		    (cache == CACHE_INSTRUCTION?
-			(writeflag == MEM_WRITE? 1 : 0) : ok - 1),
+			(writeflag == MEM_WRITE? 1 : 0) :
+#ifdef MEM_MIPS
+			(r3000_mapflags & R3000_STALE_READONLY)? 0 :
+#endif
+			ok - 1),
 		    paddr & ~offset_mask);
 
 	/*

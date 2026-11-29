@@ -43,6 +43,7 @@
 #include "device.h"
 #include "devices.h"
 #include "diskimage.h"
+#include "interrupt.h"
 #include "machine.h"
 #include "memory.h"
 #include "misc.h"
@@ -100,6 +101,40 @@ MACHINE_SETUP(sgi)
 	CHECK_ALLOCATION(eaddr_string = (char *) malloc(ETHERNET_STRING_MAXLEN));
 
 	switch (machine->machine_subtype) {
+
+	case 6:
+		/*
+		 *  Personal IRIS 4D/20: an R2000A at 12.5 MHz with an
+		 *  R2010A FPU, and up to 4 banks of 4 SIMMs.  The CPU
+		 *  board's devices are in dev_sgi_ip6.c.  It runs its real
+		 *  PROM; there is no PROM emulation for it.
+		 */
+		strlcat(machineName, " (Personal IRIS 4D/20)",
+		    MACHINE_NAME_MAXBUF);
+
+		if (machine->prom_emulation)
+			fatal_error(SUBSYS_MACHINE, "sgi", "The Personal "
+			    "IRIS has no PROM emulation: give it a ROM "
+			    "image.");
+
+		if (machine->emulated_hz == 0)
+			machine->emulated_hz = 12500000;
+
+		/*  16 KB instruction cache, 8 KB data cache:  */
+		mips_cpu_set_r3000_cache_sizes(cpu, 16384, 8192);
+
+		snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i]",
+		    machine->path, machine->bootstrap_cpu);
+		machine->main_console_handle = dev_sgi_ip6_init(machine,
+		    mem, tmpstr, 1);
+
+		/*  The FPU's interrupt is the CPU's interrupt 3:  */
+		interrupt_disconnect(&cpu->cd.mips.irq_fpu, 0);
+		snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i].5",
+		    machine->path, machine->bootstrap_cpu);
+		INTERRUPT_CONNECT(tmpstr, cpu->cd.mips.irq_fpu);
+
+		return;
 
 	case 10:
 		strlcat(machineName, " (4D/25)", MACHINE_NAME_MAXBUF);
@@ -663,6 +698,10 @@ MACHINE_DEFAULT_RAM(sgi)
 	// as 128 to simplify comparison between the real machine and the
 	// emulator.
 	machine->physical_ram_in_mb = 128;
+
+	/*  The Personal IRIS has banks of 4 or 16 MB:  */
+	if (machine->machine_subtype == 6)
+		machine->physical_ram_in_mb = 16;
 }
 
 
@@ -674,6 +713,9 @@ MACHINE_REGISTER(sgi)
 
 	machine_entry_add_alias(me, "silicon graphics");
 	machine_entry_add_alias(me, "sgi");
+
+	machine_entry_add_subtype(me, "IP6", 6,
+	    "ip6", "4d20", "personal iris", NULL);
 
 	machine_entry_add_subtype(me, "IP12", 12, "ip12", NULL);
 

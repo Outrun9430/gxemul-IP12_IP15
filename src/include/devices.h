@@ -450,6 +450,10 @@ struct le_data *dev_le_ext_init(struct machine *machine,
 	const char *irq_path, unsigned char **sram, const uint8_t **rom);
 uint16_t dev_le_reg_access(struct cpu *cpu, struct le_data *d, int rap,
 	int writeflag, uint16_t value);
+typedef void (*le_mem_access_t)(void *extra, uint32_t addr,
+	unsigned char *buf, size_t len, int writeflag);
+struct le_data *dev_le_mem_init(struct machine *machine,
+	const char *irq_path, le_mem_access_t mem_access, void *mem_extra);
 
 /*  dev_de422.c:  */
 void dev_de422_init(struct machine *machine, struct memory *mem,
@@ -584,6 +588,62 @@ int dev_sgi_de_access(struct cpu *cpu, struct memory *mem,
 	int writeflag, void *);
 void dev_sgi_de_status_init(struct memory *mem, uint64_t baseaddr, struct sgi_re_data *);
 
+
+/*  dev_dp8573.c:  */
+struct dp8573_data;
+struct dp8573_data *dev_dp8573_init(struct machine *machine, int has_page1,
+	int year_base, const char *nvram_file, long nvram_offset);
+uint8_t dev_dp8573_read(struct dp8573_data *d, int reg);
+void dev_dp8573_write(struct dp8573_data *d, int reg, uint8_t idata);
+
+/*  dev_scn2681.c:  */
+struct scn2681_data;
+struct scn2681_data *dev_scn2681_init(struct machine *machine,
+	const char *irq_path, const char *name_a, int in_use_a,
+	const char *name_b, int in_use_b);
+uint8_t dev_scn2681_read(struct scn2681_data *d, int reg);
+void dev_scn2681_write(struct scn2681_data *d, int reg, uint8_t idata);
+void dev_scn2681_set_input(struct scn2681_data *d, uint8_t ip);
+int dev_scn2681_console_handle(struct scn2681_data *d, int channel);
+void dev_scn2681_connect(struct scn2681_data *d, int channel,
+	void (*tx)(void *extra, uint8_t ch), void *extra);
+int dev_scn2681_receive(struct scn2681_data *d, int channel, uint8_t ch);
+
+/*  dev_sgi_gr1.c:  */
+struct sgi_gr1_data;
+struct sgi_gr1_data *dev_sgi_gr1_init(struct machine *machine,
+	struct memory *mem, const char *irq_ge, const char *irq_fifo);
+uint32_t dev_sgi_gr1_read(struct cpu *cpu, struct sgi_gr1_data *d,
+	uint32_t offset, uint32_t mask);
+void dev_sgi_gr1_write(struct cpu *cpu, struct sgi_gr1_data *d,
+	uint32_t offset, uint32_t idata, uint32_t mask);
+void dev_sgi_gr1_reset_line(struct sgi_gr1_data *d, int level);
+int dev_sgi_gr1_tick(struct cpu *cpu, struct sgi_gr1_data *d);
+int dev_sgi_gr1_dma_write(struct sgi_gr1_data *d, uint32_t word);
+int dev_sgi_gr1_dma_read(struct sgi_gr1_data *d, uint32_t *word);
+
+/*  dev_sgi_kbd.c:  */
+struct sgi_kbd_data;
+struct sgi_kbd_data *dev_sgi_kbd_init(struct machine *machine,
+	struct scn2681_data *duart);
+int dev_sgi_kbd_console_handle(struct sgi_kbd_data *d);
+
+/*  dev_wd33c93.c:  */
+struct wd33c93_data;
+typedef void (*wd33c93_dma_t)(void *extra, struct cpu *cpu,
+	unsigned char *buf, size_t len, int to_memory);
+struct wd33c93_data *dev_wd33c93_init(struct machine *machine,
+	const char *irq_path, int chip, wd33c93_dma_t dma, void *dma_extra);
+uint8_t dev_wd33c93_aux_r(struct wd33c93_data *d);
+void dev_wd33c93_addr_w(struct wd33c93_data *d, uint8_t idata);
+uint8_t dev_wd33c93_reg_r(struct cpu *cpu, struct wd33c93_data *d);
+void dev_wd33c93_reg_w(struct cpu *cpu, struct wd33c93_data *d,
+	uint8_t idata);
+void dev_wd33c93_reset_line(struct wd33c93_data *d, int asserted);
+
+/*  dev_sgi_ip6.c:  */
+int dev_sgi_ip6_init(struct machine *machine, struct memory *mem,
+	const char *cpu_path, int console_in_use);
 
 /*  dev_sgi_ip20.c:  */
 #define	DEV_SGI_IP20_LENGTH		0x40

@@ -6043,3 +6043,26 @@ Changelog for GXemul:
 		  26 bits, so bits 27:26 of the old PC stayed, and a jump from
 		  one 64 MB part of a 256 MB region to another went wrong (IRIX
 		  4.0.5's X server calls from 0x05c00000 into 0x00400000).
+		SGI Personal IRIS 4D/20 (machine sgi, model ip6): a new machine
+		  that runs its real PROM (4D1-3.1; no PROM emulation), which
+		  passes its power-on tests, and IRIX 4.0.5, which installs
+		  from an image of its CD-ROM and runs multi-user with
+		  networking. With the display on, it has a GR1 graphics board
+		  (the HQ1 runs the microcode that the PROM and IRIX load, with
+		  the WTL3132, the RE2 raster engine, XMAP2s, cursors and
+		  DACs), an SGI keyboard and a mouse: the X server, the
+		  graphical login, 4Dwm, WorkSpace and IRIS GL programs that
+		  need no Z-buffer work. New devices: sgi_ip6 (the CPU board),
+		  sgi_gr1, sgi_kbd, scn2681, wd33c93, dp8573. See
+		  doc/machine_sgi_ip6.html.
+		MIPS R2000/R3000: a board sets the sizes of its caches; while
+		  the caches are isolated, no load or store reaches memory
+		  (not through kseg1 either); the Random register counts down
+		  between reads; BC0F and BC0T (the write buffer is empty); a
+		  model of stale words in the data cache, for boards that ask
+		  for it (the Personal IRIS PROM's data cache test).
+		LANCE: in loopback mode, the receiver takes no frames from the
+		  network (they made the Personal IRIS PROM's loopback test
+		  fail).
+		SCSI: SEND DIAGNOSTIC, WRITE BUFFER and READ BUFFER (a host's
+		  test of the path to the drive).

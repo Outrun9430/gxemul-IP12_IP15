@@ -1,0 +1,266 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+  <title>GXemul: SGI Personal IRIS 4D/20 emulation</title>
+  <meta name="robots" content="noarchive,nofollow,noindex">
+</head>
+<body style="font-family : sans-serif;">
+
+<!-- 10 lines header.  -->
+
+<h1>GXemul: SGI Personal IRIS 4D/20 emulation</h1>
+<p>
+
+<a href="./">Back to the index.</a>
+
+<!--
+
+Copyright (C) 2026  Anders Gavare and contributors.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. The name of the author may not be used to endorse or promote products
+   derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+-->
+
+
+
+
+<p>
+<a href="20261129-irix405-ip6-login.png"><img src="20261129-irix405-ip6-login_small.png"></a>
+<a href="20261129-irix405-ip6-desktop.png"><img src="20261129-irix405-ip6-desktop_small.png"></a>
+
+<p>The <a href="http://en.wikipedia.org/wiki/SGI_IRIS_4D">SGI Personal
+IRIS 4D/20</a> (CPU board IP6, 1988) is emulated well enough to run its
+real PROM, and to install and run IRIX 4.0.5 with its window system. The
+machine type is <tt>sgi</tt>, and the model is <tt>ip6</tt> (also
+<tt>4d20</tt>).
+
+<p>
+Emulated hardware:
+<ul>
+	<li>MIPS R2000A CPU with R2010A FPU, 16 KB instruction cache and
+		8 KB data cache.
+	<li>16 MB of RAM, with the board's parity logic. (Other sizes
+		were not tested.)
+	<li>The IP6 CPU board: local interrupts, the 8254 timers, the
+		DP8573 clock, and the serial EEPROM with the PROM's variables
+		(kept in the machine's NVRAM file).
+	<li>WD33C93 SCSI controller, with disks.
+	<li>AMD 7990 (LANCE) Ethernet.
+	<li>Two SCN2681 DUARTs: two serial ports, the keyboard and the
+		mouse.
+	<li>GR1 graphics board, 1280x1024, with 24 bitplanes, overlay and
+		window ID planes, and the hardware cursor. The board's HQ1
+		processor runs the microcode that the PROM and IRIX load
+		into it.
+</ul>
+
+<p>Not emulated: the Z-buffer and the turbo option of the graphics board
+(the board tells IRIX that it has neither), antialiased lines, dithering
+and zoom, the VME bus, and audio. There is no PROM emulation for this
+machine: it needs an image of its PROM.
+
+<p>This page has instructions for:
+
+<ul>
+	<li><a href="#prom">The PROM, and a configuration file</a>
+	<li><a href="#irix4">IRIX 4.0.5</a>
+</ul>
+
+
+
+
+<p><br>
+<a name="prom"></a>
+<h3>The PROM, and a configuration file:</h3>
+
+<p>You need a dump of the PROM of a Personal IRIS 4D/20 or 4D/25 (256 KB,
+big-endian; version 4D1-3.1 Rev C was tested). GXemul does not come
+with one. A <a href="configfiles.html#config">machine.json</a> for the
+machine:
+
+<pre>
+{
+  "gxemul": 1,
+  "name": "Personal IRIS 4D/20",
+  "machine": { "type": "sgi", "model": "ip6", "memory_mb": 16 },
+  "boot": { "prom_emulation": false, "rom": "ip6prom.bin", "nvram": "nvram.bin" },
+  "drives": [ { "file": "irix.img", "kind": "disk", "id": 1 } ],
+  "display": { "enabled": true }
+}
+</pre>
+
+<p>The graphics board, the keyboard and the mouse are there when the
+display is enabled. Then the console is the graphics board (the PROM's
+<tt>console=g</tt>, its default), and the two serial ports are at TCP
+ports of the host, which GXemul shows when it starts
+(<tt>telnet localhost 4000</tt>). Without the display, the machine has no
+graphics board, and the console is serial port 1, in the terminal that
+GXemul runs in; set <tt>console</tt> to <tt>d</tt> in the PROM's monitor
+then (<tt>setenv console d</tt>).
+
+<p>The first time, the NVRAM file is empty, and so the machine has no
+Ethernet address. The PROM then says that its Ethernet loopback test has
+failed. Press a key, choose <b>5</b> (Enter Command Monitor) in the
+System Maintenance Menu, and give the machine an address (SGI's
+addresses start with 08:00:69):
+
+<pre>
+	Command Monitor.  Type "exit" to return to the menu.
+	&gt;&gt; <b>eaddr 08:00:69:12:34:56</b>
+
+	Ethernet address is ---- 08:00:69:12:34:56
+	&gt;&gt; <b>hinv</b>
+	           Memory size: 20 Mbytes
+	Instruction cache size: 16 Kbytes
+	       Data cache size:  8 Kbytes
+	             CPU board: IP6
+	         System option: Floating Point Processor
+	         System option: Bit-Plane Expansion
+	             SCSI Disk: dksc(0,1)
+</pre>
+
+<p>After that, all of the PROM's power-on tests pass. (The PROM reports
+20 MB of memory for 16.)
+
+<p>With the graphics console and a system on the disk, the PROM starts
+the system by itself after its tests; press Esc when it says so to get
+the System Maintenance Menu instead. With a serial console, this PROM
+always stops at the menu: type <b>1</b> and Enter to start the system.
+
+
+
+
+<p><br>
+<a name="irix4"></a>
+<h3>IRIX 4.0.5:</h3>
+
+<p>IRIX 4.0.5 installs from an image of its CD-ROM, and runs multi-user
+with networking, the X server with the graphical login, the 4Dwm window
+manager, and IRIS GL programs that need no Z-buffer.
+
+<p>This PROM boots from disks only, so the CD-ROM image is given to the
+machine as a second (read-only) disk, with SCSI ID 6. Create an empty
+disk image of 1000 MB, and add both to the configuration file above:
+
+<pre>
+	<b>dd if=/dev/zero of=irix.img bs=1024k count=0 seek=1000</b>
+
+  "drives": [ { "file": "irix.img", "kind": "disk", "id": 1 },
+              { "file": "irix405.img", "kind": "disk", "id": 6, "readonly": true } ],
+</pre>
+
+<p>Install with the display enabled: IRIX's installer chooses the software
+for the hardware that it finds, and installs the window system only when
+the graphics board is there.
+
+<p>
+<ol>
+  <li>Start the machine, and enter the PROM's command monitor (press Esc
+	at "Starting up the system...", if the PROM tries to boot, and then
+	<b>5</b>). Start <tt>fx</tt> from the CD-ROM image, to partition and
+	label the disk:<pre>
+	&gt;&gt; <b>dksc(0,6,8)sash.IP6 dksc(0,6,7)stand/fx.IP6 -x</b>
+	fx version 4.0.5 IP6, Jun  5, 1992
+	fx: "device-name" = (dksc) <b>(Enter)</b>
+	fx: ctlr# = (0) <b>(Enter)</b>
+	fx: drive# = (1) <b>(Enter)</b>
+	fx&gt; <b>r</b>
+	fx/repartition&gt; <b>ro</b>
+	... Continue? <b>y</b>
+	fx/repartition&gt; <b>..</b>
+	fx&gt; <b>l</b>
+	fx/label&gt; <b>sy</b>
+	fx/label&gt; <b>..</b>
+	fx&gt; <b>exit</b>
+</pre>
+  <p>
+  <li><tt>exit</tt> goes back to the System Maintenance Menu. Choose
+	<b>5</b> again, and start the installer's miniroot from the CD-ROM
+	image:<pre>
+	&gt;&gt; <b>setenv tapedevice dksc(0,6,8)</b>
+	&gt;&gt; <b>dksc(0,6,8)sash.IP6 -m</b>
+</pre>
+	It copies the miniroot to the disk's swap partition and starts
+	it. Answer <b>yes</b> to both questions (it makes the root and the
+	<tt>/usr</tt> file systems).
+  <p>
+  <li>The installer, <tt>inst</tt>, looks for a tape. Mount the
+	distribution from a shell instead, and install it:<pre>
+	Inst&gt; <b>sh</b>
+	# <b>mkdir /mnt; mount /dev/dsk/dks0d6s7 /mnt; exit</b>
+	Inst&gt; <b>from /mnt/dist</b>
+	Inst&gt; <b>go</b>
+</pre>
+	This takes a few minutes. Then leave the installer, and let it
+	restart the machine:<pre>
+	Inst&gt; <b>quit</b>
+	Ready to restart the system.  Restart? [y, n] <b>y</b>
+</pre>
+  <p>
+  <li>The PROM now starts IRIX from the disk, and the login window comes
+	up. Log in as <tt>root</tt> (there is no password). <b>Shell</b> in
+	the Tools toolchest opens a terminal window; the toolchests' menus
+	are open while the mouse button is down.
+</ol>
+
+<p>To use the network with GXemul's <a href="networking.html">simulated
+gateway</a> (10.0.0.254, also a name server), give the machine the address
+10.0.0.1 and a default route:
+
+<pre>
+	# <b>sed 's/^192.0.2.1/10.0.0.1/' /etc/hosts &gt; /tmp/hosts; cp /tmp/hosts /etc/hosts</b>
+	# <b>echo nameserver 10.0.0.254 &gt; /usr/etc/resolv.conf</b>
+	# <b>echo 'case $1 in start) /usr/etc/route add default 10.0.0.254 1 ;; esac' &gt; /etc/init.d/network.local</b>
+	# <b>chmod 755 /etc/init.d/network.local</b>
+	# <b>ln -s /etc/init.d/network.local /etc/rc2.d/S31network</b>
+	# <b>reboot</b>
+</pre>
+
+<p>(A new system is called <tt>IRIS</tt>, and has the placeholder address
+192.0.2.1 in <tt>/etc/hosts</tt>.) To log in from the host, add a
+<a href="networking.html">port forward</a> to the machine's configuration
+file, e.g. <tt>"network": { "nat": { "forwards": [
+"tcp:127.0.0.1:2323-:23" ] } }</tt> for telnet.
+
+<p>Shut IRIX down before you close GXemul: choose <b>System Shutdown</b>
+in the System toolchest, or run <tt>/etc/shutdown -y -g0 -i0</tt> as root,
+and wait for the PROM's "Okay to power off the system now."
+
+<p>Known problems:
+<ul>
+	<li>IRIS GL programs that need a Z-buffer do not work.
+	<li>IRIX sometimes logs "ec0: died and restarted" (the network
+		goes on after that).
+	<li>IRIX's date is one day ahead after February 2000 (its leap
+		year rule for the clock chip is wrong for 2000).
+	<li>IRIX's <tt>hinv</tt> reports a 166 MHz processor (its timing
+		loop runs faster than on a 12.5 MHz R2000A).
+</ul>
+
+
+<p><br>
+
+</body>
+</html>

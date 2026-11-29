@@ -182,6 +182,31 @@ struct r3000_cache_line {
 #define	R3000_TAG_VALID		1
 #define	R3000_TAG_DIRTY		2
 
+/*
+ *  Words which an R2000/R3000's data cache has, and which differ from
+ *  memory (see memory_r3000_stale() in memory_mips.c).
+ */
+struct r3000_stale {
+	int		n_lines;	/*  data cache lines  */
+	uint8_t		*valid;		/*  per line: a stale word,  */
+	uint32_t	*paddr;		/*  its address,  */
+	uint32_t	*value;		/*  the bytes that the cache has,  */
+	int64_t		*when;		/*  and the time (instructions)  */
+	int		n_stale;
+	int64_t		last_sweep;
+
+	uint32_t	n_pages;	/*  pages of RAM  */
+	uint8_t		*page_cached;	/*  page has had cached accesses  */
+	uint16_t	*page_stale;	/*  stale words of the page  */
+
+	int		flush_line;	/*  finds flushes of the whole cache  */
+	int		flush_run;
+};
+
+/*  What memory_r3000_stale() tells memory_rw about the page:  */
+#define	R3000_STALE_NO_MAP	1	/*  no direct loads and stores  */
+#define	R3000_STALE_READONLY	2	/*  no direct stores  */
+
 
 #define	MIPS_IC_ENTRIES_SHIFT		10
 
@@ -231,6 +256,9 @@ struct mips_cpu {
 	/*  The R2010/R3010 FPU's interrupt (MIPS I):  */
 	struct interrupt irq_fpu;
 
+	/*  The pc of the last read of the R2000/R3000 Random register:  */
+	uint64_t	random_read_pc;
+
 	/*  An rfe in the delay slot of a jr enabled a pending interrupt:  */
 	int		rfe_interrupt;
 
@@ -272,6 +300,7 @@ struct mips_cpu {
 
 	unsigned char	*cache[2];
 	void		*cache_tags[2];
+	struct r3000_stale *r3000_stale;
 	uint64_t	cache_last_paddr[2];
 	int		cache_size[2];
 	int		cache_linesize[2];
@@ -299,6 +328,9 @@ void mips_cpu_register_match(struct machine *m, char *name,
 void mips_cpu_register_dump(struct cpu *cpu, int gprs, int coprocs);
 int mips_cpu_disassemble_instr(struct cpu *cpu, unsigned char *instr,
         int running, uint64_t addr);
+void mips_cpu_reset(struct cpu *cpu);
+void mips_cpu_set_r3000_cache_sizes(struct cpu *cpu, int icache_size,
+	int dcache_size);
 void mips_cpu_exception(struct cpu *cpu, int exccode, int tlb, uint64_t vaddr,
         /*  uint64_t pagemask,  */  int coproc_nr, uint64_t vaddr_vpn2,
         int vaddr_asid, int x_64);
@@ -328,6 +360,8 @@ void coproc_function(struct cpu *cpu, struct mips_coproc *cp, int cpnr,
 
 
 /*  memory_mips.c:  */
+int memory_r3000_stale(struct cpu *cpu, uint64_t vaddr, uint64_t paddr,
+	int writeflag, size_t len, unsigned char *data, int *mapflags);
 int memory_cache_R3000(struct cpu *cpu, int cache, uint64_t paddr,
 	int writeflag, size_t len, unsigned char *data);
 int mips_memory_rw(struct cpu *cpu, struct memory *mem, uint64_t vaddr,

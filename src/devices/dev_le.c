@@ -129,6 +129,11 @@ struct le_data {
 	struct cpu	*dma_cpu;
 	uint64_t	(*dma_base)(void *);
 
+	/*  Or the board that maps the LANCE's addresses to main memory
+	    itself (the SGI Personal IRIS):  */
+	le_mem_access_t	mem_access;
+	void		*mem_extra;
+
 	/*  Initialization block:  */
 	uint32_t	init_block_addr;
 
@@ -202,6 +207,10 @@ static void le_read_buf(struct le_data *d, uint32_t addr,
 {
 	size_t i;
 
+	if (d->mem_access != NULL) {
+		d->mem_access(d->mem_extra, addr, buf, len, 0);
+		return;
+	}
 	if (d->dma != NULL) {
 		le_ioasic_dma(d, addr, buf, len, 0, 1);
 		return;
@@ -215,6 +224,11 @@ static void le_write_buf(struct le_data *d, uint32_t addr,
 {
 	size_t i;
 
+	if (d->mem_access != NULL) {
+		d->mem_access(d->mem_extra, addr, (unsigned char *) buf,
+		    len, 1);
+		return;
+	}
 	if (d->dma != NULL) {
 		le_ioasic_dma(d, addr, (unsigned char *) buf, len, 1, 1);
 		return;
@@ -231,6 +245,13 @@ static void le_write_buf(struct le_data *d, uint32_t addr,
  */
 static uint64_t le_read_16bit(struct le_data *d, int addr)
 {
+	if (d->mem_access != NULL) {
+		unsigned char w[2];
+		d->mem_access(d->mem_extra, addr, w, 2, 0);
+		return d->is_bigendian? (w[0] << 8) + w[1] :
+		    w[0] + (w[1] << 8);
+	}
+
 	if (d->dma != NULL) {
 		unsigned char w[2];
 		le_ioasic_dma(d, addr, w, 2, 0, 0);
@@ -253,6 +274,19 @@ static uint64_t le_read_16bit(struct le_data *d, int addr)
  */
 static void le_write_16bit(struct le_data *d, int addr, uint16_t x)
 {
+	if (d->mem_access != NULL) {
+		unsigned char w[2];
+		if (d->is_bigendian) {
+			w[0] = x >> 8;
+			w[1] = x & 0xff;
+		} else {
+			w[0] = x & 0xff;
+			w[1] = x >> 8;
+		}
+		d->mem_access(d->mem_extra, addr, w, 2, 1);
+		return;
+	}
+
 	if (d->dma != NULL) {
 		unsigned char w[2] = { (unsigned char) x,
 		    (unsigned char) (x >> 8) };
@@ -719,7 +753,13 @@ le_rx_drop_packet(struct net *net, struct le_data *d)
 	 * broadcasts, multicast addresses in the logical address filter,
 	 * or anything in promiscuous mode.
 	 */
-	if (d->rx_packet_len >= 6 && le_address_match(d, d->rx_packet))
+	/*
+	 * In loopback mode the receiver is not on the network: it gets
+	 * only what the transmitter sends (a frame from the network during
+	 * the SGI Personal IRIS PROM's loopback test makes that test fail).
+	 */
+	if (!(d->mode & LE_MODE_LOOP) &&
+	    d->rx_packet_len >= 6 && le_address_match(d, d->rx_packet))
 		return 0;
 
 	/* Not for us; drop the packet. */
@@ -828,6 +868,10 @@ void le_register_write(struct le_data *d, int r, uint32_t x)
 {
 	switch (r) {
 	case 0:	/*  CSR0:  */
+		if (x & (LE_STOP | LE_STRT | LE_INIT))
+			debugmsg(d->subsys, "csr0", VERBOSITY_DEBUG,
+			    "write 0x%04x (was 0x%04x)", (int) x, d->reg[r]);
+
 		/*
 		 *  Setting STOP resets the LANCE: CSR0 then reads as just
 		 *  STOP. (The PMAD-AA option ROM's diagnostics check this.)
@@ -1238,6 +1282,30 @@ struct le_data *dev_le_ext_init(struct machine *machine,
 
 	*sram = d->sram;
 	*rom = d->rom;
+	return d;
+}
+
+
+/*
+ *  dev_le_mem_init():
+ *
+ *  A LANCE for another device to drive, like dev_le_ext_init(), but with
+ *  its memory in the machine's memory: mem_access reads or writes it at a
+ *  LANCE address (24 bits), through whatever maps those to main memory.
+ *  16-bit words (the initialization block, the descriptors) have the
+ *  machine's byte order.  The station address is the one in the
+ *  initialization block; there is no address ROM.
+ */
+struct le_data *dev_le_mem_init(struct machine *machine,
+	const char *irq_path, le_mem_access_t mem_access, void *mem_extra)
+{
+	struct le_data *d = le_new(machine, irq_path);
+
+	d->mem_access = mem_access;
+	d->mem_extra = mem_extra;
+
+	machine_add_tickfunction(machine, dev_le_tick, d, LE_TICK_SHIFT);
+
 	return d;
 }
 
