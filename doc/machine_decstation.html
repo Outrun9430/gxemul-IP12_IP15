@@ -100,7 +100,9 @@ copy of the PROM from your own machine, then you can try to
 <a href="#PROM">run that in the emulator</a>.
 The 5000/200's own PROM can also be run, with dumps of the
 <a href="#PROM200">option ROMs</a> of its SCSI controller and Ethernet
-interface. With a real PROM, an <a href="#HX">HX framebuffer</a>
+interface. So can the <a href="#PROM240">5000/240's PROM</a>, which needs no
+option ROMs for its built-in SCSI controller and Ethernet interface.
+With a real PROM, an <a href="#HX">HX framebuffer</a>
 (1280x1024) can be used instead of the default one.
 
 
@@ -895,7 +897,12 @@ check: on the KN02-BA V5.7j, <tt>3/cache/seg</tt> and
 (real-time I/O timing), on the KN02-AA V5.3s, <tt>7/cache/isol</tt>
 (real R3000 caches), <tt>7/ecc/gen</tt> (the check bits of every word
 read from memory) and <tt>7/rtc/period</tt> (a periodic interrupt within
-a loop timed by the CPU), on the PMAG-BA V5.3a,
+a loop timed by the CPU), on the KN03-AA V5.1b, <tt>3/cache/seg</tt>,
+<tt>3/cache/isol</tt>, <tt>3/cache/reload</tt> and <tt>3/cache/fill</tt>
+(real R3000 caches), <tt>3/ecc/cor</tt> (the check bits of every word read
+from memory), <tt>3/rtc/period</tt> and <tt>3/rtc/time</tt> (real-time I/O
+timing) and <tt>3/scc/pins</tt> (the modem control lines of the serial
+lines), on the PMAG-BA V5.3a,
 <tt>0/curs</tt> and <tt>0/ptrn</tt> (the Bt459's signature registers),
 and on the PMAGB-BA V1.1, two parts of <tt>0/patt</tt> and
 <tt>0/line</tt> (the <a href="#HX">HX</a>'s signature registers).
@@ -994,6 +1001,67 @@ back). Its tests of the caches, of the memory's ECC, and of the RTC's
 periodic interrupt fail, as those are not emulated in that detail;
 <tt>"skip_failing_tests": true</tt> (see <a href="#PROM">above</a>)
 makes them pass.
+</p>
+
+
+<p><br>
+<a name="PROM240"><h3>DECstation 5000/240 with its raw PROM image:</h3></a>
+
+<p>The 5000/240 (3MAX+, with the KN03-AA system module) has its SCSI
+controller and Ethernet interface on the system module, in slot 3, and its
+PROM has the drivers for them, so it needs no option ROM images. Choose the
+DECstation 5000/240 in the configuration window, and add the system ROM
+image under Firmware; for a graphics console, add the PMAG-BA's option ROM
+image for slot 0 there too. In the <a
+href="configfiles.html#config">machine.json</a>:
+
+<pre>
+{
+  "gxemul": 1,
+  "name": "DECstation 5000/240",
+  "machine": { "type": "decstation", "model": "3maxplus", "memory_mb": 64 },
+  "boot": { "prom_emulation": false, "rom": "kn03_aa_5.1b.bin", "nvram": "nvram.bin",
+            "skip_failing_tests": true },
+  "drives": [ { "file": "disk.img", "kind": "disk", "id": 0 } ],
+  "display": { "enabled": true },
+  "slots": { "0": "pmag_ba_5.3a.bin" }
+}
+</pre>
+
+<p>With the display on and the PMAG-BA's ROM in slot 0, the PROM asks
+for the keyboard's language (4 is English), and its console is on the
+screen. With the display off, its console is the serial line, and its
+power-up test of the keyboard fails (<tt>?STF ... Kbd self test</tt>), as
+there is no keyboard; the PROM then goes on to its prompt.
+
+<pre>
+	KN03-AA V5.1b
+	>><b>cnfg</b>
+	 3: KN03-AA  DEC      V5.1b    TCF0  ( 64 MB)
+	                                     (enet: 08-00-2b-f8-3d-60)
+	                                     (SCSI = 7)
+	 0: PMAG-BA  DEC      V5.3a    TCF0  (CX -- d=8)
+	>><b>printenv</b>
+	 boot=
+	 testaction=q
+	 haltaction=h
+	 more=24
+	 scsiid3=7
+	 #=3
+	 osconsole=0,3
+	 console=1
+</pre>
+
+<p>The disks are on slot 3, e.g. <tt>boot 3/rz4/vmunix</tt> for the one
+with SCSI ID 4. (Booting an operating system from this PROM has not been
+tried yet.)
+
+<p>The PROM runs its quick self-tests at power-up (<tt>testaction</tt>
+<tt>q</tt>), and <tt>test</tt> runs all of them. Those of the caches, the
+memory's ECC and the RTC's timing fail, as they are not emulated in that
+detail; <tt>"skip_failing_tests": true</tt> (see <a href="#PROM">above</a>)
+makes them pass. The settings of <tt>setenv</tt> are kept in the RTC's
+NVRAM, and with <tt>"nvram"</tt> in that file.
 </p>
 
 

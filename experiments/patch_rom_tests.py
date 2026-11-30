@@ -15,6 +15,15 @@
 #	    7/rtc/period		needs a periodic interrupt within a
 #					CPU-timed loop
 #
+#	KN03-AA V5.1b (5000/240 system ROM):
+#	    3/scc/pins			needs the modem control lines of
+#					the serial lines' loopback
+#	    3/cache/seg, 3/cache/isol,	need real R3000 caches
+#	    3/cache/reload, 3/cache/fill
+#	    3/ecc/cor			needs the check bits of every word
+#					read from memory
+#	    3/rtc/period, 3/rtc/time	need real-time I/O timing
+#
 #	PMAG-BA V5.3a (option ROM of the color frame buffer):
 #	    0/curs, 0/ptrn		read the Bt459's signature registers,
 #					which gxemul does not compute
@@ -89,6 +98,21 @@ ROMS = [
             ('7/cache/isol', 0xa0022b50, 0x27bdffe8),
             ('7/ecc/gen', 0xa0024db0, 0x27bdffd8),
             ('7/rtc/period', 0xa0026320, 0x27bdffe0),
+        ],
+    },
+    {
+        'name': 'KN03-AA V5.1b',
+        'id': (b'KN03-AA', b'V5.1b'),
+        'base': 0x19094,
+        'tests': [
+            ('3/scc/pins', 0xa0028840, 0x27bdffa8),
+            ('3/cache/seg', 0xa0020e20, 0x27bdff98),
+            ('3/cache/isol', 0xa00210e0, 0x27bdffe0),
+            ('3/cache/reload', 0xa0021f70, 0x27bdffb8),
+            ('3/cache/fill', 0xa0022400, 0x27bdffb8),
+            ('3/ecc/cor', 0xa0027420, 0x27bdffa8),
+            ('3/rtc/period', 0xa0021510, 0x27bdffe0),
+            ('3/rtc/time', 0xa0021880, 0x27bdffe0),
         ],
     },
     {

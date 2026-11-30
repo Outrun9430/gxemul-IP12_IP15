@@ -204,11 +204,14 @@ DEVINIT(kn03)
 	    devinit->machine->memory, KN03_SYS_ASIC, 0, &d->irq);
 
 	/*
-	 *  The status bits of the system interrupt register: the jumpers
-	 *  for normal mode (not manufacturing mode) and the 3MAX+ model
-	 *  (a 5000/240, not a 5900).  The NVRAM clear jumper is not set.
+	 *  The status bits of the system interrupt register: the jumper of
+	 *  the 3MAX+ model (a 5000/240, not a 5900).  The NVRAM clear jumper
+	 *  is not set, and neither is KN03_INTR_NRMOD_JUMPER (0x400): with
+	 *  it set, the KN03-AA PROM is in manufacturing mode, with testaction
+	 *  "m" (tests that expect loopback connectors), and its setenv
+	 *  changes are not kept in the NVRAM.
 	 */
-	d->dec_ioasic->intr = KN03_INTR_NRMOD_JUMPER | KN03_INTR_PROD_JUMPER;
+	d->dec_ioasic->intr = KN03_INTR_PROD_JUMPER;
 
 	devinit->return_ptr = d->dec_ioasic;
 

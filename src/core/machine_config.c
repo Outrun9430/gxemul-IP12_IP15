@@ -3263,6 +3263,11 @@ void machine_config_export_free(struct mc_export *e)
  *	KN02-AA V5.3s (5000/200 system ROM):  7/cache/isol needs real R3000
  *	    caches, 7/ecc/gen the check bits of every word read from memory,
  *	    and 7/rtc/period a periodic interrupt within a CPU-timed loop.
+ *	KN03-AA V5.1b (5000/240 system ROM):  3/scc/pins needs the modem
+ *	    control lines of the serial lines' loopback, 3/cache/seg,
+ *	    3/cache/isol, 3/cache/reload and 3/cache/fill real R3000 caches,
+ *	    3/ecc/cor the check bits of every word read from memory, and
+ *	    3/rtc/period and 3/rtc/time real-time I/O timing.
  *	PMAG-BA V5.3a (color frame buffer option ROM):  0/curs and 0/ptrn
  *	    read the Bt459's signature registers, which aren't computed.
  *	PMAGB-BA V1.1 (HX frame buffer option ROM):  the Signature Analysis
@@ -3302,6 +3307,12 @@ static const struct {
 	    { 0x03e00008, 0x00001021 },
 	    { { 0xa0022b50, 0x27bdffe8 }, { 0xa0024db0, 0x27bdffd8 },
 	    { 0xa0026320, 0x27bdffe0 } }, false },
+	{ "KN03-AA", "V5.1b", 0xa0020000, 0x19094, false,
+	    { 0x03e00008, 0x00001021 },
+	    { { 0xa0028840, 0x27bdffa8 }, { 0xa0020e20, 0x27bdff98 },
+	    { 0xa00210e0, 0x27bdffe0 }, { 0xa0021f70, 0x27bdffb8 },
+	    { 0xa0022400, 0x27bdffb8 }, { 0xa0027420, 0x27bdffa8 },
+	    { 0xa0021510, 0x27bdffe0 }, { 0xa0021880, 0x27bdffe0 } }, false },
 	{ "PMAG-BA", "V5.3a", 0xa0020000, 0x1594, false,
 	    { 0x03e00008, 0x00001021 },
 	    { { 0xa00204c0, 0x3c0ea002 }, { 0xa0021b80, 0x3c02a002 } }, false },

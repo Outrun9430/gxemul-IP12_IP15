@@ -1006,8 +1006,8 @@ MACHINE_REGISTER(pmax)
 	machine_entry_add_subtype(me, "DECstation 5000/1xx (3MIN)",
 	    MACHINE_DEC_3MIN_5000, "3min", "5000/1xx", NULL);
 
-	machine_entry_add_subtype(me, "DECstation 5000 (3MAXPLUS)",
-	    MACHINE_DEC_3MAXPLUS_5000, "3maxplus", "3max+", NULL);
+	machine_entry_add_subtype(me, "DECstation 5000/240 (3MAXPLUS)",
+	    MACHINE_DEC_3MAXPLUS_5000, "3maxplus", "3max+", "5000/240", NULL);
 
 	machine_entry_add_subtype(me, "DECsystem 58x0",
 	    MACHINE_DEC_5800, "5800", "58x0", NULL);

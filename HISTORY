@@ -6087,3 +6087,22 @@ Changelog for GXemul:
 		  8 bytes of some packets in a buffer of their own; the LANCE
 		  stopped there, and after 2 seconds IRIX said "ec0: died and
 		  restarted".
+		DECstation 5000/240 (KN03-AA V5.1b PROM): the machine is in
+		  the configuration window's list of models, as "DECstation
+		  5000/240 (3MAXPLUS)" (also -e 5000/240), with the real ROM,
+		  a disk and a CD-ROM, and the display on.
+		  The system interrupt register no longer reads the jumper bit
+		  0x400 (KN03_INTR_NRMOD_JUMPER): with it, the PROM was in
+		  manufacturing mode, with testaction "m" (tests which need
+		  loopback connectors) and setenv changes not kept in the
+		  NVRAM, and with the display on, it flashed its LEDs instead
+		  of showing its prompt.
+		  skip_failing_tests (and experiments/patch_rom_tests.py)
+		  knows the KN03-AA's 3/scc/pins, 3/cache/seg, 3/cache/isol,
+		  3/cache/reload, 3/cache/fill, 3/ecc/cor, 3/rtc/period and
+		  3/rtc/time. See doc/machine_decstation.html.
+		MC146818: a write to register B that clears SET takes the time
+		  in the format (BCD or binary) of the new value, not the old
+		  one. The KN03-AA PROM's 3/rtc/regs test writes its patterns
+		  in BCD mode and puts back the binary time; the year became
+		  48, and the PROM showed "?RTC".
