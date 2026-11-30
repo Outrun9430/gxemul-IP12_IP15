@@ -1124,7 +1124,9 @@ X(jalr_trace)
 /*
  *  j, jal:  Jump [and link].
  *
- *  arg[0] = lowest 28 bits of new pc.
+ *  arg[0] = lowest 28 bits of new pc (the 4 highest bits stay as they are;
+ *           IRIX 4's X server calls from a display module at 0x05c00000
+ *           into its own code at 0x00400000).
  *  arg[1] = offset from start of page to the jal instruction + 8
  */
 X(j)
@@ -1136,7 +1138,7 @@ X(j)
 	if (likely(!(cpu->delay_slot & EXCEPTION_IN_DELAY_SLOT))) {
 		/*  Note: Must be non-delayed when jumping to the new pc:  */
 		cpu->delay_slot = NOT_DELAYED;
-		old_pc &= ~0x03ffffff;
+		old_pc &= ~0x0fffffff;
 		cpu->pc = old_pc | (uint32_t)ic->arg[0];
 		quick_pc_to_pointers(cpu);
 	} else
@@ -1153,7 +1155,7 @@ X(jal)
 	if (likely(!(cpu->delay_slot & EXCEPTION_IN_DELAY_SLOT))) {
 		/*  Note: Must be non-delayed when jumping to the new pc:  */
 		cpu->delay_slot = NOT_DELAYED;
-		old_pc &= ~0x03ffffff;
+		old_pc &= ~0x0fffffff;
 		cpu->pc = old_pc | (int32_t)ic->arg[0];
 		quick_pc_to_pointers(cpu);
 	} else
@@ -1170,7 +1172,7 @@ X(jal_trace)
 	if (likely(!(cpu->delay_slot & EXCEPTION_IN_DELAY_SLOT))) {
 		/*  Note: Must be non-delayed when jumping to the new pc:  */
 		cpu->delay_slot = NOT_DELAYED;
-		old_pc &= ~0x03ffffff;
+		old_pc &= ~0x0fffffff;
 		cpu->pc = old_pc | (int32_t)ic->arg[0];
 		cpu_functioncall_trace(cpu, cpu->pc);
 		quick_pc_to_pointers(cpu);

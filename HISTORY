@@ -6038,3 +6038,8 @@ Changelog for GXemul:
 
 
 ==============  RELEASE 1.0.35  ==============
+
+20261129	MIPS: J and JAL replace all 28 low bits of the PC. They cleared
+		  26 bits, so bits 27:26 of the old PC stayed, and a jump from
+		  one 64 MB part of a 256 MB region to another went wrong (IRIX
+		  4.0.5's X server calls from 0x05c00000 into 0x00400000).
