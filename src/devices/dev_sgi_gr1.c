@@ -39,7 +39,8 @@
  *	    4 window ID planes (one 32-bit word per pixel here),
  *	o)  5 XMAP2 chips (one for every 5th pixel, loaded alike) with the
  *	    color map and the display mode of each window ID,
- *	o)  two Bt431 cursor chips (one per cursor plane), and
+ *	o)  a Bt431 cursor chip (the board has room for a second cursor
+ *	    plane), and
  *	o)  three Bt457 DACs with the gamma ramps.
  *
  *  This follows MAME's sgi_gr1.cpp, sgi_ge5.cpp, sgi_re2.cpp, sgi_xmap2.cpp
@@ -78,6 +79,13 @@
  *	    raster engine can dither it.
  *	o)  The Z buffer: see re2_depth().  A shaded span stays on its
  *	    line, whatever the Y step register has.
+ *	o)  The board has one cursor chip.  IRIX tests for a second one (a
+ *	    register of it that keeps a value): IRIX 3.3 then takes the
+ *	    board for a VGR2, the board of the multi-head Personal IRIS,
+ *	    and installs and uses another driver, and IRIX 4 calls it a
+ *	    GR1.2.  IRIX 3.3 gives a register number to the cursor chip in
+ *	    both bytes of its address; only the low 4 bits select a
+ *	    register.
  *
  *  TODO: antialiased lines, zoom, the turbo option.
  */
@@ -458,7 +466,7 @@ struct sgi_gr1_data {
 	struct ge5	ge;
 	struct re2	re;
 	struct xmap2	xmap[5];
-	struct bt431	cursor[2];
+	struct bt431	cursor;
 	struct bt457	dac[3];
 
 	/*  The display:  */
@@ -659,19 +667,15 @@ static inline int bt431_pixel(const struct bt431 *c, int x, int y)
 
 static void gr1_cursor_moved(struct sgi_gr1_data *d)
 {
-	int i, x, y, y0 = GR1_YSIZE, y1 = -1;
+	int x, y, y0 = GR1_YSIZE, y1 = -1;
 
 	/*  Where the cursor was, and where it is now:  */
 	gr1_dirty(d, d->cursor_y0, d->cursor_y1);
 
-	for (i = 0; i < 2; i++) {
-		if (!(d->cursor[i].reg[BT431_CMD] & BT431_CMD_BITMAP))
-			continue;
-		bt431_bitmap_origin(&d->cursor[i], &x, &y);
-		if (y < y0)
-			y0 = y;
-		if (y + 63 > y1)
-			y1 = y + 63;
+	if (d->cursor.reg[BT431_CMD] & BT431_CMD_BITMAP) {
+		bt431_bitmap_origin(&d->cursor, &x, &y);
+		y0 = y;
+		y1 = y + 63;
 	}
 
 	d->cursor_y0 = y0;
@@ -683,6 +687,7 @@ static void gr1_cursor_moved(struct sgi_gr1_data *d)
 static uint8_t bt431_read(struct bt431 *c, int reg)
 {
 	uint8_t data = 0;
+
 
 	switch (reg) {
 	case 0:	return c->addr & 0xff;
@@ -702,6 +707,10 @@ static uint8_t bt431_read(struct bt431 *c, int reg)
 static void bt431_write(struct sgi_gr1_data *d, struct bt431 *c, int reg,
 	uint8_t data)
 {
+	if (reg != 2)
+		debugmsg(d->subsys, "bt431", VERBOSITY_DEBUG,
+		    "port %i, address 0x%03x: 0x%02x", reg, c->addr, data);
+
 	switch (reg) {
 	case 0:	c->addr = (c->addr & 0x100) | data;
 		return;
@@ -2020,14 +2029,11 @@ static void gr1_redraw(struct sgi_gr1_data *d, int y0, int y1)
 	if (d->fb == NULL)
 		return;
 
-	for (i = 0; i < 2; i++)
-		if (d->cursor[i].reg[BT431_CMD] & BT431_CMD_BITMAP) {
-			bt431_bitmap_origin(&d->cursor[i], &x, &y);
-			if (x < cx0)
-				cx0 = x;
-			if (x + 63 > cx1)
-				cx1 = x + 63;
-		}
+	if (d->cursor.reg[BT431_CMD] & BT431_CMD_BITMAP) {
+		bt431_bitmap_origin(&d->cursor, &x, &y);
+		cx0 = x;
+		cx1 = x + 63;
+	}
 
 	for (y = y0; y <= y1; y++) {
 		const uint32_t *row =
@@ -2096,8 +2102,7 @@ static void gr1_redraw(struct sgi_gr1_data *d, int y0, int y1)
 			}
 
 			if (cursor_line && x >= cx0 && x <= cx1)
-				cursor = bt431_pixel(&d->cursor[0], x, y) |
-				    (bt431_pixel(&d->cursor[1], x, y) << 1);
+				cursor = bt431_pixel(&d->cursor, x, y);
 
 			*out++ = bt457_lookup(&d->dac[0], c[0], cursor);
 			*out++ = bt457_lookup(&d->dac[1], c[1], cursor);
@@ -2267,10 +2272,10 @@ uint32_t dev_sgi_gr1_read(struct cpu *cpu, struct sgi_gr1_data *d,
 		    !(offset & 0x10))
 			odata = bt457_read(&d->dac[(offset - 0x500) / 0x20],
 			    index & 3);
-		else if (offset >= 0x560 && offset < 0x5a0 &&
-		    !((offset - 0x560) & 0x10))
-			odata = bt431_read(&d->cursor[(offset - 0x560) /
-			    0x20], index & 3);
+		else if (offset >= 0x560 && offset < 0x570)
+			odata = bt431_read(&d->cursor, index & 3);
+		else if (offset >= 0x580 && offset < 0x590)
+			odata = 0;	/*  no second cursor chip  */
 		else if (offset == 0x5a0)
 			odata = (d->dr[4] | (ge->state == GE_STALL? 0 :
 			    DR4_GESTALL)) & DR4_RM;
@@ -2369,10 +2374,10 @@ void dev_sgi_gr1_write(struct cpu *cpu, struct sgi_gr1_data *d,
 		    !(offset & 0x10))
 			bt457_write(d, &d->dac[(offset - 0x500) / 0x20],
 			    index & 3, idata);
-		else if (offset >= 0x560 && offset < 0x5a0 &&
-		    !((offset - 0x560) & 0x10))
-			bt431_write(d, &d->cursor[(offset - 0x560) / 0x20],
-			    index & 3, idata);
+		else if (offset >= 0x560 && offset < 0x570)
+			bt431_write(d, &d->cursor, index & 3, idata);
+		else if (offset >= 0x580 && offset < 0x590)
+			;		/*  no second cursor chip  */
 		else if (offset == 0x5a0) {
 			d->dr[4] = (d->dr[4] & ~DR4_WM) | (idata & DR4_WM);
 			gr1_dirty_all(d);
