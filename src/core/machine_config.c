@@ -2234,6 +2234,27 @@ static bool lookup_machine(const char *type, const char *model,
 
 
 /*
+ *  machine_config_has_prom_emulation():
+ *
+ *  False for the machines that only run their real ROM: the AlphaStation
+ *  200/400 and the Personal IRIS (SGI IP6).
+ */
+bool machine_config_has_prom_emulation(const struct machine_config *c)
+{
+	int t, st;
+	char *err;
+
+	if (machine_config_rom_address(c->type) == 0)
+		return true;
+	if (!lookup_machine(c->type, c->model, &t, &st, &err)) {
+		free(err);
+		return true;
+	}
+	return !(t == MACHINE_AVANTI || (t == MACHINE_SGI && st == 6));
+}
+
+
+/*
  *  machine_config_max_gfx_cards():
  *
  *  How many graphics cards a machine can have (with the display on): up to

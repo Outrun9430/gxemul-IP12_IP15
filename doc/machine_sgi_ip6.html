@@ -100,8 +100,19 @@ machine: it needs an image of its PROM.
 
 <p>You need a dump of the PROM of a Personal IRIS 4D/20 or 4D/25
 (big-endian; version 4D1-3.1 Rev C was tested, as an image of 512 KB that
-has the 256 KB PROM twice). GXemul does not come with one. A <a href="configfiles.html#config">machine.json</a> for the
-machine:
+has the 256 KB PROM twice). GXemul does not come with one.
+
+<p>In the <a href="configfiles.html#window">configuration window</a>
+(<tt>gxemul</tt> without arguments), choose <b>New...</b>, then on the
+General page the architecture <b>MIPS</b>, the machine type <b>SGI</b>
+and the model <b>IP6</b>. This gives the machine the defaults below: 16
+MB, the display, and a disk with SCSI ID 1 (<tt>disk.img</tt>, created
+when the machine is saved; its size is set on the Drives page). Choose
+the PROM image on the Firmware page; the machine has no PROM emulation,
+so the page has no checkbox for it.
+
+<p>The same machine as a <a href="configfiles.html#config">machine.json</a>
+file:
 
 <pre>
 {
@@ -168,7 +179,10 @@ as <tt>flight_8bit</tt>, <tt>buttonfly</tt>, <tt>newave</tt> and
 
 <p>This PROM boots from disks only, so the CD-ROM image is given to the
 machine as a second (read-only) disk, with SCSI ID 6. Create an empty
-disk image of 1000 MB, and add both to the configuration file above:
+disk image of 1000 MB, and add both to the configuration file above
+(in the configuration window: on the Drives page, set the size of the
+new disk image to 1000 MB, and add a disk with the CD-ROM image, SCSI
+ID 6 and <b>Read-only</b> checked):
 
 <pre>
 	<b>dd if=/dev/zero of=irix.img bs=1024k count=0 seek=1000</b>

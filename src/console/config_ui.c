@@ -1983,9 +1983,9 @@ static void page_firmware(void)
 
 	/*  A machine with a known system ROM runs either that, or PROM
 	    emulation (and then boots a kernel itself); the AlphaStation
-	    200 has no PROM emulation:  */
+	    200/400 and the Personal IRIS have no PROM emulation:  */
 	if (machine_config_rom_address(c->type) != 0 &&
-	    machine_config_machine_type(c->type) != MACHINE_AVANTI) {
+	    machine_config_has_prom_emulation(c)) {
 		row(1, full);
 		check("PROM emulation (gxemul provides the firmware, and boots "
 		    "a kernel itself)", &c->prom_emulation);

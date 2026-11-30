@@ -107,6 +107,24 @@ static const struct machine_preset presets[] = {
 		"                { \"file\": \"\", \"kind\": \"cdrom\", \"id\": 4 } ] }"
 	},
 	{
+		"sgi", "ip6",
+		"SGI Personal IRIS 4D/20 (IP6), an R2000A with 16 MB. Runs "
+		"the real PROM (4D1-3.1; choose its image under Firmware, "
+		"there is no PROM emulation), and installs and runs IRIX "
+		"4.0.5. This PROM boots from disks only: to install, add the "
+		"IRIX CD-ROM image as a read-only disk with ID 6. With the "
+		"display, it has GR1 graphics, keyboard and mouse, and the "
+		"serial ports are on telnet; see doc/machine_sgi_ip6.html.",
+		"{ \"gxemul\": 1, \"name\": \"Personal IRIS 4D/20\","
+		"  \"machine\": { \"type\": \"sgi\", \"model\": \"ip6\","
+		"                 \"memory_mb\": 16 },"
+		"  \"boot\": { \"prom_emulation\": false, \"rom\": \"ip6prom.bin\","
+		"             \"nvram\": \"nvram.bin\" },"
+		"  \"drives\": [ { \"file\": \"disk.img\", \"kind\": \"disk\","
+		"                  \"id\": 1 } ],"
+		"  \"display\": { \"enabled\": true } }"
+	},
+	{
 		"sgi", "o2",
 		"An SGI O2, for NetBSD/sgimips or OpenBSD/sgi.",
 		"{ \"gxemul\": 1, \"name\": \"SGI O2\","
