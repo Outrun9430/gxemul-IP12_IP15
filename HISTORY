@@ -6144,3 +6144,11 @@ Changelog for GXemul:
 		  windows (wsh) were black, text and all, when the window
 		  system had drawn its grey (0xa5) before: the index got 0x500
 		  more.
+		MIPS I FPU (R2010/R3010): its interrupt is taken at the
+		  instruction that causes it, not some instructions later. The
+		  operating system emulates that instruction (an operation
+		  with a denormal, mostly): it found another instruction at
+		  the exception PC, and the program got a floating point
+		  exception signal (IRIX 4.0.5 and Ultrix 4.5: "Floating
+		  exception (core dumped)" for 1e-300 * 1e-10; IRIX 3.3.2:
+		  Alias QuickModel's Render).

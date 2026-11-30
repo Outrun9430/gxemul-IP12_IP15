@@ -1203,7 +1203,13 @@ static int fpu_end(int old_round)
  *
  *  On MIPS I, the FPU (an R2010 or R3010) signals its exceptions with an
  *  interrupt (hardware interrupt 5) instead, which stays asserted until
- *  the Cause field is cleared (see fpu_update_interrupt()).
+ *  the Cause field is cleared (see fpu_update_interrupt()).  The FPU holds
+ *  the CPU until it knows that an instruction has no exception, so the
+ *  interrupt is taken at the instruction itself: the operating system
+ *  finds the instruction at the exception PC, and emulates it (an
+ *  operation with a denormal, mostly).  If the interrupt came some
+ *  instructions later, IRIX found no floating point instruction there, and
+ *  the program got a floating point exception signal.
  */
 static int fpu_exceptions(struct cpu *cpu, struct mips_coproc *cp, int e)
 {
@@ -1212,9 +1218,16 @@ static int fpu_exceptions(struct cpu *cpu, struct mips_coproc *cp, int e)
 	fcsr |= (uint64_t)e << FCSR_CAUSE_SHIFT;
 	if (e & FPE_E || e & (fcsr >> FCSR_ENABLES_SHIFT) & 0x1f) {
 		cp->fcr[MIPS_FPU_FCSR] = fcsr;
-		if (cpu->cd.mips.cpu_type.isa_level <= 1)
+		if (cpu->cd.mips.cpu_type.isa_level <= 1) {
+			uint64_t *cop0 = cpu->cd.mips.coproc[0]->reg;
+
 			INTERRUPT_ASSERT(cpu->cd.mips.irq_fpu);
-		else
+			if (cop0[COP0_STATUS] & MIPS_SR_INT_IE &&
+			    cop0[COP0_STATUS] & cop0[COP0_CAUSE] &
+			    STATUS_IM_MASK)
+				mips_cpu_exception(cpu, EXCEPTION_INT,
+				    0, 0, 0, 0, 0, 0);
+		} else
 			mips_cpu_exception(cpu, EXCEPTION_FPE,
 			    0, 0, 0, 0, 0, 0);
 		return 1;
