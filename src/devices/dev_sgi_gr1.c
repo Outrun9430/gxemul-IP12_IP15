@@ -76,7 +76,11 @@
  *	    came out as huge triangles).
  *	o)  Pixel type 1 is RGB with 4 bits of each component for each of
  *	    two buffers (the GL's RGB mode with double buffer), and the
- *	    raster engine can dither it.
+ *	    raster engine can dither it.  Pixel type 2 is a 12-bit color
+ *	    index for each of two buffers; the index is the red register
+ *	    alone.  (IRIX 3.3's shell windows were black after its window
+ *	    system had drawn a grey whose green had a low digit other
+ *	    than 0: the index got 0x500 more.)
  *	o)  The Z buffer: see re2_depth().  A shaded span stays on its
  *	    line, whatever the Y step register has.
  *	o)  The board has one cursor chip.  IRIX tests for a second one (a
@@ -1143,6 +1147,12 @@ static inline uint32_t re2_color_at(const struct re2 *re, int x, int y)
 		{ 15,  7, 13,  5 } };
 	uint32_t c[3], t;
 	int i;
+
+	/*  A 12-bit color index is in the red register, which has 12
+	    bits before its fraction (the green register has what the last
+	    RGB color left there):  */
+	if (re->reg[RE_PIXTYPE] == 2)
+		return re2_pixel(re, (re->r >> 11) & 0xfff);
 
 	c[0] = (re->r >> 11) & 0xff;
 	c[1] = (re->g >> 11) & 0xff;

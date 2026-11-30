@@ -6137,3 +6137,10 @@ Changelog for GXemul:
 		  the sense data of the command before it: a host that did not
 		  ask for the sense data of "medium changed" got it later, for
 		  a tape READ that ended at a filemark.
+		SGI GR1: a 12-bit color index (pixel type 2) is the raster
+		  engine's red register alone, which has 12 bits before its
+		  fraction; its top 4 bits came from the green register, which
+		  has what the last RGB color left there. IRIX 3.3's shell
+		  windows (wsh) were black, text and all, when the window
+		  system had drawn its grey (0xa5) before: the index got 0x500
+		  more.
