@@ -834,6 +834,14 @@ DEVICE_ACCESS(mc146818)
 			    data[0] & (MC_REGA_RSMASK | MC_REGA_DVMASK);
 			break;
 		case MC_REGB*4:
+			/*
+			 *  The clock runs on in the format (BCD or binary)
+			 *  of the new value: the KN03-AA PROM's 3/rtc/regs
+			 *  test writes its patterns with 0x80 (SET, BCD),
+			 *  puts back the binary time, and then writes 0x06,
+			 *  which clears SET and sets DM (binary) at once.
+			 */
+			d->use_bcd = (data[0] & (1 << 2)) ? 0 : 1;
 			/*  (Other machines have their own year formats,
 			    which mc146818_set_guest_time() doesn't know.)  */
 			if (d->access_style == MC146818_DEC &&
@@ -842,7 +850,6 @@ DEVICE_ACCESS(mc146818)
 				mc146818_set_guest_time(d);
 			if (!(d->reg[MC_REGB*4] & MC_REGB_PIE))
 				d->pending_timer_interrupts = 0;
-			d->use_bcd = (data[0] & (1 << 2)) ? 0 : 1;
 			d->reg[MC_REGB*4] = data[0];
 			if (!(data[0] & MC_REGB_PIE)) {
 				INTERRUPT_DEASSERT(d->irq);
