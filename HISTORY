@@ -6106,3 +6106,34 @@ Changelog for GXemul:
 		  one. The KN03-AA PROM's 3/rtc/regs test writes its patterns
 		  in BCD mode and puts back the binary time; the year became
 		  48, and the PROM showed "?RTC".
+		SGI Personal IRIS 4D/20: IRIX 3.3.2 (4D1-3.3.2) installs from
+		  images of its tapes, with the PROM's "Install System
+		  Software", and runs multi-user with networking, the 4Sight
+		  window system and IRIS GL programs. What it needed:
+		  - A tape drive on an SGI machine says that it is SGI's
+		    QIC-150 drive (an Archive Viper, SCSI-1): the PROM takes
+		    a tape drive only if its INQUIRY data starts with 01 80
+		    01. Its sense data has no additional sense code (IRIX
+		    takes those bytes as a count of recovered errors).
+		  - The 8254's time between two accesses is the time of the
+		    instructions on a 12.5 MHz CPU, not a fixed 6 us: the
+		    speed tests of sash and of the kernel get about 300
+		    counts, as on the real machine (IRIX 3.3's sash divided
+		    by zero, and its kernel takes 100 to 1000 counts only).
+		    IRIX's hinv now says 12 MHz, not 166, and the PROM's
+		    delays are short (it shows its menu after 1 second).
+		  - WD33C93: the chip holds ACK only after the last byte of a
+		    transfer of message bytes from the target, not after each
+		    byte; the target answers a synchronous transfer request
+		    with the same message, not with Message Reject (IRIX
+		    3.3's driver reset the bus at each such request: "stray
+		    interrupt error").
+		  - The GR1 has one cursor chip, not two. IRIX tests for the
+		    second one: with it, IRIX 3.3 takes the board for a VGR2
+		    (multi-head), installs that kernel configuration, and
+		    resets the board when it looks for the second head.
+		SCSI: the format device page has 1 track per zone (IRIX 3.3's
+		  fx divides by it). A command other than REQUEST SENSE clears
+		  the sense data of the command before it: a host that did not
+		  ask for the sense data of "medium changed" got it later, for
+		  a tape READ that ended at a filemark.
