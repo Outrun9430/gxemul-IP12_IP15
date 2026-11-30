@@ -56,7 +56,8 @@
  *
  *  The 8254's counter 2 divides 3.6864 MHz, and its output clocks counters
  *  0 and 1, which each latch an interrupt that a read of the acknowledge
- *  register clears.  The counters run in host time (see pit_elapsed()).
+ *  register clears.  The counters run in host time, and in the time of the
+ *  CPU's instructions between two ticks (see pit_advance()).
  *
  *  The configuration (the PROM's environment variables and the Ethernet
  *  address) is in a 93C56 serial EEPROM, 128 words of 16 bits: its data
@@ -199,6 +200,7 @@ struct ip6_data {
 	struct pit_counter pit[3];
 	struct timeval	pit_epoch;
 	double		pit_now;	/*  the timer's time, in seconds  */
+	uint64_t	pit_instrs;	/*  instructions at pit_now  */
 
 	struct scn2681_data *duart[2];
 	struct dp8573_data *rtc;
@@ -587,24 +589,30 @@ static void eeprom_lines(struct ip6_data *d, int cs, int clk)
 
 /*
  *  The counters run in the timer's own time, which is the host's time at
- *  the last tick, plus PIT_ACCESS_TIME for each access to the timer since
- *  then.
+ *  the last tick, plus the time that the instructions since then take on
+ *  the real CPU (see pit_advance()).
  *
- *  The PROM and the IRIX kernel time a short piece of code with counter 2
- *  (128 nops; 512 turns of a loop) to set up their delay loops, and they
- *  divide by what they get.  A host runs that code in less than one count
- *  of the timer, or in a few, which they can't use: they end with a
- *  division by zero.  With a fixed time per access, they always get the
- *  same small number, and their delay loops then take about as long as
- *  they should on a host that runs some hundred million instructions per
- *  second.
+ *  The PROM, sash and the IRIX kernels time a short piece of code with
+ *  counter 2 (128 nops in the PROM; 512 turns of a loop, which are about
+ *  300 counts of 271 ns on a 4D/20) to set up their delay loops and to
+ *  find the CPU's frequency, and they divide by what they get.  A host
+ *  runs that code in less than one count of the timer, or in a few, which
+ *  they can't use: they end with a division by zero, and the kernel of
+ *  IRIX 3.3 takes 100 to 1000 counts only.  With the time of the
+ *  instructions, they get what they get on the real machine.  (Their delay
+ *  loops are then shorter in host time, as all code is.)
  *
- *  With N counts of counter 2 (271 ns each) per access, the PROM's delay
- *  factor is 2 * floor(0.208 * N), sash's is floor(0.0527 * N), and the
- *  kernel's is 500000 / floor(0.265 * N); none of them may be zero.
- *  6 microseconds are 22 counts.
+ *  The instruction count is exact to about 120 instructions only (see
+ *  n_translated_instrs), and an access to the timer takes
+ *  PIT_ACCESS_TIME at least, so that none of the results is zero: with N
+ *  counts, the PROM's delay factor is 2 * floor(0.208 * N), and the
+ *  factor of IRIX 4.0.5's sash is floor(0.0527 * N).  6 microseconds are
+ *  22 counts.
  */
 #define	PIT_ACCESS_TIME		0.000006
+
+/*  The time of an instruction of the 4D/20's 12.5 MHz R2000A:  */
+#define	PIT_INSTR_TIME		(1.0 / 12500000.0)
 
 /*  The longest time between two ticks that the guest sees (seconds):  */
 #define	PIT_MAX_CATCH_UP	0.2
@@ -616,6 +624,23 @@ static double pit_host_time(struct ip6_data *d)
 	gettimeofday(&now, NULL);
 	return (now.tv_sec - d->pit_epoch.tv_sec) +
 	    (now.tv_usec - d->pit_epoch.tv_usec) / 1000000.0;
+}
+
+static uint64_t pit_instrs(struct cpu *cpu)
+{
+	return cpu->ninstrs + cpu->n_translated_instrs;
+}
+
+/*  An access to the timer: the time of the instructions since the last
+    access or tick goes by.  */
+static void pit_advance(struct cpu *cpu, struct ip6_data *d)
+{
+	uint64_t now = pit_instrs(cpu);
+	int64_t n = (int64_t) (now - d->pit_instrs);
+	double t = n > 0? n * PIT_INSTR_TIME : 0.0;
+
+	d->pit_instrs = now;
+	d->pit_now += t < PIT_ACCESS_TIME? PIT_ACCESS_TIME : t;
 }
 
 static double pit_elapsed(struct ip6_data *d, struct pit_counter *c)
@@ -674,12 +699,13 @@ static void pit_restart(struct ip6_data *d, int nr)
 	}
 }
 
-static void pit_write(struct ip6_data *d, int reg, uint8_t idata)
+static void pit_write(struct cpu *cpu, struct ip6_data *d, int reg,
+	uint8_t idata)
 {
 	struct pit_counter *c;
 	int nr;
 
-	d->pit_now += PIT_ACCESS_TIME;
+	pit_advance(cpu, d);
 
 	if (reg == 3) {
 		nr = idata >> 6;
@@ -739,7 +765,7 @@ static void pit_write(struct ip6_data *d, int reg, uint8_t idata)
 	pit_restart(d, reg);
 }
 
-static uint8_t pit_read(struct ip6_data *d, int reg)
+static uint8_t pit_read(struct cpu *cpu, struct ip6_data *d, int reg)
 {
 	struct pit_counter *c;
 	uint16_t count;
@@ -748,7 +774,7 @@ static uint8_t pit_read(struct ip6_data *d, int reg)
 	if (reg == 3)
 		return 0;
 
-	d->pit_now += PIT_ACCESS_TIME;
+	pit_advance(cpu, d);
 
 	c = &d->pit[reg];
 	count = c->latched? c->latch : pit_count(d, reg);
@@ -904,6 +930,7 @@ DEVICE_TICK(sgi_ip6)
 	}
 	if (host_time > d->pit_now)
 		d->pit_now = host_time;
+	d->pit_instrs = pit_instrs(cpu);
 
 	if (d->gdma_active)
 		ip6_gdma_run(cpu, d);
@@ -1030,7 +1057,7 @@ static uint32_t ip6_read(struct cpu *cpu, struct ip6_data *d, uint32_t addr,
 	/*  Devices with a register per word, in the first byte:  */
 	if (addr >= 0x1fb40000 && addr < 0x1fb40010) {
 		if (mask & 0xff000000)
-			odata = pit_read(d, (addr >> 2) & 3) << 24;
+			odata = pit_read(cpu, d, (addr >> 2) & 3) << 24;
 		return odata;
 	}
 	if (addr >= 0x1fb80000 && addr < 0x1fb80100) {
@@ -1227,7 +1254,7 @@ static void ip6_write(struct cpu *cpu, struct ip6_data *d, uint32_t addr,
 
 	if (addr >= 0x1fb40000 && addr < 0x1fb40010) {
 		if (mask & 0xff000000)
-			pit_write(d, (addr >> 2) & 3, idata >> 24);
+			pit_write(cpu, d, (addr >> 2) & 3, idata >> 24);
 		return;
 	}
 	if (addr >= 0x1fb80000 && addr < 0x1fb80100) {
