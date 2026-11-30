@@ -6152,3 +6152,8 @@ Changelog for GXemul:
 		  exception signal (IRIX 4.0.5 and Ultrix 4.5: "Floating
 		  exception (core dumped)" for 1e-300 * 1e-10; IRIX 3.3.2:
 		  Alias QuickModel's Render).
+
+
+
+==============  RELEASE 1.0.36  ==============
+
