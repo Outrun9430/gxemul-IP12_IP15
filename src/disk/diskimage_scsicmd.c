@@ -1188,6 +1188,9 @@ static int mode_page(struct diskimage *d, unsigned char *p, int pagecode)
 		p[0] = pagecode;
 		p[1] = 22;
 
+		/*  2,3 = tracks per zone (IRIX 3.3's fx divides by it)  */
+		p[3] = 1;
+
 		/*  10,11 = sectors per track  */
 		p[10] = 0;
 		p[11] = d->sectors_per_track;
@@ -1282,6 +1285,21 @@ int diskimage_scsicommand(struct cpu *cpu, int id, int type,
 
 	if (scsi_subsys < 0)
 		scsi_subsys = debugmsg_register_subsystem("scsi");
+
+	/*
+	 *  A command other than REQUEST SENSE clears the sense data of
+	 *  the command before it.  (A host that did not ask for the sense
+	 *  data of a "medium changed" must not get it later, for a tape
+	 *  READ that ends at a filemark.)
+	 */
+	if (xferp->cmd[0] != SCSICMD_REQUEST_SENSE) {
+		d->sense_key = SENSE_KEY_NO_SENSE;
+		d->sense_asc = 0;
+		d->tape_sense_key = SENSE_KEY_NO_SENSE;
+		d->tape_sense_flags = 0;
+		d->tape_sense_info_valid = 0;
+		d->tape_sense_info = 0;
+	}
 
 	if (!media_check(d, xferp)) {
 		debugmsg(scsi_subsys, "scsi", VERBOSITY_DEBUG,
@@ -1424,6 +1442,20 @@ xferp->data_in[4] = 0x2c - 4;	/*  Additional length  */
 				memcpy(xferp->data_in+16,
 				    "TK50     (C) DEC", 16);
 				memcpy(xferp->data_in+32, "2000", 4);
+			}
+
+			/*
+			 *  SGI's QIC-150 drive, an Archive Viper 2150S, is
+			 *  a SCSI-1 device. The Personal IRIS's PROM takes
+			 *  a tape drive only if its first three INQUIRY
+			 *  bytes are 01 80 01.
+			 */
+			if (machine->machine_type == MACHINE_SGI) {
+				xferp->data_in[2] = 0x01;
+				memcpy(xferp->data_in+8, "ARCHIVE ", 8);
+				memcpy(xferp->data_in+16,
+				    "VIPER 150  21247", 16);
+				memcpy(xferp->data_in+32, "-005", 4);
 			}
 		}
 
@@ -2004,6 +2036,13 @@ xferp->data_in[4] = 0x2c - 4;	/*  Additional length  */
 			d->sense_key = SENSE_KEY_NO_SENSE;
 			d->sense_asc = 0;
 		}
+
+		/*  SGI's SCSI-1 tape drive has no additional sense code:
+		    IRIX takes these two bytes as the drive's count of
+		    recovered errors.  */
+		if (d->is_a_tape && machine->machine_type == MACHINE_SGI)
+			xferp->data_in[12] = xferp->data_in[13] = 0;
+
 		debugmsg(scsi_subsys, "scsi", VERBOSITY_DEBUG,
 		    "id=%i: REQUEST_SENSE sense_key=0x%02x\n",
 		    id, xferp->data_in[2]);
