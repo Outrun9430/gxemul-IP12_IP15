@@ -180,7 +180,9 @@ struct wd33c93_data {
 	int		target;		/*  its ID, or -1 when bus free  */
 	int		phase;
 	int		ack_wait;	/*  a message was read; ACK is held  */
-	int		msg_reject;	/*  the target answers "reject"  */
+	unsigned char	reply[8];	/*  the target's answer to the  */
+	size_t		reply_len;	/*  host's messages, if any  */
+	size_t		reply_pos;
 	struct scsi_transfer *xfer;
 	unsigned char	cdb[16];
 	size_t		cdb_len;
@@ -259,7 +261,7 @@ static void tgt_free(struct wd33c93_data *d)
 	d->target = -1;
 	d->phase = PH_FREE;
 	d->ack_wait = 0;
-	d->msg_reject = 0;
+	d->reply_len = d->reply_pos = 0;
 }
 
 static int tgt_select(struct wd33c93_data *d, int id, int atn)
@@ -403,24 +405,44 @@ static void tgt_put(struct cpu *cpu, struct wd33c93_data *d, uint8_t b)
 }
 
 /*
- *  The host has sent its messages (Identify, and perhaps more).  The
- *  target takes no extended message: to a synchronous or wide transfer
- *  request it answers Message Reject, which leaves the transfers
- *  asynchronous.  Then it wants the command.
+ *  The host has sent its messages (Identify, and perhaps more).  To a
+ *  synchronous data transfer request the target answers with the same
+ *  message (it takes the host's period and offset; the driver of IRIX 3.3
+ *  can't go on after another answer), and to other extended messages (a
+ *  wide transfer request) with Message Reject.  Then it wants the command.
  */
 static void tgt_msg_out_end(struct wd33c93_data *d)
 {
-	size_t i;
+	size_t i = 0;
 
 	if (d->phase != PH_MSG_OUT)
 		return;
 
-	for (i = 0; i < d->msg_out_len; i++)
-		if (d->msg_out[i] == 0x01)
-			d->msg_reject = 1;
+	d->reply_len = d->reply_pos = 0;
+
+	while (i < d->msg_out_len) {
+		unsigned char *m = &d->msg_out[i];
+		size_t len;
+
+		if (m[0] != 0x01) {
+			/*  Identify, or another message of one byte  */
+			i ++;
+			continue;
+		}
+
+		len = i + 1 < d->msg_out_len? m[1] : 0;
+		if (len == 3 && i + 5 <= d->msg_out_len && m[2] == 0x01) {
+			memcpy(d->reply, m, 5);
+			d->reply_len = 5;
+		} else {
+			d->reply[0] = 0x07;
+			d->reply_len = 1;
+		}
+		break;
+	}
 
 	d->msg_out_len = 0;
-	d->phase = d->msg_reject? PH_MSG_IN : PH_COMMAND;
+	d->phase = d->reply_len > 0? PH_MSG_IN : PH_COMMAND;
 }
 
 /*  A byte from the target to the host:  */
@@ -443,7 +465,10 @@ static uint8_t tgt_get(struct wd33c93_data *d)
 		break;
 
 	case PH_MSG_IN:
-		b = d->msg_reject? 0x07 : x->msg_in[0];
+		if (d->reply_len > 0)
+			b = d->reply[d->reply_pos++];
+		else
+			b = x->msg_in[0];
 		d->ack_wait = 1;
 		break;
 	}
@@ -452,8 +477,9 @@ static uint8_t tgt_get(struct wd33c93_data *d)
 }
 
 /*
- *  The host lets go of ACK after a message: after Message Reject the
- *  target wants the command, and after Command Complete it leaves the bus.
+ *  ACK goes away after a message byte: after its answer to the host's
+ *  messages the target wants the command, and after Command Complete it
+ *  leaves the bus.
  */
 static void tgt_ack(struct wd33c93_data *d)
 {
@@ -461,9 +487,11 @@ static void tgt_ack(struct wd33c93_data *d)
 		return;
 	d->ack_wait = 0;
 
-	if (d->msg_reject) {
-		d->msg_reject = 0;
-		d->phase = PH_COMMAND;
+	if (d->reply_len > 0) {
+		if (d->reply_pos >= d->reply_len) {
+			d->reply_len = d->reply_pos = 0;
+			d->phase = PH_COMMAND;
+		}
 		return;
 	}
 
@@ -635,10 +663,18 @@ static void wd_byte_done(struct cpu *cpu, struct wd33c93_data *d)
 	else
 		wd_set_count(d, wd_count(d) - 1);
 
-	/*  A message that was read holds ACK, and the command ends:  */
+	/*
+	 *  The last byte of a transfer of messages from the target holds
+	 *  ACK, and the command ends (the host can then refuse the message
+	 *  before it lets go of ACK).  The chip lets go of ACK by itself
+	 *  after the bytes before the last.
+	 */
 	if (d->ack_wait && !wd_is_sat(d)) {
-		wd_finish(d, ST_MSG_IN_PAUSED);
-		return;
+		if (d->cmd & CMD_SBT || wd_count(d) == 0) {
+			wd_finish(d, ST_MSG_IN_PAUSED);
+			return;
+		}
+		tgt_ack(d);
 	}
 
 	wd_run(cpu, d);
