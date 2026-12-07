@@ -234,6 +234,20 @@ int MEMORY_RW(struct cpu *cpu, struct memory *mem, uint64_t vaddr,
 	}
 #endif
 
+#ifdef MEM_MIPS
+	/*
+	 *  While an R2000/R3000's caches are isolated, no load or store
+	 *  reaches memory or a device.  (The SGI Personal IRIS PROM flushes
+	 *  the caches by storing through kseg0 at 0x9f000000, which is where
+	 *  the graphics board is.)
+	 */
+	if (cpu->cd.mips.cpu_type.mmu_model == MMU3K &&
+	    !(misc_flags & PHYSICAL) && cache == CACHE_DATA &&
+	    cpu->cd.mips.coproc[0]->reg[COP0_STATUS] & MIPS1_ISOL_CACHES &&
+	    memory_cache_R3000(cpu, cache, paddr, writeflag, len, data))
+		goto do_return_ok;
+#endif
+
 	/*
 	 *  Memory mapped device?
 	 *
