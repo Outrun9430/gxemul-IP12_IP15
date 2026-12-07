@@ -645,6 +645,10 @@ void dev_wd33c93_reset_line(struct wd33c93_data *d, int asserted);
 int dev_sgi_ip6_init(struct machine *machine, struct memory *mem,
 	const char *cpu_path, int console_in_use);
 
+/*  dev_sgi_ip12.c:  */
+int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
+	const char *cpu_path, unsigned char *macaddr);
+
 /*  dev_sgi_ip20.c:  */
 #define	DEV_SGI_IP20_LENGTH		0x40
 #define	DEV_SGI_IP20_BASE		0x1fb801c0

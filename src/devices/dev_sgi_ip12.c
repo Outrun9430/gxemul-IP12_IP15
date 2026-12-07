@@ -1,0 +1,1831 @@
+/*
+ *  Copyright (C) 2026  Antoni Sawicki.  All rights reserved.
+ *
+ *  Redistribution and use in source and binary forms, with or without
+ *  modification, are permitted provided that the following conditions are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *  2. Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *  3. The name of the author may not be used to endorse or promote products
+ *     derived from this software without specific prior written permission.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ *  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ *  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ *  ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ *  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ *  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ *  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ *  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ *  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ *  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ *  SUCH DAMAGE.
+ *
+ *
+ *  COMMENT: SGI IP12 CPU board (Personal IRIS 4D/30 and 4D/35, Indigo R3000)
+ *
+ *  The board's local I/O:
+ *
+ *	1fa00000  PIC1: CPU configuration, system mode, system ID
+ *	1fa10000  PIC1: memory configuration, refresh timer, parity errors
+ *	1fa20000  PIC1: GIO bus slots, arbiter
+ *	1fa90000  PIC1: VME read-modify-write
+ *	1faa0000  PIC1: graphics DMA
+ *	1fb80000  HPC1: SCSI DMA, Ethernet, parallel port
+ *	1fb80120  WD33C93 SCSI (address 0x122, data 0x126)
+ *	1fb801bf  CPU auxiliary control: the EEPROM's lines, the LED
+ *	1fb801c0  INT2: local interrupts, VME interrupts, timer
+ *	1fb80d00  four Z8530 DUARTs (one byte in each word)
+ *	1fb80e00  DP8573 clock (the last byte of each word)
+ *	1fbd0000  board revision
+ *
+ *  Interrupts: the FPU is CPU interrupt 0, local I/O 0 interrupt 1, local
+ *  I/O 1 interrupt 2, timer 0 (the scheduling clock) interrupt 3, timer 1
+ *  (the profiling clock) interrupt 4.  The local interrupt status bits are
+ *  active high.
+ *
+ *  The 8254's counter 2 divides 1 MHz, and its output clocks counters 0
+ *  and 1.  The configuration is in a serial EEPROM, used as a 93C56 (8
+ *  address bits, 128 words of 16 bits), on the bits of the CPU auxiliary
+ *  control register; the Ethernet address is at byte 122.
+ *
+ *  This is written from SGI's sys/IP12.h, and dev_sgi_ip6.c.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+#include "console.h"
+#include "cpu.h"
+#include "cop0.h"
+#include "device.h"
+#include "devices.h"
+#include "interrupt.h"
+#include "machine.h"
+#include "memory.h"
+#include "misc.h"
+
+
+#define	IP12_IO_BASE		0x1fa00000ULL
+#define	IP12_IO_LENGTH		0x00200000
+
+#define	IP12_VME_BASE		0x10000000ULL
+#define	IP12_VME_LENGTH		0x0f000000
+#define	IP12_GFX_BASE		0x1f000000ULL
+#define	IP12_GFX_LENGTH		0x00800000
+#define	IP12_GIO_BASE		0x1f800000ULL	/*  more HPCs: none  */
+#define	IP12_GIO_LENGTH		0x00200000
+
+#define	IP12_TICK_SHIFT		14
+
+/*  CPU configuration register:  */
+#define	CONFIG_GRRESET		0x8000
+#define	CONFIG_BADPAR		0x2000
+#define	CONFIG_ENPAR		0x0400
+#define	CONFIG_INIT		0x0200
+
+/*  System ID register:  */
+#define	SID_FPPRES		0x01
+#define	SID_GDMAERR		0x04
+#define	SID_GDMARDY		0x08
+#define	SID_VMERMW		0x20
+#define	SID_REV_SHIFT		6
+
+#define	PAR_CPU			0x04
+#define	PAR_B0			0x80
+
+/*  CPU auxiliary control:  */
+#define	AUX_SER_TO_CPU		0x10
+#define	AUX_CPU_TO_SER		0x08
+#define	AUX_SERCLK		0x04
+#define	AUX_CONSOLE_CS		0x02
+#define	AUX_NVRAM_PRE		0x01
+
+/*  Local interrupts: bits 0-7 local I/O 0, bits 8-15 local I/O 1.  */
+#define	LIO_FIFO		0
+#define	LIO_CENTR		1
+#define	LIO_SCSI		2
+#define	LIO_ENET		3
+#define	LIO_GDMA		4
+#define	LIO_DUART		5
+#define	LIO_GE			6
+#define	LIO_VME0		7
+#define	LIO_GR1MODE		(8 + 1)
+#define	LIO_VME1		(8 + 3)
+#define	LIO_DSP			(8 + 4)
+#define	LIO_AC			(8 + 5)
+#define	LIO_VIDEO		(8 + 6)
+#define	LIO_VR			(8 + 7)
+#define	N_LIO			16
+
+/*  HPC1 SCSI control:  */
+#define	SCSI_RESET		0x01
+#define	SCSI_FLUSH		0x02
+#define	SCSI_TO_MEM		0x10
+#define	SCSI_STARTDMA		0x80
+
+#define	EEPROM_WORDS		128
+#define	EEPROM_ABITS		8
+#define	PIT_CLOCK		1000000.0
+
+#define	N_DUARTS		4
+
+struct eeprom {
+	uint16_t	word[EEPROM_WORDS];
+	int		cs, clk, di, dout, pre;
+	int		started;
+	int		nbits;
+	uint32_t	shift;
+	int		op, addr;
+	int		data_bits;
+	int		write_enabled;
+	int		dirty;
+};
+
+struct pit_counter {
+	int		mode;
+	int		rw;
+	int		write_msb, read_msb;
+	uint16_t	reload;
+	uint16_t	latch;
+	int		latched;
+	double		start;
+	int		frozen;
+	uint16_t	frozen_count;
+	uint64_t	periods_seen;
+	int		pending;
+	int		expired;
+};
+
+struct zs_channel {
+	uint8_t		wr[16];
+	int		ptr;
+	int		console_handle;
+	int		tx_pending;	/*  transmit buffer empty interrupt  */
+	int		tx_busy;	/*  a byte is being sent  */
+	int		ext_pending;
+};
+
+struct zs_chip {
+	struct zs_channel ch[2];	/*  0 = channel B, 1 = channel A  */
+};
+
+struct ip12_data {
+	struct machine	*machine;
+	int		subsys;
+
+	struct interrupt irq_lio[2];
+	struct interrupt irq_timer[2];
+	int		timer_asserted[2];
+	int		lio_asserted[2];
+
+	uint16_t	cpu_config;
+	uint8_t		sys_mode;
+	uint16_t	sysid;
+	uint32_t	memcfg[2];
+	uint8_t		parerr;
+	uint32_t	cpu_par_addr, dma_par_addr;
+	uint32_t	gio_reg[4];
+	uint32_t	tw_reg[4];
+	uint32_t	gdma_reg[6];
+
+	uint16_t	lio_isr;	/*  active high  */
+	uint16_t	lio_imr;
+	uint8_t		vme_isr, vme_imr[2];
+	uint8_t		port_config;
+	uint8_t		aux;
+
+	/*  HPC1 SCSI DMA:  */
+	uint32_t	scsi_bc, scsi_cbp, scsi_nbdp, scsi_ctrl;
+	int		scsi_eox;
+	int		scsi_reset;	/*  the chip's reset line  */
+
+	/*  HPC1 other registers (Ethernet, parallel port, DSP), kept:  */
+	uint32_t	hpc_reg[0x200 / 4];
+	uint32_t	dsp_ram[0x8000];	/*  24 bits each  */
+
+	/*
+	 *  The 56001 DSP itself isn't emulated.  Only its host handshake
+	 *  is: once released from reset it posts a "ready" word in HANDTX,
+	 *  and it reads every word the CPU writes to HANDRX.
+	 */
+	uint8_t		dsp_cintstat, dsp_cintmask, dsp_miscsr;
+	uint16_t	dsp_handtx, dsp_handrx;
+	int		dsp_boot_pending;
+
+	struct eeprom	eeprom;
+	const char	*nvram_file;
+
+	struct pit_counter pit[3];
+	struct timeval	pit_epoch;
+	double		pit_now;
+	uint64_t	pit_instrs;
+	int		pit_hold;	/*  ticks without catching up  */
+
+	struct zs_chip	zs[N_DUARTS];
+	int		zs_asserted;
+
+	struct dp8573_data *rtc;
+	struct wd33c93_data *scsi;
+	struct sgi_gr1_data *gr1;
+
+	int		reset_pending;
+
+	uint8_t		*parity_bad;
+	uint32_t	parity_ram;
+	int		parity_n_bad;
+	int		parity_active;
+};
+
+
+/*****************************************************************************/
+/*  Interrupts  */
+
+
+static void ip12_lio_update(struct ip12_data *d)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		int pending = ((d->lio_isr & d->lio_imr) >> (i * 8)) & 0xff;
+		int assert = pending != 0;
+
+		if (assert && !d->lio_asserted[i]) {
+			debugmsg(d->subsys, "", VERBOSITY_DEBUG, "local "
+			    "interrupt %i: status 0x%04x, mask 0x%04x", i,
+			    d->lio_isr, d->lio_imr);
+			INTERRUPT_ASSERT(d->irq_lio[i]);
+		}
+		else if (!assert && d->lio_asserted[i])
+			INTERRUPT_DEASSERT(d->irq_lio[i]);
+		d->lio_asserted[i] = assert;
+	}
+}
+
+static void ip12_lio_assert(struct interrupt *interrupt)
+{
+	struct ip12_data *d = (struct ip12_data *) interrupt->extra;
+	d->lio_isr |= interrupt->line;
+	ip12_lio_update(d);
+}
+
+static void ip12_lio_deassert(struct interrupt *interrupt)
+{
+	struct ip12_data *d = (struct ip12_data *) interrupt->extra;
+	d->lio_isr &= ~interrupt->line;
+	ip12_lio_update(d);
+}
+
+static void ip12_lio_set(struct ip12_data *d, int nr, int level)
+{
+	if (level)
+		d->lio_isr |= 1 << nr;
+	else
+		d->lio_isr &= ~(1 << nr);
+	ip12_lio_update(d);
+}
+
+
+static void ip12_dsp_update(struct ip12_data *d)
+{
+	ip12_lio_set(d, LIO_DSP, (d->dsp_cintstat & d->dsp_cintmask & 7) != 0);
+}
+
+
+/*****************************************************************************/
+/*  Memory parity (as in dev_sgi_ip6.c)  */
+
+
+DEVICE_ACCESS(sgi_ip12_parity)
+{
+	struct ip12_data *d = (struct ip12_data *) extra;
+	unsigned char *p = memory_paddr_to_hostaddr(mem, relative_addr,
+	    writeflag);
+	int err = 0;
+	size_t i;
+
+	if (writeflag == MEM_WRITE) {
+		memcpy(p, data, len);
+		for (i = 0; i < len; i++) {
+			uint32_t a = relative_addr + i;
+			int bit = 1 << (a & 7);
+			int bad = d->parity_bad[a >> 3] & bit;
+
+			if (d->cpu_config & CONFIG_BADPAR) {
+				if (!bad) {
+					d->parity_bad[a >> 3] |= bit;
+					d->parity_n_bad ++;
+				}
+			} else if (bad) {
+				d->parity_bad[a >> 3] &= ~bit;
+				d->parity_n_bad --;
+			}
+		}
+		if (cpu->invalidate_code_translation != NULL)
+			cpu->invalidate_code_translation(cpu, relative_addr,
+			    INVALIDATE_PADDR);
+		return 1;
+	}
+
+	if (p != NULL)
+		memcpy(data, p, len);
+	else
+		memset(data, 0, len);
+
+	if (!(d->cpu_config & CONFIG_ENPAR))
+		return 1;
+
+	for (i = 0; i < len; i++) {
+		uint32_t a = relative_addr + i;
+
+		if (d->parity_bad[a >> 3] & (1 << (a & 7))) {
+			d->parerr |= (PAR_B0 >> (a & 3)) | PAR_CPU;
+			err = 1;
+		}
+	}
+
+	if (err) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "parity error at 0x%08x, parerr 0x%02x",
+		    (int) relative_addr, d->parerr);
+		d->cpu_par_addr = relative_addr;
+		return 0;
+	}
+
+	return 1;
+}
+
+static void ip12_parity_update(struct cpu *cpu, struct ip12_data *d)
+{
+	struct memory *mem = cpu->mem;
+	int active = (d->cpu_config & CONFIG_BADPAR) || d->parity_n_bad > 0;
+	int i;
+
+	if (active == d->parity_active)
+		return;
+
+	d->parity_active = active;
+
+	if (active) {
+		if (d->parity_bad == NULL) {
+			d->parity_ram = d->machine->physical_ram_in_mb << 20;
+			CHECK_ALLOCATION(d->parity_bad = (uint8_t *)
+			    malloc(d->parity_ram / 8));
+			memset(d->parity_bad, 0, d->parity_ram / 8);
+		}
+
+		memory_device_register(mem, "sgi_ip12_parity", 0,
+		    d->parity_ram, dev_sgi_ip12_parity_access, d,
+		    DM_DEFAULT, NULL);
+		cpu->invalidate_translation_caches(cpu, 0, INVALIDATE_ALL);
+		return;
+	}
+
+	for (i = 0; i < mem->n_mmapped_devices; i++)
+		if (mem->devices[i].f == dev_sgi_ip12_parity_access) {
+			memory_device_remove(mem, i);
+			break;
+		}
+}
+
+static void ip12_dma_rw(struct ip12_data *d, struct cpu *cpu, uint32_t paddr,
+	unsigned char *buf, size_t len, int writeflag)
+{
+	if (d->parity_active && paddr < d->parity_ram &&
+	    paddr + len <= d->parity_ram) {
+		unsigned char *p = memory_paddr_to_hostaddr(cpu->mem, paddr,
+		    writeflag? MEM_WRITE : MEM_READ);
+		size_t i;
+
+		if (!writeflag) {
+			if (p != NULL)
+				memcpy(buf, p, len);
+			else
+				memset(buf, 0, len);
+			return;
+		}
+
+		memcpy(p, buf, len);
+		for (i = 0; i < len && d->parity_n_bad > 0; i++) {
+			uint32_t a = paddr + i;
+			if (d->parity_bad[a >> 3] & (1 << (a & 7))) {
+				d->parity_bad[a >> 3] &= ~(1 << (a & 7));
+				d->parity_n_bad --;
+			}
+		}
+		if (cpu->invalidate_code_translation != NULL)
+			cpu->invalidate_code_translation(cpu, paddr,
+			    INVALIDATE_PADDR);
+		return;
+	}
+
+	cpu->memory_rw(cpu, cpu->mem, paddr, buf, len,
+	    writeflag? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
+}
+
+static uint32_t ip12_dma_word(struct ip12_data *d, struct cpu *cpu,
+	uint32_t paddr)
+{
+	unsigned char buf[4];
+	ip12_dma_rw(d, cpu, paddr, buf, 4, 0);
+	return (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+}
+
+
+/*****************************************************************************/
+/*  93CS46 serial EEPROM  */
+
+
+static void eeprom_save(struct ip12_data *d)
+{
+	unsigned char buf[EEPROM_WORDS * 2];
+	FILE *f;
+	int i;
+
+	d->eeprom.dirty = 0;
+	if (d->nvram_file == NULL)
+		return;
+
+	for (i = 0; i < EEPROM_WORDS; i++) {
+		buf[i * 2] = d->eeprom.word[i] >> 8;
+		buf[i * 2 + 1] = d->eeprom.word[i] & 0xff;
+	}
+
+	f = fopen(d->nvram_file, "r+b");
+	if (f == NULL)
+		f = fopen(d->nvram_file, "w+b");
+	if (f == NULL) {
+		debugmsg(d->subsys, "eeprom", VERBOSITY_ERROR,
+		    "can't write %s", d->nvram_file);
+		return;
+	}
+	fwrite(buf, 1, sizeof(buf), f);
+	fclose(f);
+}
+
+static void eeprom_load(struct ip12_data *d, unsigned char *macaddr)
+{
+	unsigned char buf[EEPROM_WORDS * 2];
+	FILE *f;
+	int i, loaded = 0;
+
+	memset(buf, 0xff, sizeof(buf));
+	if (d->nvram_file != NULL && (f = fopen(d->nvram_file, "rb")) != NULL) {
+		if (fread(buf, 1, sizeof(buf), f) == sizeof(buf))
+			loaded = 1;
+		else
+			memset(buf, 0xff, sizeof(buf));
+		fclose(f);
+	}
+
+	/*  A new EEPROM has the Ethernet address, at its end:  */
+	if (!loaded)
+		for (i = 0; i < 6; i++)
+			buf[122 + i] = macaddr[i];
+
+	for (i = 0; i < EEPROM_WORDS; i++)
+		d->eeprom.word[i] = (buf[i * 2] << 8) | buf[i * 2 + 1];
+}
+
+static void eeprom_command(struct ip12_data *d)
+{
+	struct eeprom *e = &d->eeprom;
+	int i;
+
+	e->op = (e->shift >> EEPROM_ABITS) & 3;
+	e->addr = e->shift & (EEPROM_WORDS - 1);
+	e->data_bits = 0;
+
+	debugmsg(d->subsys, "eeprom", VERBOSITY_DEBUG,
+	    "command 0x%03x: op %i addr %i%s", e->shift, e->op, e->addr,
+	    e->pre? " (PRE)" : "");
+
+	/*  With PRE high, the commands are for the protect register:  */
+	if (e->pre) {
+		if (e->op == 2) {
+			e->dout = 0;
+			e->shift = 0xffff;
+			e->data_bits = 16;
+		}
+		return;
+	}
+
+	switch (e->op) {
+	case 2:	e->dout = 0;
+		e->shift = e->word[e->addr];
+		e->data_bits = 16;
+		break;
+	case 1:	e->shift = 0;
+		e->data_bits = 16;
+		break;
+	case 3:	if (e->write_enabled) {
+			e->word[e->addr] = 0xffff;
+			e->dirty = 1;
+		}
+		break;
+	case 0:	switch ((e->shift >> (EEPROM_ABITS - 2)) & 3) {
+		case 3:	e->write_enabled = 1;
+			break;
+		case 0:	e->write_enabled = 0;
+			break;
+		case 2:	if (e->write_enabled) {
+				for (i = 0; i < EEPROM_WORDS; i++)
+					e->word[i] = 0xffff;
+				e->dirty = 1;
+			}
+			break;
+		case 1:	e->shift = 0;
+			e->data_bits = 16;
+			break;
+		}
+		break;
+	}
+}
+
+static void eeprom_clock(struct ip12_data *d)
+{
+	struct eeprom *e = &d->eeprom;
+	int i;
+
+	if (!e->started) {
+		if (e->di) {
+			e->started = 1;
+			e->nbits = 0;
+			e->shift = 0;
+		}
+		return;
+	}
+
+	if (e->nbits < 2 + EEPROM_ABITS) {
+		e->shift = (e->shift << 1) | e->di;
+		if (++e->nbits == 2 + EEPROM_ABITS)
+			eeprom_command(d);
+		return;
+	}
+
+	if (e->data_bits == 0)
+		return;
+
+	if (e->op == 2) {
+		e->dout = (e->shift >> 15) & 1;
+		e->shift <<= 1;
+		if (--e->data_bits == 0 && !e->pre) {
+			e->addr = (e->addr + 1) & (EEPROM_WORDS - 1);
+			e->shift = e->word[e->addr];
+			e->data_bits = 16;
+		}
+		return;
+	}
+
+	e->shift = (e->shift << 1) | e->di;
+	if (--e->data_bits == 0 && e->write_enabled && !e->pre) {
+		debugmsg(d->subsys, "eeprom", VERBOSITY_DEBUG,
+		    "write word %i: 0x%04x", e->addr, e->shift & 0xffff);
+		if (e->op == 1)
+			e->word[e->addr] = e->shift;
+		else
+			for (i = 0; i < EEPROM_WORDS; i++)
+				e->word[i] = e->shift;
+		e->dirty = 1;
+	}
+}
+
+static void eeprom_lines(struct ip12_data *d, int cs, int clk)
+{
+	struct eeprom *e = &d->eeprom;
+
+	if (!cs) {
+		if (e->cs && e->dirty)
+			eeprom_save(d);
+		e->started = 0;
+		e->data_bits = 0;
+		e->dout = 1;
+	} else if (clk && !e->clk)
+		eeprom_clock(d);
+
+	e->cs = cs;
+	e->clk = clk;
+}
+
+
+/*****************************************************************************/
+/*  8254 timer (as in dev_sgi_ip6.c)  */
+
+
+#define	PIT_ACCESS_TIME		0.000006
+
+/*  The time of an instruction of the 4D/35's 36 MHz R3000A:  */
+#define	PIT_INSTR_TIME		(1.0 / 36000000.0)
+
+#define	PIT_MAX_CATCH_UP	0.2
+
+static double pit_host_time(struct ip12_data *d)
+{
+	struct timeval now;
+
+	gettimeofday(&now, NULL);
+	return (now.tv_sec - d->pit_epoch.tv_sec) +
+	    (now.tv_usec - d->pit_epoch.tv_usec) / 1000000.0;
+}
+
+static uint64_t pit_instrs(struct cpu *cpu)
+{
+	return cpu->ninstrs + cpu->n_translated_instrs;
+}
+
+static void pit_advance(struct cpu *cpu, struct ip12_data *d)
+{
+	uint64_t now = pit_instrs(cpu);
+	int64_t n = (int64_t) (now - d->pit_instrs);
+	double t = n > 0? n * PIT_INSTR_TIME : 0.0;
+
+	d->pit_instrs = now;
+	d->pit_now += t < PIT_ACCESS_TIME? PIT_ACCESS_TIME : t;
+}
+
+static double pit_elapsed(struct ip12_data *d, struct pit_counter *c)
+{
+	return d->pit_now - c->start;
+}
+
+static double pit_reload(struct pit_counter *c)
+{
+	return c->reload == 0? 65536.0 : c->reload;
+}
+
+static double pit_clock(struct ip12_data *d, int nr)
+{
+	if (nr == 2)
+		return PIT_CLOCK;
+	return PIT_CLOCK / pit_reload(&d->pit[2]);
+}
+
+static int pit_periodic(struct pit_counter *c)
+{
+	return (c->mode & 3) == 2 || (c->mode & 3) == 3;
+}
+
+static uint16_t pit_count(struct ip12_data *d, int nr)
+{
+	struct pit_counter *c = &d->pit[nr];
+	double reload = pit_reload(c);
+	double ticks = pit_elapsed(d, c) * pit_clock(d, nr);
+
+	if (c->frozen)
+		return c->frozen_count;
+
+	if (pit_periodic(c))
+		ticks -= reload * (uint64_t)(ticks / reload);
+	else if (ticks > reload)
+		return 0;
+
+	return (uint16_t)(reload - ticks);
+}
+
+static void pit_restart(struct ip12_data *d, int nr)
+{
+	struct pit_counter *c = &d->pit[nr];
+
+	c->start = d->pit_now;
+	c->periods_seen = 0;
+	c->expired = 0;
+	c->frozen = 0;
+
+	if (nr == 2) {
+		pit_restart(d, 0);
+		pit_restart(d, 1);
+	}
+}
+
+static void pit_write(struct cpu *cpu, struct ip12_data *d, int reg,
+	uint8_t idata)
+{
+	struct pit_counter *c;
+	int nr;
+
+	pit_advance(cpu, d);
+
+	if (reg == 3) {
+		nr = idata >> 6;
+		if (nr == 3) {
+			if (!(idata & 0x20))
+				for (nr = 0; nr < 3; nr++)
+					if (idata & (2 << nr) &&
+					    !d->pit[nr].latched) {
+						d->pit[nr].latch =
+						    pit_count(d, nr);
+						d->pit[nr].latched = 1;
+						d->pit[nr].read_msb = 0;
+					}
+			return;
+		}
+
+		c = &d->pit[nr];
+		if (((idata >> 4) & 3) == 0) {
+			if (!c->latched) {
+				c->latch = pit_count(d, nr);
+				c->latched = 1;
+				c->read_msb = 0;
+			}
+			return;
+		}
+
+		c->frozen_count = pit_count(d, nr);
+		c->frozen = 1;
+		c->rw = (idata >> 4) & 3;
+		c->mode = (idata >> 1) & 7;
+		c->write_msb = c->read_msb = 0;
+		c->latched = 0;
+		c->pending = 0;
+		c->expired = 1;
+		return;
+	}
+
+	/*
+	 *  Software measures time with counter 2 (IRIX's kernel finds its
+	 *  delay loop factor in about 30 counts, and divides by that): it
+	 *  is not to see the timer jump to the host's time meanwhile, which
+	 *  could make the counter wrap.
+	 */
+	if (reg == 2)
+		d->pit_hold = 3;
+
+	c = &d->pit[reg];
+	switch (c->rw) {
+	case 1:	c->reload = (c->reload & 0xff00) | idata;
+		break;
+	case 2:	c->reload = (c->reload & 0x00ff) | (idata << 8);
+		break;
+	default:if (!c->write_msb) {
+			c->reload = (c->reload & 0xff00) | idata;
+			c->write_msb = 1;
+			return;
+		}
+		c->reload = (c->reload & 0x00ff) | (idata << 8);
+		c->write_msb = 0;
+	}
+
+	pit_restart(d, reg);
+}
+
+static uint8_t pit_read(struct cpu *cpu, struct ip12_data *d, int reg)
+{
+	struct pit_counter *c;
+	uint16_t count;
+	uint8_t odata;
+
+	if (reg == 3)
+		return 0;
+
+	pit_advance(cpu, d);
+
+	c = &d->pit[reg];
+	count = c->latched? c->latch : pit_count(d, reg);
+
+	switch (c->rw) {
+	case 1:	odata = count & 0xff;
+		c->latched = 0;
+		break;
+	case 2:	odata = count >> 8;
+		c->latched = 0;
+		break;
+	default:if (!c->read_msb) {
+			odata = count & 0xff;
+			c->read_msb = 1;
+		} else {
+			odata = count >> 8;
+			c->read_msb = 0;
+			c->latched = 0;
+		}
+	}
+
+	return odata;
+}
+
+static void pit_catch_up(struct ip12_data *d)
+{
+	int nr;
+
+	for (nr = 0; nr < 2; nr++) {
+		struct pit_counter *c = &d->pit[nr];
+		double periods;
+		uint64_t n;
+
+		if (c->rw == 0 || c->expired)
+			continue;
+
+		periods = pit_elapsed(d, c) * pit_clock(d, nr) / pit_reload(c);
+		if (!pit_periodic(c)) {
+			if (periods >= 1.0) {
+				c->expired = 1;
+				c->pending = 1;
+			}
+			continue;
+		}
+
+		n = (uint64_t) periods;
+		if (n > c->periods_seen) {
+			c->pending += n - c->periods_seen;
+			c->periods_seen = n;
+			if (c->pending > 100)
+				c->pending = 100;
+		}
+	}
+}
+
+static void pit_ack(struct ip12_data *d, int nr)
+{
+	if (d->timer_asserted[nr])
+		INTERRUPT_DEASSERT(d->irq_timer[nr]);
+	d->timer_asserted[nr] = 0;
+}
+
+
+/*****************************************************************************/
+/*  Z8530 serial controllers  */
+
+
+/*
+ *  Each DUART is a Z8530 with two channels: the PROM and IRIX use the
+ *  control register (register pointer, then the register) and the data
+ *  register of each, and its interrupts.  Transmission is immediate.
+ */
+
+static int zs_rx_avail(struct zs_channel *c)
+{
+	return c->console_handle >= 0 && console_charavail(c->console_handle);
+}
+
+/*  The interrupts that a channel has pending (RR3's bits, for channel A
+    shifted by 3):  */
+static int zs_ip(struct zs_channel *c)
+{
+	int ip = 0;
+
+	if (c->ext_pending && (c->wr[1] & 0x01))
+		ip |= 0x01;
+	if (c->tx_pending && (c->wr[1] & 0x02))
+		ip |= 0x02;
+	if ((c->wr[1] & 0x18) && zs_rx_avail(c))
+		ip |= 0x04;
+	return ip;
+}
+
+static int zs_rr3(struct zs_chip *z)
+{
+	return zs_ip(&z->ch[0]) | (zs_ip(&z->ch[1]) << 3);
+}
+
+static void zs_update(struct ip12_data *d)
+{
+	int i, asserted = 0;
+
+	for (i = 0; i < N_DUARTS; i++)
+		if ((d->zs[i].ch[1].wr[9] & 0x08) && zs_rr3(&d->zs[i]))
+			asserted = 1;
+
+	if (asserted != d->zs_asserted) {
+		debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "interrupt %s",
+		    asserted? "on" : "off");
+		ip12_lio_set(d, LIO_DUART, asserted);
+	}
+	d->zs_asserted = asserted;
+}
+
+/*  The interrupt vector, with the status in bits 1-3 (WR9's VIS):  */
+static uint8_t zs_rr2(struct zs_chip *z, int chan)
+{
+	uint8_t v = z->ch[1].wr[2];
+	int rr3 = zs_rr3(z), st;
+
+	if (chan == 1)
+		return v;
+
+	if (rr3 & 0x20)		st = 6;		/*  A receive  */
+	else if (rr3 & 0x10)	st = 4;		/*  A transmit  */
+	else if (rr3 & 0x08)	st = 5;		/*  A external  */
+	else if (rr3 & 0x04)	st = 2;		/*  B receive  */
+	else if (rr3 & 0x02)	st = 0;		/*  B transmit  */
+	else if (rr3 & 0x01)	st = 1;		/*  B external  */
+	else			st = 3;
+
+	return (v & ~0x0e) | (st << 1);
+}
+
+static uint8_t zs_read(struct ip12_data *d, int duart, int chan, int data)
+{
+	struct zs_chip *z = &d->zs[duart];
+	struct zs_channel *c = &z->ch[chan];
+	uint8_t odata = 0;
+	int reg;
+
+	if (data) {
+		int x = c->console_handle >= 0?
+		    console_readchar(c->console_handle) : -1;
+		odata = x < 0? 0 : x;
+		zs_update(d);
+		return odata;
+	}
+
+	reg = c->ptr;
+	c->ptr = 0;
+
+	if (duart == 1 && reg != 0)
+		debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch %c: "
+		    "rr%i read, rr3 0x%02x", duart, chan? 'A' : 'B', reg,
+		    zs_rr3(z));
+
+	switch (reg) {
+	case 0:	/*  The modem lines come to the IP12's DUARTs inverted:
+		    DCD and CTS read as 0 while they are asserted, as
+		    they always are here.  */
+		odata = 0;
+		if (!c->tx_busy)
+			odata |= 0x04;		/*  Tx empty  */
+		if (zs_rx_avail(c))
+			odata |= 0x01;
+		break;
+	case 1:	odata = 0x06 | (c->tx_busy? 0 : 0x01);	/*  all sent  */
+		break;
+	case 2:	odata = zs_rr2(z, chan);
+		break;
+	case 3:	odata = chan == 1? zs_rr3(z) : 0;
+		break;
+	case 8:	return zs_read(d, duart, chan, 1);
+	case 10: odata = 0;
+		break;
+	case 12: odata = c->wr[12];
+		break;
+	case 13: odata = c->wr[13];
+		break;
+	case 15: odata = c->wr[15];
+		break;
+	default: odata = 0;
+	}
+
+	return odata;
+}
+
+static void zs_write(struct ip12_data *d, int duart, int chan, int data,
+	uint8_t idata)
+{
+	struct zs_chip *z = &d->zs[duart];
+	struct zs_channel *c = &z->ch[chan];
+	int reg;
+
+	if (data) {
+		if (duart == 1)
+			debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch "
+			    "%c: tx 0x%02x, wr1 0x%02x", duart, chan? 'A' : 'B',
+			    idata, c->wr[1]);
+		if (c->console_handle >= 0)
+			console_putchar(c->console_handle, idata);
+		/*  The buffer is empty again at the next tick:  */
+		c->tx_busy = 1;
+		c->tx_pending = 0;
+		zs_update(d);
+		return;
+	}
+
+	reg = c->ptr;
+	c->ptr = 0;
+
+	if (duart == 1)
+		debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch %c: "
+		    "wr%i = 0x%02x", duart, chan? 'A' : 'B', reg, idata);
+
+	if (reg == 0) {
+		c->ptr = idata & 7;
+		switch ((idata >> 3) & 7) {
+		case 1:	c->ptr |= 8;		/*  point high  */
+			break;
+		case 2:	c->ext_pending = 0;	/*  reset ext/status ints  */
+			break;
+		case 5:	c->tx_pending = 0;	/*  reset Tx int pending  */
+			break;
+		}
+		zs_update(d);
+		return;
+	}
+
+	if (reg == 9 || reg == 2) {
+		/*  Shared by both channels:  */
+		z->ch[0].wr[reg] = z->ch[1].wr[reg] = idata;
+		if (reg == 9 && (idata & 0xc0)) {
+			int i;
+			for (i = 0; i < 2; i++)
+				if ((idata & 0xc0) == 0xc0 ||
+				    (idata & 0xc0) == (i? 0x80 : 0x40)) {
+					z->ch[i].tx_pending = 0;
+					z->ch[i].ext_pending = 0;
+					z->ch[i].wr[1] = 0;
+				}
+		}
+	} else if (reg == 8) {
+		zs_write(d, duart, chan, 1, idata);
+		return;
+	} else {
+		/*  Enabling the transmit interrupt with an empty buffer
+		    interrupts: IRIX's driver starts its output with that,
+		    and its interrupt handler sends the first byte.  */
+		if (reg == 1 && (idata & 0x02) && !(c->wr[1] & 0x02) &&
+		    !c->tx_busy)
+			c->tx_pending = 1;
+		c->wr[reg] = idata;
+	}
+
+	zs_update(d);
+}
+
+
+/*****************************************************************************/
+/*  Reset and tick  */
+
+
+static void ip12_reset(struct ip12_data *d)
+{
+	int nr;
+
+	d->reset_pending = 0;
+
+	d->cpu_config = 0;
+	d->memcfg[0] = d->memcfg[1] = 0;
+	d->parerr = 0;
+	d->lio_imr = 0;
+	d->vme_imr[0] = d->vme_imr[1] = 0;
+	d->scsi_ctrl = 0;
+	d->dsp_miscsr = 0x01;		/*  the DSP starts in reset  */
+	d->dsp_cintstat = d->dsp_cintmask = 0;
+	d->dsp_boot_pending = 0;
+	ip12_lio_update(d);
+
+	for (nr = 0; nr < 3; nr++) {
+		memset(&d->pit[nr], 0, sizeof(d->pit[nr]));
+		if (nr < 2)
+			pit_ack(d, nr);
+	}
+
+	eeprom_lines(d, 0, 0);
+}
+
+
+DEVICE_TICK(sgi_ip12)
+{
+	struct ip12_data *d = (struct ip12_data *) extra;
+	double host_time;
+	int nr;
+
+	if (d->reset_pending) {
+		ip12_reset(d);
+		if (d->parity_bad != NULL)
+			memset(d->parity_bad, 0, d->parity_ram / 8);
+		d->parity_n_bad = 0;
+		ip12_parity_update(cpu, d);
+		mips_cpu_reset(cpu);
+		return;
+	}
+
+	if (d->parity_active)
+		ip12_parity_update(cpu, d);
+
+	if (d->gr1 != NULL) {
+		if (dev_sgi_gr1_tick(cpu, d->gr1)) {
+			d->vme_isr &= ~0x01;
+			ip12_lio_set(d, LIO_VR, 1);
+		} else
+			d->vme_isr |= 0x01;
+	}
+
+	if (d->dsp_boot_pending > 0 && --d->dsp_boot_pending == 0) {
+		d->dsp_handtx = 0xffff;		/*  "ready", >= 30  */
+		d->dsp_cintstat |= 0x02;	/*  HPC1CINT_TX  */
+		ip12_dsp_update(d);
+	}
+
+	for (nr = 0; nr < N_DUARTS * 2; nr++) {
+		struct zs_channel *c = &d->zs[nr >> 1].ch[nr & 1];
+		if (c->tx_busy) {
+			c->tx_busy = 0;
+			c->tx_pending = 1;
+		}
+	}
+	zs_update(d);
+
+	host_time = pit_host_time(d);
+	if (d->pit_hold > 0) {
+		/*  Only the time of the instructions goes by:  */
+		uint64_t now = pit_instrs(cpu);
+		int64_t n = (int64_t) (now - d->pit_instrs);
+		double t = n > 0? n * PIT_INSTR_TIME : 0.0;
+
+		d->pit_hold --;
+		d->pit_now += t;
+		host_time = d->pit_now;
+		if (d->pit_hold == 0) {
+			/*  The host's time from now on goes on from here:  */
+			struct timeval now_tv;
+			long usec;
+
+			gettimeofday(&now_tv, NULL);
+			usec = (long) (d->pit_now * 1000000.0);
+			d->pit_epoch.tv_sec = now_tv.tv_sec - usec / 1000000;
+			d->pit_epoch.tv_usec = now_tv.tv_usec - usec % 1000000;
+			if (d->pit_epoch.tv_usec < 0) {
+				d->pit_epoch.tv_sec --;
+				d->pit_epoch.tv_usec += 1000000;
+			}
+		}
+	} else if (host_time > d->pit_now + PIT_MAX_CATCH_UP) {
+		double skip = host_time - d->pit_now - PIT_MAX_CATCH_UP;
+		long usec = (long) (skip * 1000000.0);
+
+		d->pit_epoch.tv_sec += usec / 1000000;
+		d->pit_epoch.tv_usec += usec % 1000000;
+		if (d->pit_epoch.tv_usec >= 1000000) {
+			d->pit_epoch.tv_sec ++;
+			d->pit_epoch.tv_usec -= 1000000;
+		}
+		host_time -= skip;
+	}
+	if (host_time > d->pit_now)
+		d->pit_now = host_time;
+	d->pit_instrs = pit_instrs(cpu);
+
+	pit_catch_up(d);
+
+	for (nr = 0; nr < 2; nr++)
+		if (d->pit[nr].pending > 0 && !d->timer_asserted[nr]) {
+			d->pit[nr].pending --;
+			d->timer_asserted[nr] = 1;
+			INTERRUPT_ASSERT(d->irq_timer[nr]);
+		}
+}
+
+
+/*****************************************************************************/
+/*  HPC1 SCSI DMA  */
+
+
+/*
+ *  The descriptors are three words: the byte count (13 bits), the buffer
+ *  address with the end-of-chain bit 31, and the next descriptor.  A start
+ *  loads the descriptor at the next descriptor pointer.
+ */
+static void ip12_scsi_load(struct ip12_data *d, struct cpu *cpu)
+{
+	uint32_t a = d->scsi_nbdp & 0x0fffffff;
+	uint32_t w0 = ip12_dma_word(d, cpu, a);
+	uint32_t w1 = ip12_dma_word(d, cpu, a + 4);
+	uint32_t w2 = ip12_dma_word(d, cpu, a + 8);
+
+	d->scsi_bc = w0 & 0x1fff;
+	d->scsi_eox = (w1 >> 31) & 1;
+	d->scsi_cbp = w1 & 0x0fffffff;
+	d->scsi_nbdp = w2 & 0x0fffffff;
+
+	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+	    "SCSI DMA descriptor at 0x%08x: %i bytes at 0x%08x%s, next 0x%08x",
+	    a, d->scsi_bc, d->scsi_cbp, d->scsi_eox? " (end)" : "",
+	    d->scsi_nbdp);
+}
+
+static void ip12_scsi_dma(void *extra, struct cpu *cpu, unsigned char *buf,
+	size_t len, int to_memory)
+{
+	struct ip12_data *d = (struct ip12_data *) extra;
+
+	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+	    "SCSI DMA: %i bytes %s memory, ctrl 0x%02x",
+	    (int) len, to_memory? "to" : "from", d->scsi_ctrl);
+
+	while (len > 0) {
+		size_t n;
+
+		if (!(d->scsi_ctrl & SCSI_STARTDMA)) {
+			if (!to_memory)
+				memset(buf, 0, len);
+			return;
+		}
+
+		if (d->scsi_bc == 0) {
+			if (d->scsi_eox) {
+				d->scsi_ctrl &= ~SCSI_STARTDMA;
+				continue;
+			}
+			ip12_scsi_load(d, cpu);
+			continue;
+		}
+
+		n = d->scsi_bc;
+		if (n > len)
+			n = len;
+		ip12_dma_rw(d, cpu, d->scsi_cbp, buf, n, to_memory);
+		buf += n;
+		len -= n;
+		d->scsi_cbp += n;
+		d->scsi_bc -= n;
+	}
+
+	if (d->scsi_bc == 0 && d->scsi_eox)
+		d->scsi_ctrl &= ~SCSI_STARTDMA;
+}
+
+
+/*****************************************************************************/
+/*  Registers  */
+
+
+static uint32_t ip12_read(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
+	uint32_t mask)
+{
+	uint32_t odata = 0;
+
+	/*  Z8530s: four registers each, in the last byte of a word:  */
+	if (addr >= 0x1fb80d00 && addr < 0x1fb80d40) {
+		int n = (addr - 0x1fb80d00) >> 2;
+		if (mask & 0xff)
+			odata = zs_read(d, n >> 2, (n >> 1) & 1, n & 1);
+		return odata;
+	}
+
+	if (addr >= 0x1fb80e00 && addr < 0x1fb80e80) {
+		if (mask & 0xff)
+			odata = dev_dp8573_read(d->rtc, (addr >> 2) & 31);
+		return odata;
+	}
+
+	if (addr >= 0x1fb801f0 && addr < 0x1fb80200) {
+		if (mask & 0xff)
+			odata = pit_read(cpu, d, (addr >> 2) & 3);
+		return odata;
+	}
+
+	if (addr >= 0x1fbe0000 && addr < 0x1fc00000)
+		return d->dsp_ram[(addr - 0x1fbe0000) >> 2];
+
+	if (addr >= 0x1fa10000 && addr < 0x1fa10008) {
+		odata = d->memcfg[(addr >> 2) & 1];
+		return odata;
+	}
+
+	switch (addr) {
+
+	case 0x1fa00000:
+		odata = d->cpu_config;
+		break;
+	case 0x1fa00004:
+		odata = d->sys_mode;
+		break;
+	case 0x1fa00008:
+		odata = d->sysid;
+		break;
+
+	case 0x1fa10200:
+		odata = d->parerr;
+		break;
+	case 0x1fa10204:
+		odata = d->cpu_par_addr;
+		break;
+	case 0x1fa10208:
+		odata = d->dma_par_addr;
+		break;
+
+	case 0x1fa20000: case 0x1fa20004: case 0x1fa20008: case 0x1fa2000c:
+		odata = d->gio_reg[(addr >> 2) & 3];
+		break;
+
+	case 0x1fa80004: case 0x1fa80008: case 0x1fa8000c:
+		odata = d->tw_reg[(addr >> 2) & 3];
+		break;
+
+	case 0x1faa0000: case 0x1faa0004: case 0x1faa0008:
+	case 0x1faa000c: case 0x1faa0010: case 0x1faa0014:
+		odata = d->gdma_reg[(addr - 0x1faa0000) >> 2];
+		break;
+
+	/*  HPC1:  */
+	case 0x1fb80000:	/*  HPC ID  */
+		break;
+	case 0x1fb80088:
+		odata = d->scsi_bc;
+		break;
+	case 0x1fb8008c:
+		odata = d->scsi_cbp | (d->scsi_eox << 31);
+		break;
+	case 0x1fb80090:
+		odata = d->scsi_nbdp;
+		break;
+	case 0x1fb80094:
+		odata = d->scsi_ctrl;
+		break;
+
+	case 0x1fb80120:	/*  WD33C93 auxiliary status (0x122)  */
+		if (mask & 0x0000ff00)
+			odata = dev_wd33c93_aux_r(d->scsi) << 8;
+		break;
+	case 0x1fb80124:	/*  WD33C93 data (0x126)  */
+		if (mask & 0x0000ff00)
+			odata = dev_wd33c93_reg_r(cpu, d->scsi) << 8;
+		break;
+
+	case 0x1fb801bc:
+		if (mask & 0xff)
+			odata = (d->aux & ~AUX_SER_TO_CPU) |
+			    (d->eeprom.dout? AUX_SER_TO_CPU : 0);
+		break;
+
+	/*  INT2:  */
+	case 0x1fb801c0:
+		odata = d->lio_isr & 0xff;
+		break;
+	case 0x1fb801c4:
+		odata = d->lio_imr & 0xff;
+		break;
+	case 0x1fb801c8:
+		odata = d->lio_isr >> 8;
+		break;
+	case 0x1fb801cc:
+		odata = d->lio_imr >> 8;
+		break;
+	case 0x1fb801d0:
+		odata = d->vme_isr;
+		break;
+	case 0x1fb801d4:
+		odata = d->vme_imr[0];
+		break;
+	case 0x1fb801d8:
+		odata = d->vme_imr[1];
+		break;
+	case 0x1fb801dc:
+		odata = d->port_config;
+		break;
+	case 0x1fb801e0:	/*  timer acknowledge  */
+		break;
+
+	case 0x1fbd0000:	/*  board revision  */
+		break;
+
+	case 0x1fb80198:	/*  HPC1HANDTX  */
+		odata = d->dsp_handtx;
+		break;
+	case 0x1fb8019c:	/*  HPC1HANDRX  */
+		odata = d->dsp_handrx;
+		break;
+	case 0x1fb801a0:	/*  HPC1CINTSTAT  */
+		odata = d->dsp_cintstat;
+		break;
+	case 0x1fb801a4:	/*  HPC1CINTMASK  */
+		odata = d->dsp_cintmask;
+		break;
+	case 0x1fb801b0:	/*  HPC1MISCSR  */
+		odata = d->dsp_miscsr;
+		break;
+
+	default:
+		if (addr >= 0x1fb80000 && addr < 0x1fb80200) {
+			odata = d->hpc_reg[(addr - 0x1fb80000) >> 2];
+			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+			    "HPC read from 0x%08x (mask 0x%08x): 0x%08x",
+			    addr, mask, odata);
+			break;
+		}
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "unimplemented read from 0x%08x (mask 0x%08x)",
+		    addr, mask);
+	}
+
+	return odata;
+}
+
+
+static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
+	uint32_t idata, uint32_t mask)
+{
+	if (addr >= 0x1fb80d00 && addr < 0x1fb80d40) {
+		int n = (addr - 0x1fb80d00) >> 2;
+		if (mask & 0xff)
+			zs_write(d, n >> 2, (n >> 1) & 1, n & 1, idata);
+		return;
+	}
+
+	if (addr >= 0x1fb80e00 && addr < 0x1fb80e80) {
+		if (mask & 0xff)
+			dev_dp8573_write(d->rtc, (addr >> 2) & 31, idata);
+		return;
+	}
+
+	if (addr >= 0x1fb801f0 && addr < 0x1fb80200) {
+		if (mask & 0xff)
+			pit_write(cpu, d, (addr >> 2) & 3, idata);
+		return;
+	}
+
+	if (addr >= 0x1fbe0000 && addr < 0x1fc00000) {
+		uint32_t *p = &d->dsp_ram[(addr - 0x1fbe0000) >> 2];
+		*p = ((*p & ~mask) | (idata & mask)) & 0xffffff;
+		return;
+	}
+
+	if (addr >= 0x1fa10000 && addr < 0x1fa10008) {
+		uint32_t *p = &d->memcfg[(addr >> 2) & 1];
+		*p = (*p & ~mask) | (idata & mask);
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "memcfg%i = 0x%08x", (addr >> 2) & 1, *p);
+		return;
+	}
+
+	switch (addr) {
+
+	case 0x1fa00000:
+		if (!(mask & 0xffff))
+			break;
+		d->cpu_config = (d->cpu_config & ~mask) | (idata & mask);
+		if (d->cpu_config & CONFIG_INIT) {
+			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_INFO,
+			    "system reset");
+			d->reset_pending = 1;
+		}
+		if (d->gr1 != NULL)
+			dev_sgi_gr1_reset_line(d->gr1,
+			    (d->cpu_config & CONFIG_GRRESET)? 0 : 1);
+		ip12_parity_update(cpu, d);
+		break;
+	case 0x1fa00004:
+		d->sys_mode = idata;
+		break;
+
+	case 0x1fa10100:	/*  refresh timer  */
+		break;
+
+	case 0x1fa10210:	/*  clear parity error  */
+		d->parerr = 0;
+		break;
+
+	case 0x1fa20000: case 0x1fa20004: case 0x1fa20008: case 0x1fa2000c:
+		d->gio_reg[(addr >> 2) & 3] = idata;
+		break;
+
+	case 0x1fa70000:
+		break;
+	case 0x1fa80004: case 0x1fa80008: case 0x1fa8000c:
+		d->tw_reg[(addr >> 2) & 3] = idata;
+		break;
+
+	case 0x1fa90000:	/*  VME read-modify-write  */
+		d->sysid ^= SID_VMERMW;
+		break;
+
+	case 0x1faa0000: case 0x1faa0004: case 0x1faa0008:
+	case 0x1faa000c: case 0x1faa0010: case 0x1faa0014:
+		d->gdma_reg[(addr - 0x1faa0000) >> 2] = idata;
+		break;
+	case 0x1faa0100:
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_INFO,
+		    "graphics DMA start: not implemented");
+		d->sysid |= SID_GDMARDY;
+		break;
+
+	/*  HPC1:  */
+	case 0x1fb80088:
+		d->scsi_bc = idata & 0x1fff;
+		break;
+	case 0x1fb8008c:
+		d->scsi_cbp = idata & 0x0fffffff;
+		d->scsi_eox = (idata >> 31) & 1;
+		break;
+	case 0x1fb80090:
+		d->scsi_nbdp = idata & 0x0fffffff;
+		break;
+	case 0x1fb80094:
+		if ((idata & SCSI_RESET? 1 : 0) != d->scsi_reset) {
+			d->scsi_reset = idata & SCSI_RESET? 1 : 0;
+			dev_wd33c93_reset_line(d->scsi, d->scsi_reset);
+		}
+		if ((idata & SCSI_STARTDMA) && !(d->scsi_ctrl & SCSI_STARTDMA))
+			ip12_scsi_load(d, cpu);
+		d->scsi_ctrl = idata & (SCSI_TO_MEM | SCSI_STARTDMA);
+		break;
+
+	case 0x1fb80120:
+		if (mask & 0x0000ff00)
+			dev_wd33c93_addr_w(d->scsi, idata >> 8);
+		break;
+	case 0x1fb80124:
+		if (mask & 0x0000ff00)
+			dev_wd33c93_reg_w(cpu, d->scsi, idata >> 8);
+		break;
+
+	case 0x1fb801bc:
+		if (mask & 0xff) {
+			d->aux = idata;
+			d->eeprom.di = (d->aux & AUX_CPU_TO_SER)? 1 : 0;
+			d->eeprom.pre = (d->aux & AUX_NVRAM_PRE)? 1 : 0;
+			eeprom_lines(d, (d->aux & AUX_CONSOLE_CS)? 1 : 0,
+			    (d->aux & AUX_SERCLK)? 1 : 0);
+		}
+		break;
+
+	case 0x1fb801c4:
+		if (mask & 0xff) {
+			d->lio_imr = (d->lio_imr & 0xff00) | (idata & 0xff);
+			ip12_lio_update(d);
+		}
+		break;
+	case 0x1fb801cc:
+		if (mask & 0xff) {
+			d->lio_imr = (d->lio_imr & 0x00ff) |
+			    ((idata & 0xff) << 8);
+			ip12_lio_update(d);
+		}
+		break;
+	case 0x1fb801d4:
+		d->vme_imr[0] = idata;
+		break;
+	case 0x1fb801d8:
+		d->vme_imr[1] = idata;
+		break;
+	case 0x1fb801dc:
+		if (mask & 0xff) {
+			/*  Clearing the retrace interrupt:  */
+			if ((d->port_config & 0x08) && !(idata & 0x08))
+				ip12_lio_set(d, LIO_VR, 0);
+			d->port_config = idata;
+		}
+		break;
+	case 0x1fb801e0:
+		if (mask & 0xff) {
+			if (idata & 1)
+				pit_ack(d, 0);
+			if (idata & 2)
+				pit_ack(d, 1);
+		}
+		break;
+
+	case 0x1fb80198:	/*  HPC1HANDTX: written by the DSP  */
+		break;
+	case 0x1fb8019c:	/*  HPC1HANDRX  */
+		d->dsp_handrx = idata;
+		if (!(d->dsp_miscsr & 0x01)) {
+			/*  The DSP reads it at once:  */
+			d->dsp_cintstat |= 0x04;	/*  HPC1CINT_RX  */
+			ip12_dsp_update(d);
+		}
+		break;
+	case 0x1fb801a0:	/*  HPC1CINTSTAT: writing 0 clears a bit  */
+		d->dsp_cintstat &= idata;
+		ip12_dsp_update(d);
+		break;
+	case 0x1fb801a4:	/*  HPC1CINTMASK  */
+		d->dsp_cintmask = idata & 7;
+		ip12_dsp_update(d);
+		break;
+	case 0x1fb801b0:	/*  HPC1MISCSR  */
+		if ((d->dsp_miscsr & 0x01) && !(idata & 0x01))
+			d->dsp_boot_pending = 2;	/*  out of reset  */
+		if (idata & 0x01) {
+			d->dsp_boot_pending = 0;
+			d->dsp_cintstat = 0;
+			ip12_dsp_update(d);
+		}
+		d->dsp_miscsr = idata;
+		break;
+
+	default:
+		if (addr >= 0x1fb80000 && addr < 0x1fb80200) {
+			uint32_t *p = &d->hpc_reg[(addr - 0x1fb80000) >> 2];
+			*p = (*p & ~mask) | (idata & mask);
+			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+			    "HPC write to 0x%08x: 0x%08x (mask 0x%08x)",
+			    addr, idata, mask);
+			break;
+		}
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "unimplemented write to 0x%08x: 0x%08x (mask 0x%08x)",
+		    addr, idata, mask);
+	}
+}
+
+
+/*
+ *  An interrupt that a write raises is taken before the next instruction,
+ *  as on the real CPU.  (The emulator otherwise looks at interrupts between
+ *  runs of many instructions; IRIX's serial driver enables its transmit
+ *  interrupt, and turns it off again a few instructions later unless the
+ *  interrupt handler has started the output meanwhile.)
+ */
+static void ip12_interrupt_now(struct cpu *cpu)
+{
+	uint32_t status = cpu->cd.mips.coproc[0]->reg[COP0_STATUS];
+	uint32_t cause = cpu->cd.mips.coproc[0]->reg[COP0_CAUSE];
+	int64_t low_pc;
+
+	if (!(status & STATUS_IE) || !(status & cause & STATUS_IM_MASK) ||
+	    cpu->delay_slot || !cpu->running)
+		return;
+
+	low_pc = ((size_t)cpu->cd.mips.next_ic - (size_t)
+	    cpu->cd.mips.cur_ic_page) / sizeof(struct mips_instr_call);
+	if (low_pc < 0 || low_pc > MIPS_IC_ENTRIES_PER_PAGE)
+		return;
+
+	cpu->pc &= ~((MIPS_IC_ENTRIES_PER_PAGE-1) <<
+	    MIPS_INSTR_ALIGNMENT_SHIFT);
+	cpu->pc += (low_pc << MIPS_INSTR_ALIGNMENT_SHIFT);
+	mips_cpu_exception(cpu, EXCEPTION_INT, 0, 0, 0, 0, 0, 0);
+}
+
+
+DEVICE_ACCESS(sgi_ip12)
+{
+	struct ip12_data *d = (struct ip12_data *) extra;
+	uint32_t addr = IP12_IO_BASE + relative_addr;
+	int first = addr & 3;
+	uint32_t mask = 0, word = 0;
+	size_t i;
+
+	/*  A second HPC is not there:  */
+	if (addr >= 0x1fb00000 && addr < 0x1fb80000)
+		return 0;
+
+	if (first + len > 4) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_ERROR,
+		    "unaligned access to 0x%08x, len %i", addr, (int) len);
+		return 0;
+	}
+
+	for (i = 0; i < len; i++)
+		mask |= 0xff000000U >> ((first + i) * 8);
+
+	if (writeflag == MEM_WRITE) {
+		for (i = 0; i < len; i++)
+			word |= data[i] << ((3 - first - i) * 8);
+		ip12_write(cpu, d, addr & ~3, word, mask);
+		ip12_interrupt_now(cpu);
+	} else {
+		word = ip12_read(cpu, d, addr & ~3, mask);
+		for (i = 0; i < len; i++)
+			data[i] = word >> ((3 - first - i) * 8);
+	}
+
+	return 1;
+}
+
+
+/*  The VME bus has no boards, and there are no other HPCs: bus errors.  */
+DEVICE_ACCESS(sgi_ip12_buserr)
+{
+	struct ip12_data *d = (struct ip12_data *) extra;
+
+	if (writeflag == MEM_WRITE) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "write to nothing at 0x%08x", (int) relative_addr);
+		return 1;
+	}
+	return 0;
+}
+
+
+DEVICE_ACCESS(sgi_ip12_nogfx)
+{
+	if (writeflag == MEM_READ)
+		memset(data, 0, len);
+	return 1;
+}
+
+
+DEVICE_ACCESS(sgi_ip12_gfx)
+{
+	struct ip12_data *d = (struct ip12_data *) extra;
+	uint32_t offset = relative_addr & 0x7ffc;
+	int first = relative_addr & 3;
+	uint32_t mask = 0, word = 0;
+	size_t i;
+
+	if (relative_addr >= 0x10000 || first + len > 4) {
+		if (writeflag == MEM_READ)
+			memset(data, 0, len);
+		return 1;
+	}
+
+	for (i = 0; i < len; i++)
+		mask |= 0xff000000U >> ((first + i) * 8);
+
+	if (writeflag == MEM_WRITE) {
+		for (i = 0; i < len; i++)
+			word |= data[i] << ((3 - first - i) * 8);
+		dev_sgi_gr1_write(cpu, d->gr1, offset, word, mask);
+	} else {
+		word = dev_sgi_gr1_read(cpu, d->gr1, offset, mask);
+		for (i = 0; i < len; i++)
+			data[i] = word >> ((3 - first - i) * 8);
+	}
+
+	return 1;
+}
+
+
+/*
+ *  dev_sgi_ip12_init():
+ *
+ *  cpu_path is the path of the CPU's interrupts ("machine[0].cpu[0]").
+ *  Returns the console handle of the first serial port.
+ */
+int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
+	const char *cpu_path, unsigned char *macaddr)
+{
+	struct ip12_data *d;
+	char tmpstr[300];
+	int i, j;
+	static const char *zs_names[N_DUARTS][2] = {
+		{ "mouse", "keyboard" },
+		{ "serial port 1", "serial port 2" },
+		{ "serial port 3", "serial port 4" },
+		{ NULL, NULL } };
+
+	CHECK_ALLOCATION(d = (struct ip12_data *) malloc(sizeof(*d)));
+	memset(d, 0, sizeof(*d));
+	d->machine = machine;
+	d->subsys = debugmsg_register_subsystem("sgi_ip12");
+	d->nvram_file = machine->nvram_filename;
+
+	/*  The CPU numbers its interrupts from 2:  */
+	for (i = 0; i < 2; i++) {
+		snprintf(tmpstr, sizeof(tmpstr), "%s.%i", cpu_path, 3 + i);
+		INTERRUPT_CONNECT(tmpstr, d->irq_lio[i]);
+	}
+	snprintf(tmpstr, sizeof(tmpstr), "%s.5", cpu_path);
+	INTERRUPT_CONNECT(tmpstr, d->irq_timer[0]);
+	snprintf(tmpstr, sizeof(tmpstr), "%s.6", cpu_path);
+	INTERRUPT_CONNECT(tmpstr, d->irq_timer[1]);
+
+	for (i = 0; i < N_LIO; i++) {
+		struct interrupt templ;
+		snprintf(tmpstr, sizeof(tmpstr), "%s.3.ip12.%i", cpu_path, i);
+		memset(&templ, 0, sizeof(templ));
+		templ.line = 1 << i;
+		templ.name = tmpstr;
+		templ.extra = d;
+		templ.interrupt_assert = ip12_lio_assert;
+		templ.interrupt_deassert = ip12_lio_deassert;
+		interrupt_handler_register(&templ);
+	}
+
+	/*  An FPU, and PIC revision 2:  */
+	/*  SID_FPPRES is active low: IRIX's fp_find() takes 0 as present.  */
+	d->sysid = 2 << SID_REV_SHIFT;
+	d->vme_isr = 0x01;
+
+	eeprom_load(d, macaddr);
+	d->eeprom.dout = 1;
+	gettimeofday(&d->pit_epoch, NULL);
+
+	for (i = 0; i < N_DUARTS; i++)
+		for (j = 0; j < 2; j++) {
+			d->zs[i].ch[j].console_handle = -1;
+			if (zs_names[i][j] != NULL)
+				d->zs[i].ch[j].console_handle =
+				    console_start_slave(machine,
+				    zs_names[i][j], i == 1 && j == 0);
+		}
+
+	snprintf(tmpstr, sizeof(tmpstr), "%s.3.ip12.%i", cpu_path, LIO_SCSI);
+	d->scsi = dev_wd33c93_init(machine, tmpstr, 0, ip12_scsi_dma, d);
+
+	d->rtc = dev_dp8573_init(machine, 1, 1970, d->nvram_file,
+	    EEPROM_WORDS * 2);
+
+	memory_device_register(mem, "sgi_ip12", IP12_IO_BASE, IP12_IO_LENGTH,
+	    dev_sgi_ip12_access, d, DM_DEFAULT, NULL);
+	memory_device_register(mem, "sgi_ip12_vme", IP12_VME_BASE,
+	    IP12_VME_LENGTH, dev_sgi_ip12_buserr_access, d, DM_DEFAULT, NULL);
+	memory_device_register(mem, "sgi_ip12_gio", IP12_GIO_BASE,
+	    IP12_GIO_LENGTH, dev_sgi_ip12_buserr_access, d, DM_DEFAULT, NULL);
+
+	if (machine->display_md.in_use) {
+		char tmpstr2[300];
+
+		snprintf(tmpstr, sizeof(tmpstr), "%s.3.ip12.%i", cpu_path,
+		    LIO_GE);
+		snprintf(tmpstr2, sizeof(tmpstr2), "%s.3.ip12.%i", cpu_path,
+		    LIO_FIFO);
+		d->gr1 = dev_sgi_gr1_init(machine, mem, tmpstr, tmpstr2);
+		d->lio_isr |= 1 << LIO_GR1MODE;
+
+		memory_device_register(mem, "sgi_ip12_gfx", IP12_GFX_BASE,
+		    IP12_GFX_LENGTH, dev_sgi_ip12_gfx_access, d, DM_DEFAULT,
+		    NULL);
+	} else
+		memory_device_register(mem, "sgi_ip12_gfx", IP12_GFX_BASE,
+		    IP12_GFX_LENGTH, dev_sgi_ip12_nogfx_access, d, DM_DEFAULT,
+		    NULL);
+
+	machine_add_tickfunction(machine, dev_sgi_ip12_tick, d,
+	    IP12_TICK_SHIFT);
+
+	return d->zs[1].ch[0].console_handle;
+}

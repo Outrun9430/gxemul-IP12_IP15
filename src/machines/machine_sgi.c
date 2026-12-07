@@ -142,13 +142,37 @@ MACHINE_SETUP(sgi)
 		break;
 
 	case 12:
-		strlcat(machineName, " (Iris Indigo IP12)", MACHINE_NAME_MAXBUF);
+		/*
+		 *  Personal IRIS 4D/30 and 4D/35 (and the R3000 Indigo): an
+		 *  R3000A at 33 or 36 MHz with an R3010A FPU.  The CPU
+		 *  board's devices are in dev_sgi_ip12.c.  It runs its real
+		 *  PROM; there is no PROM emulation for it.
+		 */
+		strlcat(machineName, " (Personal IRIS 4D/35)",
+		    MACHINE_NAME_MAXBUF);
 
-		/*  TODO  */
-		/*  33 MHz R3000, according to http://www.irisindigo.com/  */
-		/*  "capable of addressing up to 96MB of memory."  */
+		if (machine->prom_emulation)
+			fatal_error(SUBSYS_MACHINE, "sgi", "The IP12 has no "
+			    "PROM emulation: give it a ROM image.");
 
-		break;
+		if (machine->emulated_hz == 0)
+			machine->emulated_hz = 36000000;
+
+		/*  64 KB instruction cache, 32 KB data cache:  */
+		mips_cpu_set_r3000_cache_sizes(cpu, 65536, 32768);
+
+		snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i]",
+		    machine->path, machine->bootstrap_cpu);
+		machine->main_console_handle = dev_sgi_ip12_init(machine,
+		    mem, tmpstr, macaddr);
+
+		/*  The FPU's interrupt is the CPU's interrupt 0:  */
+		interrupt_disconnect(&cpu->cd.mips.irq_fpu, 0);
+		snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i].2",
+		    machine->path, machine->bootstrap_cpu);
+		INTERRUPT_CONNECT(tmpstr, cpu->cd.mips.irq_fpu);
+
+		return;
 
 	case 19:
 		strlcat(machineName,
@@ -700,7 +724,7 @@ MACHINE_DEFAULT_RAM(sgi)
 	machine->physical_ram_in_mb = 128;
 
 	/*  The Personal IRIS has banks of 4 or 16 MB:  */
-	if (machine->machine_subtype == 6)
+	if (machine->machine_subtype == 6 || machine->machine_subtype == 12)
 		machine->physical_ram_in_mb = 16;
 }
 
@@ -717,7 +741,8 @@ MACHINE_REGISTER(sgi)
 	machine_entry_add_subtype(me, "IP6", 6,
 	    "ip6", "4d20", "personal iris", NULL);
 
-	machine_entry_add_subtype(me, "IP12", 12, "ip12", NULL);
+	machine_entry_add_subtype(me, "IP12", 12,
+	    "ip12", "4d35", "4d30", NULL);
 
 	machine_entry_add_subtype(me, "IP19", 19, "ip19", NULL);
 
