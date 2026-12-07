@@ -450,6 +450,7 @@ struct ge5 {
 struct sgi_gr1_data {
 	struct machine	*machine;
 	int		subsys;
+	int		ge_subsys;	/*  a trace of the microcode  */
 
 	struct interrupt irq_ge;
 	struct interrupt irq_fifo;
@@ -1578,8 +1579,14 @@ static void gr1_fifo_update(struct sgi_gr1_data *d)
 		d->dr[3] &= ~DR3_FIFOFULL;
 
 	assert = d->fifo_len > GR1_FIFO_SIZE / 2;
-	if (assert && !d->fifo_asserted)
+	if (assert && !d->fifo_asserted) {
+		debugmsg(d->subsys, "", VERBOSITY_DEBUG, "FIFO half full: "
+		    "GE state %i pc 0x%04x source %i destination %i reptr "
+		    "0x%02x, RE rdy %i drq %i", d->ge.state, d->ge.pc,
+		    d->ge.source, d->ge.destination, d->ge.reptr, d->re.rdy,
+		    d->re.drq);
 		INTERRUPT_ASSERT(d->irq_fifo);
+	}
 	else if (!assert && d->fifo_asserted)
 		INTERRUPT_DEASSERT(d->irq_fifo);
 	d->fifo_asserted = assert;
@@ -1738,6 +1745,10 @@ static void ge5_run(struct sgi_gr1_data *d, int max_instrs)
 	struct re2 *re = &d->re;
 	struct wtl3132 *fpu = &ge->fpu_chip;
 
+	/*  (The board does nothing while its reset line is asserted.)  */
+	if (d->reset)
+		return;
+
 	while (max_instrs > 0) {
 		switch (ge->state) {
 
@@ -1753,6 +1764,15 @@ static void ge5_run(struct sgi_gr1_data *d, int max_instrs)
 			ge->cond_bus = ge->bus;
 			ge->bus_driven = 0;
 			ge5_decode(ge);
+			debugmsg(d->ge_subsys, "", VERBOSITY_DEBUG,
+			    "pc 0x%04x: %010llx src %u dst %u ctl 0x%x%s "
+			    "op 0x%02x imm 0x%04x, bus 0x%llx, fifo %i",
+			    ge->pc, (unsigned long long)
+			    ge->code[ge->pc & (GE_CODE_WORDS - 1)],
+			    ge->source, ge->destination, ge->control,
+			    ge->secondary? " (2)" : "", ge->operation,
+			    ge->immediate, (unsigned long long) ge->cond_bus,
+			    d->fifo_len);
 			if (ge->secondary)
 				ge5_secondary(d);
 			if (ge->inc_memptr)
@@ -2397,7 +2417,7 @@ void dev_sgi_gr1_write(struct cpu *cpu, struct sgi_gr1_data *d,
 			d->dr[2] = (d->dr[2] & ~DR2_WM) | (idata & DR2_WM);
 			gr1_dirty_all(d);
 		} else if (offset == 0x640) {		/*  clear stall  */
-			if (ge->state == GE_STALL)
+			if (ge->state == GE_STALL && !d->reset)
 				ge->state = GE_DECODE;
 			ge5_run(d, 100000);
 		} else if (offset == 0x780)		/*  clear interrupt  */
@@ -2464,6 +2484,7 @@ struct sgi_gr1_data *dev_sgi_gr1_init(struct machine *machine,
 	memset(d, 0, sizeof(*d));
 	d->machine = machine;
 	d->subsys = debugmsg_register_subsystem("sgi_gr1");
+	d->ge_subsys = debugmsg_register_subsystem("sgi_gr1_ge");
 
 	INTERRUPT_CONNECT(irq_ge, d->irq_ge);
 	INTERRUPT_CONNECT(irq_fifo, d->irq_fifo);

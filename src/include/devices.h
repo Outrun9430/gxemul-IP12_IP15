@@ -626,6 +626,9 @@ int dev_sgi_gr1_dma_read(struct sgi_gr1_data *d, uint32_t *word);
 struct sgi_kbd_data;
 struct sgi_kbd_data *dev_sgi_kbd_init(struct machine *machine,
 	struct scn2681_data *duart);
+struct sgi_kbd_data *dev_sgi_kbd_init_line(struct machine *machine,
+	int (*receive)(void *line, int channel, uint8_t ch), void *line);
+void dev_sgi_kbd_tx(struct sgi_kbd_data *d, int channel, uint8_t ch);
 int dev_sgi_kbd_console_handle(struct sgi_kbd_data *d);
 
 /*  dev_wd33c93.c:  */

@@ -98,7 +98,9 @@
 #define	MOUSE_MAX		127
 
 struct sgi_kbd_data {
-	struct scn2681_data *duart;
+	/*  The serial line, channel 0 the keyboard's and 1 the mouse's:  */
+	int		(*receive)(void *line, int channel, uint8_t ch);
+	void		*line;
 	int		console_handle;
 	int		subsys;
 
@@ -393,7 +395,7 @@ DEVICE_TICK(sgi_kbd)
 
 	/*  One byte to the host:  */
 	if (d->queue_len > 0) {
-		r = dev_scn2681_receive(d->duart, 0, d->queue[d->queue_head]);
+		r = d->receive(d->line, 0, d->queue[d->queue_head]);
 		if (r != 0) {
 			d->queue_head = (d->queue_head + 1) % KBD_QUEUE;
 			d->queue_len --;
@@ -431,7 +433,7 @@ DEVICE_TICK(sgi_kbd)
 		d->mouse_queue_len = 5;
 	}
 
-	r = dev_scn2681_receive(d->duart, 1,
+	r = d->receive(d->line, 1,
 	    d->mouse_queue[d->mouse_queue_len - 1]);
 	if (r > 0)
 		d->mouse_queue_len --;
@@ -447,30 +449,70 @@ int dev_sgi_kbd_console_handle(struct sgi_kbd_data *d)
 
 
 /*
- *  dev_sgi_kbd_init():
+ *  dev_sgi_kbd_tx():
  *
- *  The keyboard is the display's: its console handle is to be the
- *  machine's main console.
+ *  A byte that the host sends on the keyboard's (0) or the mouse's (1)
+ *  channel.
  */
-struct sgi_kbd_data *dev_sgi_kbd_init(struct machine *machine,
-	struct scn2681_data *duart)
+void dev_sgi_kbd_tx(struct sgi_kbd_data *d, int channel, uint8_t ch)
+{
+	if (channel == 0)
+		kbd_tx(d, ch);
+	else
+		mouse_tx(d, ch);
+}
+
+
+/*
+ *  dev_sgi_kbd_init_line():
+ *
+ *  The keyboard and mouse on any serial line: receive(line, channel, ch)
+ *  gives the host a byte, returning 1 if it was taken, 0 if there is no
+ *  room yet, and -1 if the receiver is off; the line's owner passes what
+ *  the host sends to dev_sgi_kbd_tx().  The keyboard is the display's:
+ *  its console handle is to be the machine's main console.
+ */
+struct sgi_kbd_data *dev_sgi_kbd_init_line(struct machine *machine,
+	int (*receive)(void *line, int channel, uint8_t ch), void *line)
 {
 	struct sgi_kbd_data *d;
 
 	CHECK_ALLOCATION(d = (struct sgi_kbd_data *) malloc(sizeof(*d)));
 	memset(d, 0, sizeof(*d));
-	d->duart = duart;
+	d->receive = receive;
+	d->line = line;
 	d->subsys = debugmsg_register_subsystem("sgi_kbd");
 
 	d->console_handle = console_start_slave_inputonly(machine,
 	    "SGI keyboard", 1);
 	console_set_keys_with_modifiers(d->console_handle);
 
-	dev_scn2681_connect(duart, 0, kbd_tx, d);
-	dev_scn2681_connect(duart, 1, mouse_tx, d);
-
 	machine_add_tickfunction(machine, dev_sgi_kbd_tick, d,
 	    KBD_TICK_SHIFT);
+
+	return d;
+}
+
+
+static int scn2681_line_receive(void *line, int channel, uint8_t ch)
+{
+	return dev_scn2681_receive((struct scn2681_data *) line, channel, ch);
+}
+
+
+/*
+ *  dev_sgi_kbd_init():
+ *
+ *  The keyboard and mouse on the two channels of an SCN2681 DUART.
+ */
+struct sgi_kbd_data *dev_sgi_kbd_init(struct machine *machine,
+	struct scn2681_data *duart)
+{
+	struct sgi_kbd_data *d = dev_sgi_kbd_init_line(machine,
+	    scn2681_line_receive, duart);
+
+	dev_scn2681_connect(duart, 0, kbd_tx, d);
+	dev_scn2681_connect(duart, 1, mouse_tx, d);
 
 	return d;
 }

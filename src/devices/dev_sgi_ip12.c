@@ -84,7 +84,8 @@
 #define	IP12_TICK_SHIFT		14
 
 /*  CPU configuration register:  */
-#define	CONFIG_GRRESET		0x8000
+#define	CONFIG_GRRESET		0x8000	/*  0 holds the graphics in reset  */
+#define	CONFIG_GDE		0x0010
 #define	CONFIG_BADPAR		0x2000
 #define	CONFIG_ENPAR		0x0400
 #define	CONFIG_INIT		0x0200
@@ -164,11 +165,16 @@ struct pit_counter {
 
 struct zs_channel {
 	uint8_t		wr[16];
+	uint8_t		wr7p;		/*  the Z85C30's WR7'  */
 	int		ptr;
 	int		console_handle;
 	int		tx_pending;	/*  transmit buffer empty interrupt  */
 	int		tx_busy;	/*  a byte is being sent  */
 	int		ext_pending;
+
+	/*  Bytes from a device on the line (the keyboard or mouse):  */
+	uint8_t		rx_fifo[3];
+	int		rx_len;
 };
 
 struct zs_chip {
@@ -192,7 +198,11 @@ struct ip12_data {
 	uint32_t	cpu_par_addr, dma_par_addr;
 	uint32_t	gio_reg[4];
 	uint32_t	tw_reg[4];
-	uint32_t	gdma_reg[6];
+	uint32_t	gdma_reg[6];	/*  DABR, and the current descriptor  */
+	int		gdma_active;
+	uint32_t	gdma_left;	/*  bytes left of the current line  */
+	int		gdma_lines;	/*  lines left of the descriptor  */
+	uint32_t	gdma_line;	/*  where the current line started  */
 
 	uint16_t	lio_isr;	/*  active high  */
 	uint16_t	lio_imr;
@@ -233,6 +243,7 @@ struct ip12_data {
 	struct dp8573_data *rtc;
 	struct wd33c93_data *scsi;
 	struct sgi_gr1_data *gr1;
+	struct sgi_kbd_data *kbd;	/*  on DUART 0, with the display  */
 
 	int		reset_pending;
 
@@ -434,6 +445,101 @@ static uint32_t ip12_dma_word(struct ip12_data *d, struct cpu *cpu,
 	unsigned char buf[4];
 	ip12_dma_rw(d, cpu, paddr, buf, 4, 0);
 	return (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+}
+
+
+/*
+ *  Graphics DMA: a chain of descriptors (struct gdmada in IP12.h: the
+ *  buffer's physical address, the control word with the byte count, the
+ *  graphics address, the stride and line count, and the next descriptor).
+ *  The control word has the direction (0x2000 = from the graphics), a
+ *  full page (0x40000000) instead of a count, and the last descriptor's
+ *  flag (0x8000).  Words to the graphics go into the GR1's FIFO as data,
+ *  words from it are what the microcode gives with its DMA cycles; when
+ *  the board has no room or no word, the DMA goes on at the next tick.
+ */
+#define	GDMA_REG_DABR		0
+#define	GDMA_REG_BUFADR		1
+#define	GDMA_REG_CTL		2
+#define	GDMA_REG_DEST		3
+#define	GDMA_REG_STRIDE		4
+#define	GDMA_REG_NEXT		5
+#define	GDMA_GTOH		0x2000
+#define	GDMA_LAST		0x8000
+#define	GDMA_FULLPG		0x40000000
+
+static void ip12_gdma_load(struct ip12_data *d, struct cpu *cpu, uint32_t da)
+{
+	int i;
+
+	for (i = 0; i < 5; i++)
+		d->gdma_reg[GDMA_REG_BUFADR + i] = ip12_dma_word(d, cpu,
+		    da + i * 4);
+
+	d->gdma_left = d->gdma_reg[GDMA_REG_CTL] & GDMA_FULLPG? 4096 :
+	    d->gdma_reg[GDMA_REG_CTL] & 0xfff;
+	d->gdma_lines = d->gdma_reg[GDMA_REG_STRIDE] & 0xffff;
+	if (d->gdma_lines == 0)
+		d->gdma_lines = 1;
+	d->gdma_line = d->gdma_reg[GDMA_REG_BUFADR];
+
+	debugmsg_cpu(cpu, d->subsys, "gdma", VERBOSITY_DEBUG,
+	    "descriptor at 0x%08x: buffer 0x%08x, control 0x%08x, "
+	    "graphics 0x%08x, stride/lines 0x%08x, next 0x%08x", da,
+	    d->gdma_reg[GDMA_REG_BUFADR], d->gdma_reg[GDMA_REG_CTL],
+	    d->gdma_reg[GDMA_REG_DEST], d->gdma_reg[GDMA_REG_STRIDE],
+	    d->gdma_reg[GDMA_REG_NEXT]);
+}
+
+static void ip12_gdma_run(struct ip12_data *d, struct cpu *cpu)
+{
+	unsigned char buf[4];
+	uint32_t word, ctl;
+
+	while (d->gdma_active) {
+		ctl = d->gdma_reg[GDMA_REG_CTL];
+
+		while (d->gdma_left > 0) {
+			uint32_t a = d->gdma_reg[GDMA_REG_BUFADR];
+
+			if (d->gr1 == NULL)
+				;
+			else if (ctl & GDMA_GTOH) {
+				if (!dev_sgi_gr1_dma_read(d->gr1, &word))
+					return;
+				buf[0] = word >> 24; buf[1] = word >> 16;
+				buf[2] = word >> 8;  buf[3] = word;
+				ip12_dma_rw(d, cpu, a, buf, 4, 1);
+			} else {
+				if (!dev_sgi_gr1_dma_write(d->gr1,
+				    ip12_dma_word(d, cpu, a)))
+					return;
+			}
+
+			d->gdma_reg[GDMA_REG_BUFADR] = a + 4;
+			d->gdma_left = d->gdma_left > 4? d->gdma_left - 4 : 0;
+		}
+
+		if (--d->gdma_lines > 0) {
+			/*  The next line, a stride on:  */
+			d->gdma_line += d->gdma_reg[GDMA_REG_STRIDE] >> 16;
+			d->gdma_reg[GDMA_REG_BUFADR] = d->gdma_line;
+			d->gdma_left = ctl & GDMA_FULLPG? 4096 : ctl & 0xfff;
+			continue;
+		}
+
+		if (ctl & GDMA_LAST) {
+			d->gdma_active = 0;
+			d->sysid |= SID_GDMARDY;
+			if (d->cpu_config & CONFIG_GDE)
+				ip12_lio_set(d, LIO_GDMA, 1);
+			debugmsg_cpu(cpu, d->subsys, "gdma", VERBOSITY_DEBUG,
+			    "done");
+			return;
+		}
+
+		ip12_gdma_load(d, cpu, d->gdma_reg[GDMA_REG_NEXT] & 0x1fffffff);
+	}
 }
 
 
@@ -858,7 +964,8 @@ static void pit_ack(struct ip12_data *d, int nr)
 
 static int zs_rx_avail(struct zs_channel *c)
 {
-	return c->console_handle >= 0 && console_charavail(c->console_handle);
+	return c->rx_len > 0 ||
+	    (c->console_handle >= 0 && console_charavail(c->console_handle));
 }
 
 /*  The interrupts that a channel has pending (RR3's bits, for channel A
@@ -925,8 +1032,12 @@ static uint8_t zs_read(struct ip12_data *d, int duart, int chan, int data)
 	int reg;
 
 	if (data) {
-		int x = c->console_handle >= 0?
-		    console_readchar(c->console_handle) : -1;
+		int x = -1;
+		if (c->rx_len > 0) {
+			x = c->rx_fifo[0];
+			memmove(c->rx_fifo, c->rx_fifo + 1, --c->rx_len);
+		} else if (c->console_handle >= 0)
+			x = console_readchar(c->console_handle);
 		odata = x < 0? 0 : x;
 		zs_update(d);
 		return odata;
@@ -935,10 +1046,21 @@ static uint8_t zs_read(struct ip12_data *d, int duart, int chan, int data)
 	reg = c->ptr;
 	c->ptr = 0;
 
-	if (duart == 1 && reg != 0)
+	if (reg != 0)
 		debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch %c: "
 		    "rr%i read, rr3 0x%02x", duart, chan? 'A' : 'B', reg,
 		    zs_rr3(z));
+
+	/*  The Z85C30's extended read (WR7' D6) reads back some
+	    write registers:  */
+	if (c->wr7p & 0x40)
+		switch (reg) {
+		case 4:  return c->wr[4];
+		case 5:  return c->wr[5];
+		case 9:  return c->wr[3];
+		case 11: return c->wr[10];
+		case 14: return c->wr7p;
+		}
 
 	switch (reg) {
 	case 0:	/*  The modem lines come to the IP12's DUARTs inverted:
@@ -979,12 +1101,21 @@ static void zs_write(struct ip12_data *d, int duart, int chan, int data,
 	int reg;
 
 	if (data) {
-		if (duart == 1)
-			debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch "
-			    "%c: tx 0x%02x, wr1 0x%02x", duart, chan? 'A' : 'B',
-			    idata, c->wr[1]);
-		if (c->console_handle >= 0)
-			console_putchar(c->console_handle, idata);
+		debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch "
+		    "%c: tx 0x%02x, wr1 0x%02x", duart, chan? 'A' : 'B',
+		    idata, c->wr[1]);
+		if (c->wr[14] & 0x10) {
+			/*  Local loopback: to the channel's own receiver  */
+			if ((c->wr[3] & 0x01) &&
+			    c->rx_len < (int) sizeof(c->rx_fifo))
+				c->rx_fifo[c->rx_len++] = idata;
+		} else {
+			if (c->console_handle >= 0)
+				console_putchar(c->console_handle, idata);
+			if (duart == 0 && d->kbd != NULL)
+				dev_sgi_kbd_tx(d->kbd, chan == 1? 0 : 1,
+				    idata);
+		}
 		/*  The buffer is empty again at the next tick:  */
 		c->tx_busy = 1;
 		c->tx_pending = 0;
@@ -995,9 +1126,8 @@ static void zs_write(struct ip12_data *d, int duart, int chan, int data,
 	reg = c->ptr;
 	c->ptr = 0;
 
-	if (duart == 1)
-		debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch %c: "
-		    "wr%i = 0x%02x", duart, chan? 'A' : 'B', reg, idata);
+	debugmsg(d->subsys, "zs", VERBOSITY_DEBUG, "duart %i ch %c: "
+	    "wr%i = 0x%02x", duart, chan? 'A' : 'B', reg, idata);
 
 	if (reg == 0) {
 		c->ptr = idata & 7;
@@ -1024,11 +1154,14 @@ static void zs_write(struct ip12_data *d, int duart, int chan, int data,
 					z->ch[i].tx_pending = 0;
 					z->ch[i].ext_pending = 0;
 					z->ch[i].wr[1] = 0;
+					z->ch[i].wr7p = 0x20;
 				}
 		}
 	} else if (reg == 8) {
 		zs_write(d, duart, chan, 1, idata);
 		return;
+	} else if (reg == 7 && (c->wr[15] & 0x01)) {
+		c->wr7p = idata;
 	} else {
 		/*  Enabling the transmit interrupt with an empty buffer
 		    interrupts: IRIX's driver starts its output with that,
@@ -1043,6 +1176,26 @@ static void zs_write(struct ip12_data *d, int duart, int chan, int data,
 }
 
 
+/*
+ *  The keyboard (its channel 0) is on DUART 0's channel A, the mouse
+ *  (its channel 1) on channel B.
+ */
+static int ip12_kbd_receive(void *line, int channel, uint8_t ch)
+{
+	struct ip12_data *d = (struct ip12_data *) line;
+	struct zs_channel *c = &d->zs[0].ch[channel == 0? 1 : 0];
+
+	if (!(c->wr[3] & 0x01))		/*  Rx enable  */
+		return -1;
+	if (c->rx_len >= (int) sizeof(c->rx_fifo))
+		return 0;
+
+	c->rx_fifo[c->rx_len++] = ch;
+	zs_update(d);
+	return 1;
+}
+
+
 /*****************************************************************************/
 /*  Reset and tick  */
 
@@ -1054,6 +1207,8 @@ static void ip12_reset(struct ip12_data *d)
 	d->reset_pending = 0;
 
 	d->cpu_config = 0;
+	if (d->gr1 != NULL)
+		dev_sgi_gr1_reset_line(d->gr1, 0);
 	d->memcfg[0] = d->memcfg[1] = 0;
 	d->parerr = 0;
 	d->lio_imr = 0;
@@ -1100,6 +1255,9 @@ DEVICE_TICK(sgi_ip12)
 		} else
 			d->vme_isr |= 0x01;
 	}
+
+	if (d->gdma_active)
+		ip12_gdma_run(d, cpu);
 
 	if (d->dsp_boot_pending > 0 && --d->dsp_boot_pending == 0) {
 		d->dsp_handtx = 0xffff;		/*  "ready", >= 30  */
@@ -1445,6 +1603,8 @@ static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 		if (!(mask & 0xffff))
 			break;
 		d->cpu_config = (d->cpu_config & ~mask) | (idata & mask);
+		if (!(d->cpu_config & CONFIG_GDE))
+			ip12_lio_set(d, LIO_GDMA, 0);
 		if (d->cpu_config & CONFIG_INIT) {
 			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_INFO,
 			    "system reset");
@@ -1452,7 +1612,7 @@ static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 		}
 		if (d->gr1 != NULL)
 			dev_sgi_gr1_reset_line(d->gr1,
-			    (d->cpu_config & CONFIG_GRRESET)? 0 : 1);
+			    (d->cpu_config & CONFIG_GRRESET)? 1 : 0);
 		ip12_parity_update(cpu, d);
 		break;
 	case 0x1fa00004:
@@ -1484,10 +1644,12 @@ static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 	case 0x1faa000c: case 0x1faa0010: case 0x1faa0014:
 		d->gdma_reg[(addr - 0x1faa0000) >> 2] = idata;
 		break;
-	case 0x1faa0100:
-		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_INFO,
-		    "graphics DMA start: not implemented");
-		d->sysid |= SID_GDMARDY;
+	case 0x1faa0100:	/*  start graphics DMA  */
+		d->sysid &= ~SID_GDMARDY;
+		ip12_lio_set(d, LIO_GDMA, 0);
+		ip12_gdma_load(d, cpu, d->gdma_reg[GDMA_REG_DABR] & 0x1fffffff);
+		d->gdma_active = 1;
+		ip12_gdma_run(d, cpu);
 		break;
 
 	/*  HPC1:  */
@@ -1787,6 +1949,9 @@ int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 	for (i = 0; i < N_DUARTS; i++)
 		for (j = 0; j < 2; j++) {
 			d->zs[i].ch[j].console_handle = -1;
+			/*  With a display, DUART 0 has its keyboard and mouse:  */
+			if (i == 0 && machine->display_md.in_use)
+				continue;
 			if (zs_names[i][j] != NULL)
 				d->zs[i].ch[j].console_handle =
 				    console_start_slave(machine,
@@ -1814,6 +1979,7 @@ int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 		snprintf(tmpstr2, sizeof(tmpstr2), "%s.3.ip12.%i", cpu_path,
 		    LIO_FIFO);
 		d->gr1 = dev_sgi_gr1_init(machine, mem, tmpstr, tmpstr2);
+		dev_sgi_gr1_reset_line(d->gr1, 0);
 		d->lio_isr |= 1 << LIO_GR1MODE;
 
 		memory_device_register(mem, "sgi_ip12_gfx", IP12_GFX_BASE,
@@ -1826,6 +1992,11 @@ int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 
 	machine_add_tickfunction(machine, dev_sgi_ip12_tick, d,
 	    IP12_TICK_SHIFT);
+
+	if (machine->display_md.in_use) {
+		d->kbd = dev_sgi_kbd_init_line(machine, ip12_kbd_receive, d);
+		return dev_sgi_kbd_console_handle(d->kbd);
+	}
 
 	return d->zs[1].ch[0].console_handle;
 }
