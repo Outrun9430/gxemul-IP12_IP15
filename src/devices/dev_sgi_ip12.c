@@ -65,10 +65,12 @@
 #include "cop0.h"
 #include "device.h"
 #include "devices.h"
+#include "emul.h"
 #include "interrupt.h"
 #include "machine.h"
 #include "memory.h"
 #include "misc.h"
+#include "net.h"
 
 
 #define	IP12_IO_BASE		0x1fa00000ULL
@@ -129,6 +131,49 @@
 #define	SCSI_FLUSH		0x02
 #define	SCSI_TO_MEM		0x10
 #define	SCSI_STARTDMA		0x80
+
+/*  HPC1 Ethernet registers (offsets from the HPC), and the SEEQ 8003:  */
+#define	ENETX_NDBP		0x10
+#define	ENETX_BC		0x14
+#define	ENETX_CBP		0x20
+#define	ENETX_CFXBP		0x24
+#define	ENETX_PFXBP		0x28
+#define	ENETX_CTL		0x34
+#define	ENETX_CTL_ACTIVE	0x00400000	/*  status: bits 16-23  */
+#define	ENETR_CTL		0x38
+#define	ENETR_CTL_ACTIVE	0x00004000
+#define	ENET_RESET		0x3c
+#define	ENET_RESET_CH		0x01
+#define	ENET_RESET_INT		0x02	/*  read: pending; write 1: clear  */
+#define	ENET_RESET_LOOPBK	0x04
+#define	ENET_RESET_RBO		0x08	/*  receive buffer overflow  */
+#define	ENETR_BC		0x48
+#define	ENETR_NDBP		0x50
+#define	ENETR_CBP		0x54
+#define	ENET_SEEQ		0x100	/*  8 registers, one per word  */
+
+#define	HDD_EOX			0x80000000	/*  word 1: end of chain  */
+#define	HDD_EOP			0x80000000	/*  word 0: end of packet  */
+#define	HDD_OWN			0x40000000
+#define	HDD_INTR		0x00008000
+#define	HDD_BC			0x00001fff
+
+#define	SEEQ_RXCMD		6
+#define	SEEQ_TXCMD		7
+#define	RXCMD_IE_GOOD		0x20
+#define	RXCMD_IE_END		0x10
+#define	RXCMD_REC_MASK		0xc0
+#define	RXCMD_REC_ALL		0x40
+#define	RXCMD_REC_MULTI		0xc0
+#define	RXSTAT_OFLOW		0x01
+#define	RXSTAT_END		0x10
+#define	RXSTAT_GOOD		0x20
+#define	RXSTAT_OLDNEW		0x80
+#define	TXCMD_IE_GOOD		0x08
+#define	TXSTAT_GOOD		0x08
+#define	TXSTAT_OLDNEW		0x80
+
+#define	ENET_MAX_FRAME		1536
 
 #define	EEPROM_WORDS		128
 #define	EEPROM_ABITS		8
@@ -215,7 +260,16 @@ struct ip12_data {
 	int		scsi_eox;
 	int		scsi_reset;	/*  the chip's reset line  */
 
-	/*  HPC1 other registers (Ethernet, parallel port, DSP), kept:  */
+	/*  HPC1 Ethernet, with its SEEQ 8003:  */
+	struct nic_data	nic;
+	uint32_t	ex_ndbp, ex_cbp, ex_cfxbp, ex_pfxbp, ex_ctl;
+	uint32_t	er_ndbp, er_cbp, er_ctl;
+	uint32_t	enet_reset;
+	uint8_t		seeq_rxcmd, seeq_txcmd, seeq_rxstat, seeq_txstat;
+	unsigned char	*rx_packet;
+	int		rx_packet_len;
+
+	/*  HPC1 other registers (parallel port, DSP), kept:  */
 	uint32_t	hpc_reg[0x200 / 4];
 	uint32_t	dsp_ram[0x8000];	/*  24 bits each  */
 
@@ -445,6 +499,284 @@ static uint32_t ip12_dma_word(struct ip12_data *d, struct cpu *cpu,
 	unsigned char buf[4];
 	ip12_dma_rw(d, cpu, paddr, buf, 4, 0);
 	return (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+}
+
+static void ip12_dma_set_word(struct ip12_data *d, struct cpu *cpu,
+	uint32_t paddr, uint32_t w)
+{
+	unsigned char buf[4];
+	buf[0] = w >> 24; buf[1] = w >> 16; buf[2] = w >> 8; buf[3] = w;
+	ip12_dma_rw(d, cpu, paddr, buf, 4, 1);
+}
+
+
+/*
+ *  Ethernet: the HPC1's two DMA channels and a SEEQ 8003.
+ *
+ *  A descriptor is three words: the byte count (and flags), the buffer
+ *  address (bit 31 ends the chain), and the next descriptor.  IRIX keeps
+ *  K1 addresses in them; the HPC uses only the low bits.
+ *
+ *  Receive: each frame goes into the buffer of the descriptor at NDBP as
+ *  two bytes of padding, the frame, and the SEEQ's status byte.  The count
+ *  word is written back with what is left of the buffer, which also clears
+ *  its top bits (IRIX takes bit 31, NetBSD bit 30, as "not filled yet").
+ *  CBP then has that descriptor, NDBP the next one.
+ *
+ *  Transmit: from NDBP, the buffers are sent as frames, each one ending
+ *  at a count word with bit 31.  The HPC1 doesn't mark the descriptors it
+ *  has sent: CBP has the last one, NDBP the one after it.  The SEEQ's
+ *  transmit status is in bits 16-23 of the control register.
+ *
+ *  Both channels interrupt through bit 1 of the reset register.
+ */
+static void ip12_enet_update(struct ip12_data *d)
+{
+	ip12_lio_set(d, LIO_ENET, (d->enet_reset & ENET_RESET_INT) != 0);
+}
+
+static void ip12_enet_interrupt(struct ip12_data *d)
+{
+	d->enet_reset |= ENET_RESET_INT;
+	ip12_enet_update(d);
+}
+
+static void ip12_enet_tx(struct ip12_data *d, struct cpu *cpu)
+{
+	struct net *net = cpu->machine->emul->net;
+	unsigned char frame[ENET_MAX_FRAME];
+	uint32_t a = d->ex_ndbp & 0x0fffffff;
+	int len = 0, n = 0, interrupt = 0;
+
+	while (n++ < 4096) {
+		uint32_t w0 = ip12_dma_word(d, cpu, a);
+		uint32_t w1 = ip12_dma_word(d, cpu, a + 4);
+		uint32_t w2 = ip12_dma_word(d, cpu, a + 8);
+		int bc = w0 & HDD_BC;
+
+		if (len + bc > ENET_MAX_FRAME)
+			bc = ENET_MAX_FRAME - len;
+		ip12_dma_rw(d, cpu, w1 & 0x0fffffff, frame + len, bc, 0);
+		len += bc;
+
+		if (w0 & HDD_INTR)
+			interrupt = 1;
+		if (w0 & HDD_EOP) {
+			if (net != NULL && len > 0) {
+				if (len < 60) {
+					memset(frame + len, 0, 60 - len);
+					len = 60;
+				}
+				net_ethernet_tx(net, &d->nic, frame, len);
+			}
+			len = 0;
+		}
+
+		d->ex_cbp = a;
+		d->ex_ndbp = w2 & 0x1fffffff;
+		if (w1 & HDD_EOX)
+			break;
+		a = w2 & 0x0fffffff;
+	}
+
+	d->seeq_txstat = TXSTAT_GOOD | TXSTAT_OLDNEW;
+	d->ex_ctl = (uint32_t) TXSTAT_GOOD << 16;
+
+	debugmsg_cpu(cpu, d->subsys, "enet", VERBOSITY_DEBUG,
+	    "transmitted %i descriptor(s); next 0x%08x", n, d->ex_ndbp);
+
+	if (interrupt || (d->seeq_txcmd & TXCMD_IE_GOOD))
+		ip12_enet_interrupt(d);
+}
+
+/*  Is a frame for this address, in the receiver's mode?  */
+static int ip12_enet_match(struct ip12_data *d, unsigned char *frame)
+{
+	int mode = d->seeq_rxcmd & RXCMD_REC_MASK;
+
+	if (mode == 0)
+		return 0;
+	if (mode == RXCMD_REC_ALL || net_ether_broadcast(frame))
+		return 1;
+	if (mode == RXCMD_REC_MULTI && net_ether_multicast(frame))
+		return 1;
+	return memcmp(frame, d->nic.mac_address, 6) == 0;
+}
+
+/*  Receives the pending frame; returns 0 if there is no buffer for it.  */
+static int ip12_enet_rx_frame(struct ip12_data *d, struct cpu *cpu)
+{
+	uint32_t a = d->er_ndbp & 0x0fffffff;
+	uint32_t w0, w1, w2, buf;
+	int avail, len = d->rx_packet_len, n;
+	uint8_t status = RXSTAT_END | RXSTAT_GOOD | RXSTAT_OLDNEW;
+	unsigned char pad[60];
+
+	if (!(d->er_ctl & ENETR_CTL_ACTIVE))
+		return 0;
+
+	w0 = ip12_dma_word(d, cpu, a);
+	w1 = ip12_dma_word(d, cpu, a + 4);
+	w2 = ip12_dma_word(d, cpu, a + 8);
+	avail = w0 & HDD_BC;
+	buf = w1 & 0x0fffffff;
+
+	if (len + 3 > avail) {
+		len = avail - 3;
+		if (len < 0)
+			len = 0;
+		status = RXSTAT_END | RXSTAT_OFLOW | RXSTAT_OLDNEW;
+	}
+
+	memset(pad, 0, sizeof(pad));
+	ip12_dma_rw(d, cpu, buf, pad, 2, 1);
+	ip12_dma_rw(d, cpu, buf + 2, d->rx_packet, len, 1);
+	n = len;
+	if (n < 60 && status & RXSTAT_GOOD && avail >= 60 + 3) {
+		/*  A short frame comes with the padding of the wire:  */
+		ip12_dma_rw(d, cpu, buf + 2 + n, pad, 60 - n, 1);
+		n = 60;
+	}
+	ip12_dma_rw(d, cpu, buf + 2 + n, &status, 1, 1);
+	ip12_dma_set_word(d, cpu, a, avail - (n + 3));
+
+	d->seeq_rxstat = status;
+	d->er_cbp = a;
+	d->er_ndbp = w2 & 0x1fffffff;
+	if (w1 & HDD_EOX)
+		d->er_ctl &= ~ENETR_CTL_ACTIVE;
+
+	debugmsg_cpu(cpu, d->subsys, "enet", VERBOSITY_DEBUG,
+	    "received %i bytes into 0x%08x", d->rx_packet_len, buf);
+
+	if (d->seeq_rxcmd & (RXCMD_IE_GOOD | RXCMD_IE_END))
+		ip12_enet_interrupt(d);
+	return 1;
+}
+
+static void ip12_enet_tick(struct ip12_data *d, struct cpu *cpu)
+{
+	struct net *net = cpu->machine->emul->net;
+	int n = 0;
+
+	if (net == NULL || (d->enet_reset & ENET_RESET_CH))
+		return;
+
+	while (n++ < 8) {
+		if (d->rx_packet == NULL) {
+			if (!net_ethernet_rx_avail(net, &d->nic))
+				break;
+			net_ethernet_rx(net, &d->nic, &d->rx_packet,
+			    &d->rx_packet_len);
+			if (d->rx_packet == NULL)
+				break;
+			if (d->rx_packet_len < 14 ||
+			    !ip12_enet_match(d, d->rx_packet)) {
+				free(d->rx_packet);
+				d->rx_packet = NULL;
+				continue;
+			}
+		}
+		if (!ip12_enet_rx_frame(d, cpu))
+			break;
+		free(d->rx_packet);
+		d->rx_packet = NULL;
+	}
+}
+
+static void ip12_enet_reset(struct ip12_data *d)
+{
+	d->ex_ctl = d->er_ctl = 0;
+	d->seeq_rxcmd = d->seeq_txcmd = 0;
+	if (d->rx_packet != NULL) {
+		free(d->rx_packet);
+		d->rx_packet = NULL;
+	}
+}
+
+static uint32_t ip12_enet_read(struct ip12_data *d, uint32_t off)
+{
+	switch (off) {
+	case ENETX_NDBP:	return d->ex_ndbp;
+	case ENETX_CBP:		return d->ex_cbp;
+	case ENETX_CFXBP:	return d->ex_cfxbp;
+	case ENETX_PFXBP:	return d->ex_pfxbp;
+	case ENETX_CTL:		return d->ex_ctl;
+	case ENETR_CTL:		return d->er_ctl;
+	case ENET_RESET:	return d->enet_reset;
+	case ENETR_NDBP:	return d->er_ndbp;
+	case ENETR_CBP:		return d->er_cbp;
+	case ENET_SEEQ + 4 * SEEQ_RXCMD:
+		return d->seeq_rxstat;
+	case ENET_SEEQ + 4 * SEEQ_TXCMD:
+		return d->seeq_txstat;
+	}
+	return d->hpc_reg[off >> 2];
+}
+
+static void ip12_enet_write(struct ip12_data *d, struct cpu *cpu,
+	uint32_t off, uint32_t idata)
+{
+	switch (off) {
+	case ENETX_NDBP:
+		d->ex_ndbp = idata & 0x1fffffff;
+		break;
+	case ENETX_CBP:
+		d->ex_cbp = idata & 0x1fffffff;
+		break;
+	case ENETX_CFXBP:
+		d->ex_cfxbp = idata & 0x1fffffff;
+		break;
+	case ENETX_PFXBP:
+		d->ex_pfxbp = idata & 0x1fffffff;
+		break;
+	case ENETX_CTL:
+		d->ex_ctl = 0;
+		if (idata & ENETX_CTL_ACTIVE && !(d->enet_reset & ENET_RESET_CH))
+			ip12_enet_tx(d, cpu);
+		break;
+	case ENETR_CTL:
+		d->er_ctl = idata & ENETR_CTL_ACTIVE;
+		break;
+	case ENET_RESET:
+		if (idata & ENET_RESET_CH)
+			ip12_enet_reset(d);
+		if (idata & ENET_RESET_INT)
+			d->enet_reset &= ~ENET_RESET_INT;
+		if (idata & ENET_RESET_RBO)
+			d->enet_reset &= ~ENET_RESET_RBO;
+		d->enet_reset = (d->enet_reset & (ENET_RESET_INT |
+		    ENET_RESET_RBO)) | (idata & (ENET_RESET_CH |
+		    ENET_RESET_LOOPBK));
+		ip12_enet_update(d);
+		break;
+	case ENETR_NDBP:
+		d->er_ndbp = idata & 0x1fffffff;
+		break;
+	case ENETR_CBP:
+		d->er_cbp = idata & 0x1fffffff;
+		break;
+	default:
+		if (off >= ENET_SEEQ && off < ENET_SEEQ + 0x20) {
+			int r = (off - ENET_SEEQ) >> 2;
+			if (r < 6)
+				d->nic.mac_address[r] = idata;
+			else if (r == SEEQ_RXCMD) {
+				d->seeq_rxcmd = idata;
+				d->nic.promiscuous_mode = (idata &
+				    RXCMD_REC_MASK) == RXCMD_REC_ALL;
+			} else
+				d->seeq_txcmd = idata;
+		}
+		d->hpc_reg[off >> 2] = idata;
+	}
+}
+
+static int ip12_is_enet(uint32_t addr)
+{
+	uint32_t off = addr - 0x1fb80000;
+	return addr >= 0x1fb80000 && ((off >= 0x10 && off < 0x58) ||
+	    (off >= ENET_SEEQ && off < ENET_SEEQ + 0x20));
 }
 
 
@@ -1225,6 +1557,9 @@ static void ip12_reset(struct ip12_data *d)
 	d->dsp_miscsr = 0x01;		/*  the DSP starts in reset  */
 	d->dsp_cintstat = d->dsp_cintmask = 0;
 	d->dsp_boot_pending = 0;
+	ip12_enet_reset(d);
+	d->enet_reset = 0;
+	ip12_lio_set(d, LIO_ENET, 0);
 	ip12_lio_update(d);
 
 	for (nr = 0; nr < 3; nr++) {
@@ -1266,6 +1601,8 @@ DEVICE_TICK(sgi_ip12)
 
 	if (d->gdma_active)
 		ip12_gdma_run(d, cpu);
+
+	ip12_enet_tick(d, cpu);
 
 	if (d->dsp_boot_pending > 0 && --d->dsp_boot_pending == 0) {
 		d->dsp_handtx = 0xffff;		/*  "ready", >= 30  */
@@ -1410,6 +1747,9 @@ static uint32_t ip12_read(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 	uint32_t mask)
 {
 	uint32_t odata = 0;
+
+	if (ip12_is_enet(addr))
+		return ip12_enet_read(d, addr - 0x1fb80000);
 
 	/*  Z8530s: four registers each, in the last byte of a word:  */
 	if (addr >= 0x1fb80d00 && addr < 0x1fb80d40) {
@@ -1572,6 +1912,15 @@ static uint32_t ip12_read(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 	uint32_t idata, uint32_t mask)
 {
+	if (ip12_is_enet(addr)) {
+		uint32_t off = addr - 0x1fb80000;
+		if (mask != 0xffffffff)
+			idata = (ip12_enet_read(d, off) & ~mask) |
+			    (idata & mask);
+		ip12_enet_write(d, cpu, off, idata);
+		return;
+	}
+
 	if (addr >= 0x1fb80d00 && addr < 0x1fb80d40) {
 		int n = (addr - 0x1fb80d00) >> 2;
 		if (mask & 0xff)
@@ -1971,6 +2320,13 @@ int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 
 	d->rtc = dev_dp8573_init(machine, 1, 1970, d->nvram_file,
 	    EEPROM_WORDS * 2);
+
+	/*  The address IRIX gives the SEEQ is the EEPROM's:  */
+	for (i = 0; i < 6; i++)
+		d->nic.mac_address[i] = d->eeprom.word[(122 + i) / 2] >>
+		    ((i & 1)? 0 : 8);
+	if (machine->emul->net != NULL)
+		net_add_nic(machine->emul->net, &d->nic);
 
 	memory_device_register(mem, "sgi_ip12", IP12_IO_BASE, IP12_IO_LENGTH,
 	    dev_sgi_ip12_access, d, DM_DEFAULT, NULL);
