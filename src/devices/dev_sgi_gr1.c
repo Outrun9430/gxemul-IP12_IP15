@@ -344,6 +344,8 @@ enum { RE_IDLE, RE_DMA_R, RE_DMA_W };
 struct re2 {
 	int		state;
 	int		rdy, drq;
+	unsigned int	first_pix;	/*  the first pixel's place in the
+					    first word of a packed write  */
 
 	uint32_t	reg[64];
 
@@ -1356,7 +1358,9 @@ static void re2_write_buffer(struct sgi_gr1_data *d)
 	unsigned int i, mode = re->reg[RE_UPACMODE];
 
 	if (re->state == RE_DMA_W) {
-		for (i = 0; i <= mode && re->numpix > 0; i++) {
+		i = re->first_pix;
+		re->first_pix = 0;
+		for (; i <= mode && re->numpix > 0; i++) {
 			int x = re->x >> 14, y = re->y >> 14;
 			uint32_t data = re->reg[RE_RWDATA];
 			uint32_t auxmask = re->reg[RE_AUXMASK];
@@ -1402,6 +1406,18 @@ static void re2_write_buffer(struct sgi_gr1_data *d)
 			re2_increment(re);
 			re->numpix --;
 		}
+	}
+
+	else {
+		/*  The half-word (or byte) address register tells where in
+		    the first word the first pixel is: rows of a packed
+		    image need not start on a word.  */
+		if (mode == 1)
+			re->first_pix = (re->reg[RE_HADDR] >> 1) & 1;
+		else if (mode == 3)
+			re->first_pix = re->reg[RE_HADDR] & 3;
+		else
+			re->first_pix = 0;
 	}
 
 	re->state = re->numpix > 0? RE_DMA_W : RE_IDLE;

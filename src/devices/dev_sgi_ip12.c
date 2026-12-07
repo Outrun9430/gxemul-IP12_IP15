@@ -457,6 +457,7 @@ static uint32_t ip12_dma_word(struct ip12_data *d, struct cpu *cpu,
  *  flag (0x8000).  Words to the graphics go into the GR1's FIFO as data,
  *  words from it are what the microcode gives with its DMA cycles; when
  *  the board has no room or no word, the DMA goes on at the next tick.
+ *  The descriptor address register follows the chain.
  */
 #define	GDMA_REG_DABR		0
 #define	GDMA_REG_BUFADR		1
@@ -527,6 +528,13 @@ static void ip12_gdma_run(struct ip12_data *d, struct cpu *cpu)
 			d->gdma_left = ctl & GDMA_FULLPG? 4096 : ctl & 0xfff;
 			continue;
 		}
+
+		/*  The descriptor address register follows the chain: after
+		    the last descriptor it has that one's next, and a start
+		    goes on from there (IRIX chains one descriptor for each
+		    line of a rectangle, each the last, and starts the DMA
+		    again for each line).  */
+		d->gdma_reg[GDMA_REG_DABR] = d->gdma_reg[GDMA_REG_NEXT];
 
 		if (ctl & GDMA_LAST) {
 			d->gdma_active = 0;
