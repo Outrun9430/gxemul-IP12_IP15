@@ -71,6 +71,8 @@
 #include "memory.h"
 #include "misc.h"
 #include "net.h"
+#include "dsp56k.h"
+#include "audio_out.h"
 
 
 #define	IP12_IO_BASE		0x1fa00000ULL
@@ -274,13 +276,36 @@ struct ip12_data {
 	uint32_t	dsp_ram[0x8000];	/*  24 bits each  */
 
 	/*
-	 *  The 56001 DSP itself isn't emulated.  Only its host handshake
-	 *  is: once released from reset it posts a "ready" word in HANDTX,
-	 *  and it reads every word the CPU writes to HANDRX.
+	 *  The audio DSP (a 56001 at 20 MHz, 10 MIPS) and its side of the
+	 *  HPC1.  The DSP and the CPU share the 32K SRAM (dsp_ram) and the
+	 *  HPC1's DMA engine; HANDTX/HANDRX and the two interrupt status
+	 *  registers are how they signal each other.
 	 */
 	uint8_t		dsp_cintstat, dsp_cintmask, dsp_miscsr;
 	uint16_t	dsp_handtx, dsp_handrx;
-	int		dsp_boot_pending;
+	struct dsp56k	dsp;
+	struct cpu	*dsp_cpu;	/*  for DMA, set by the tick  */
+	int		dsp_running;
+	double		dsp_t0;		/*  pit_now at cycle 0  */
+	uint32_t	dsp_intstat, dsp_intmask;	/*  the DSP's view  */
+	int64_t		dsp_dma_done;	/*  cycle, or -1  */
+	int		dsp_dma_from_host;
+	uint32_t	dsp_mdac[2];	/*  output gains: [0] right, [1] left  */
+	int		dsp_debug;
+	uint32_t	dsp_hw_n, dsp_hw_lo, dsp_hw_hi;
+	uint32_t	dsp_dma_last[8];
+
+	/*  The audio interface chip on port B, and the SSI clock:  */
+	uint8_t		achip[32];
+	uint32_t	achip_last_pbd;
+	int		audio_rate;
+	int64_t		ssi_next;	/*  cycle of the next SSI word  */
+	double		ssi_frac;
+	int		ssi_slot;	/*  0 = left, 1 = right  */
+	int16_t		ssi_left;
+	int16_t		audio_buf[2048 * 2];
+	int		audio_n;
+	struct audio_out *audio;
 
 	struct eeprom	eeprom;
 	const char	*nvram_file;
@@ -359,6 +384,8 @@ static void ip12_lio_set(struct ip12_data *d, int nr, int level)
 static void ip12_dsp_update(struct ip12_data *d)
 {
 	ip12_lio_set(d, LIO_DSP, (d->dsp_cintstat & d->dsp_cintmask & 7) != 0);
+	dsp56k_set_irqa(&d->dsp, (d->dsp_intstat & d->dsp_intmask) != 0 ||
+	    (d->dsp_miscsr & 0x02));
 }
 
 
@@ -507,6 +534,380 @@ static void ip12_dma_set_word(struct ip12_data *d, struct cpu *cpu,
 	unsigned char buf[4];
 	buf[0] = w >> 24; buf[1] = w >> 16; buf[2] = w >> 8; buf[3] = w;
 	ip12_dma_rw(d, cpu, paddr, buf, 4, 1);
+}
+
+
+/*****************************************************************************/
+/*  HPC1 audio DSP  */
+
+
+/*
+ *  How the DSP's address spaces land in the 32K SRAM: Y addresses
+ *  directly, P and X addresses with A14 inverted (so P:$E000, where the
+ *  DSP starts, is SRAM $2000, and X:a is a different word than Y:a).
+ *  The CPU sees SRAM word i at 0x1fbe0000 + 4 * i.
+ */
+static int dsp_sram_index(int space, uint16_t addr)
+{
+	if (space != DSP_SPACE_Y)
+		addr ^= 0x4000;
+	return addr & 0x7fff;
+}
+
+#define	DSP_HZ			10000000.0	/*  instruction cycles  */
+#define	DSP_COUNTER_DIV		10		/*  COUNTER runs at 1 MHz  */
+
+#define	HPC1_DSP_REG(n)		d->hpc_reg[(0x180 >> 2) + (n)]
+#define	DSPR_BYTECNT		0
+#define	DSPR_GIOADDL		1
+#define	DSPR_GIOADDM		2
+#define	DSPR_PBUSADD		3
+#define	DSPR_DMACTRL		4
+#define	DSPR_INTCONF		10
+#define	DSPR_INTPOL		11
+#define	DSPR_BURSTCTL		13
+
+static uint32_t dsp_counter(struct ip12_data *d)
+{
+	return (uint32_t)(d->dsp.cycles / DSP_COUNTER_DIV) & 0xffffff;
+}
+
+/*
+ *  The HPC1's DMA between the SRAM and GIO memory.  The count is in SRAM
+ *  words, one 32-bit GIO word each; the PBus address is a Y address.
+ *  From the DSP to GIO, the MISCSR sign extension mode applies.
+ */
+static void dsp_dma(struct ip12_data *d)
+{
+	struct cpu *cpu = d->dsp_cpu;
+	uint32_t count = HPC1_DSP_REG(DSPR_BYTECNT) & 0xffff;
+	uint32_t gio = ((HPC1_DSP_REG(DSPR_GIOADDM) & 0xffff) << 16) |
+	    (HPC1_DSP_REG(DSPR_GIOADDL) & 0xffff);
+	uint32_t pbus = HPC1_DSP_REG(DSPR_PBUSADD) & 0xffff;
+	uint32_t ctrl = HPC1_DSP_REG(DSPR_DMACTRL);
+	uint32_t i;
+
+	if (cpu == NULL)
+		return;
+
+	if (d->dsp_debug >= 2) {
+		/*  Each transfer once per new content (polling repeats).  */
+		uint32_t h = gio * 31 + pbus * 7 + ctrl + count, w[6];
+		int n = count < 6? count : 6;
+		for (i = 0; i < (uint32_t)n; i++) {
+			if (ctrl & 2)
+				w[i] = d->dsp_ram[dsp_sram_index(DSP_SPACE_Y,
+				    pbus + i)];
+			else
+				w[i] = ip12_dma_word(d, cpu, (gio + i * 4) &
+				    0x1ffffffc);
+			h = h * 1000003 + w[i];
+		}
+		if (h != d->dsp_dma_last[gio & 7] || d->dsp_debug >= 3) {
+			d->dsp_dma_last[gio & 7] = h;
+			fprintf(stderr, "[ dsp dma: %s %u words, gio 0x%08x, "
+			    "pbus y:%04x, ctrl %x, miscsr %02x, pc %04x:",
+			    (ctrl & 2)? "dsp->gio" : "gio->dsp", count, gio,
+			    pbus, ctrl, d->dsp_miscsr, d->dsp.pc);
+			for (i = 0; i < (uint32_t)n; i++)
+				fprintf(stderr, " %08x", w[i]);
+			fprintf(stderr, " ]\n");
+		}
+	}
+
+	for (i = 0; i < count; i++) {
+		uint32_t *p = &d->dsp_ram[dsp_sram_index(DSP_SPACE_Y,
+		    pbus + i)];
+		uint32_t a = (gio + i * 4) & 0x1ffffffc;
+		if (ctrl & 2) {
+			uint32_t v = *p;
+			switch (d->dsp_miscsr & 0x70) {
+			case 0x70: v = (uint32_t)(int32_t)(int8_t)v; break;
+			case 0x60: v = (uint32_t)(int32_t)(int16_t)v; break;
+			case 0x40: v = (uint32_t)((int32_t)(v << 8) >> 8); break;
+			}
+			ip12_dma_set_word(d, cpu, a, v);
+		} else
+			*p = ip12_dma_word(d, cpu, a) & 0xffffff;
+	}
+}
+
+static void dsp_dma_start(struct ip12_data *d, int from_host)
+{
+	uint32_t count = HPC1_DSP_REG(DSPR_BYTECNT) & 0xffff;
+	d->dsp_dma_from_host = from_host;
+	d->dsp_dma_done = d->dsp.cycles + 20 + count * 4;
+}
+
+static void dsp_dma_finish(struct ip12_data *d)
+{
+	dsp_dma(d);
+	d->dsp_dma_done = -1;
+	HPC1_DSP_REG(DSPR_DMACTRL) &= ~1;
+	if (d->dsp_dma_from_host)
+		d->dsp_cintstat |= 0x01;	/*  HPC1CINT_DMA  */
+	else
+		d->dsp_intstat |= 0x01;
+	ip12_dsp_update(d);
+}
+
+static uint32_t dsp_ext_read(void *owner, int space, uint16_t addr)
+{
+	struct ip12_data *d = (struct ip12_data *) owner;
+
+	if (space != DSP_SPACE_Y || addr < 0xffc0)
+		return d->dsp_ram[dsp_sram_index(space, addr)];
+
+	switch (addr) {
+	case 0xffe0: case 0xffe1: case 0xffe2: case 0xffe3: case 0xffe4:
+	case 0xffea: case 0xffeb: case 0xffed:
+		return HPC1_DSP_REG(addr - 0xffe0);
+	case 0xffe5:	return dsp_counter(d);
+	case 0xffe6:	return d->dsp_handtx;
+	case 0xffe7:	return d->dsp_handrx;
+	case 0xffe8:	return d->dsp_intstat;
+	case 0xffe9:	return d->dsp_intmask;
+	case 0xffec:	return d->dsp_miscsr;
+	case 0xfffc:	return d->dsp_mdac[0];
+	case 0xfffd:	return d->dsp_mdac[1];
+	}
+	return 0;
+}
+
+static void dsp_ext_write(void *owner, int space, uint16_t addr,
+	uint32_t v)
+{
+	struct ip12_data *d = (struct ip12_data *) owner;
+
+	if (space != DSP_SPACE_Y || addr < 0xffc0) {
+		d->dsp_ram[dsp_sram_index(space, addr)] = v;
+		return;
+	}
+
+	switch (addr) {
+	case 0xffe0: case 0xffe1: case 0xffe2: case 0xffe3:
+	case 0xffea: case 0xffeb: case 0xffed:
+		HPC1_DSP_REG(addr - 0xffe0) = v & 0xffff;
+		break;
+	case 0xffe4:
+		HPC1_DSP_REG(DSPR_DMACTRL) = v & 7;
+		if (v & 1)
+			dsp_dma_start(d, 0);
+		break;
+	case 0xffe6:
+		d->dsp_handtx = v;
+		d->dsp_cintstat |= 0x02;	/*  HPC1CINT_TX  */
+		if (d->dsp_debug > 1)
+			fprintf(stderr, "[ dsp: HANDTX %04x, pc %04x ]\n",
+			    v & 0xffff, d->dsp.pc);
+		ip12_dsp_update(d);
+		break;
+	case 0xffe8:
+		/*  Writing 0 clears a bit.  When the DSP clears bit 7 (the
+		    CPU wrote HANDRX), the CPU sees that HANDRX was read.  */
+		if ((d->dsp_intstat & 0x80) && !(v & 0x80))
+			d->dsp_cintstat |= 0x04;	/*  HPC1CINT_RX  */
+		d->dsp_intstat &= v;
+		ip12_dsp_update(d);
+		break;
+	case 0xffe9:
+		d->dsp_intmask = v & 0xffff;
+		ip12_dsp_update(d);
+		break;
+	case 0xffec:
+		/*  The DSP sets the SRAM size and the sign extension mode;
+		    reset and /IRQA are the CPU's.  */
+		d->dsp_miscsr = (d->dsp_miscsr & 0x07) | (v & 0xf8);
+		break;
+	case 0xfffc:
+	case 0xfffd:
+		if (d->dsp_debug && d->dsp_mdac[addr & 1] != (v & 0xff))
+			fprintf(stderr, "[ dsp: MDAC %c = %02x ]\n",
+			    (addr & 1)? 'L' : 'R', v & 0xff);
+		d->dsp_mdac[addr & 1] = v & 0xff;
+		break;
+	}
+}
+
+/*
+ *  The audio interface chip's registers are written over port B: data
+ *  in bits 0-7, the register in bits 8-12, bit 13 high for a write, and
+ *  a low pulse on bit 14 as the strobe.
+ */
+static void dsp_audio_rate_update(struct ip12_data *d);
+static void dsp_flush_audio(struct ip12_data *d);
+
+static void dsp_portb_write(void *owner, uint32_t pbd, uint32_t ddr)
+{
+	struct ip12_data *d = (struct ip12_data *) owner;
+	uint32_t last = d->achip_last_pbd;
+
+	d->achip_last_pbd = pbd;
+	if (!(last & 0x4000) && (pbd & 0x4000) && (pbd & 0x2000) &&
+	    (ddr & 0xff) == 0xff) {
+		int reg = (pbd >> 8) & 0x1f;
+		if (d->dsp_debug && d->achip[reg] != (pbd & 0xff))
+			fprintf(stderr, "[ dsp: audio chip reg %02x = %02x ]\n",
+			    reg, pbd & 0xff);
+		if (reg == 0x02 && !(d->achip[2] & 1) && (pbd & 1)) {
+			/*
+			 *  The chip starts its serial clocks: the first word
+			 *  the DSP sends goes to the left channel.
+			 */
+			d->ssi_slot = 0;
+			d->ssi_frac = 0;
+			d->ssi_next = d->dsp.cycles + 1;
+		}
+		d->achip[reg] = pbd & 0xff;
+		dsp_audio_rate_update(d);
+	}
+}
+
+static uint32_t dsp_portb_read(void *owner, uint32_t pbd, uint32_t ddr)
+{
+	struct ip12_data *d = (struct ip12_data *) owner;
+	return d->achip[(pbd >> 8) & 0x1f];
+}
+
+static void dsp_audio_rate_update(struct ip12_data *d)
+{
+	/*
+	 *  Register $0a: the low bits pick the clock (1 = 48 kHz, 3 = 32 kHz,
+	 *  5 = 44.1 kHz) and the high nibble plus one divides it.  Found by
+	 *  setting the rates of libaudio's AL_OUTPUT_RATE:
+	 *  48000 01, 44100 05, 32000 03, 22050 15, 16000 21, 11025 35, 8000 51.
+	 */
+	uint8_t r = d->achip[0x0a];
+	int base = (r & 4)? 44100 : (r & 2)? 32000 : 48000;
+	int rate = base / (((r >> 4) & 15) + 1);
+
+	if (rate != d->audio_rate) {
+		dsp_flush_audio(d);
+		if (d->dsp_debug && d->audio_rate != 0)
+			fprintf(stderr, "[ dsp: audio rate %d ]\n", rate);
+		d->audio_rate = rate;
+	}
+}
+
+static void dsp_flush_audio(struct ip12_data *d)
+{
+	if (d->audio_n > 0 && d->audio != NULL)
+		audio_out_write(d->audio, d->audio_buf, d->audio_n,
+		    d->audio_rate);
+	d->audio_n = 0;
+}
+
+/*  One word through the SSI (half a stereo frame).  */
+static void dsp_ssi_word(struct ip12_data *d)
+{
+	uint32_t tx = 0;
+	int16_t s;
+
+	dsp56k_ssi_frame(&d->dsp, 0, &tx);
+	s = (int16_t)(tx >> 8);
+	if (d->ssi_slot == 0) {
+		d->ssi_left = s;
+		d->ssi_slot = 1;
+		return;
+	}
+	d->ssi_slot = 0;
+	/*  The MDACs: 0-255, the value of AL_LEFT/RIGHT_SPEAKER_GAIN.  */
+	d->audio_buf[d->audio_n * 2] = d->ssi_left * (int)d->dsp_mdac[1] / 255;
+	d->audio_buf[d->audio_n * 2 + 1] = s * (int)d->dsp_mdac[0] / 255;
+	if (++d->audio_n >= 2048)
+		dsp_flush_audio(d);
+}
+
+static void dsp_reset(struct ip12_data *d, int hold)
+{
+	if (hold) {
+		d->dsp_running = 0;
+		d->dsp.halted = 1;
+		d->dsp_intstat = d->dsp_intmask = 0;
+		d->dsp_dma_done = -1;
+		return;
+	}
+	dsp56k_reset(&d->dsp, 2);
+	d->dsp.cycles = 0;
+	d->dsp_t0 = d->pit_now;
+	d->dsp_running = 1;
+	d->dsp_intstat = d->dsp_intmask = 0;
+	d->dsp_dma_done = -1;
+	d->ssi_next = 0;
+	d->ssi_frac = 0;
+	d->ssi_slot = 0;
+	dsp_audio_rate_update(d);
+	if (d->dsp_debug) {
+		int i, n = 0;
+		fprintf(stderr, "[ dsp: out of reset, P:$e000 = %06x ]\n",
+		    d->dsp_ram[0x2000]);
+		for (i = 0; i < 0x8000 && n < 8; i++)
+			if (d->dsp_ram[i] == 0x08f4be) {
+				fprintf(stderr, "[ dsp: 08f4be at SRAM %04x ]\n",
+				    i);
+				n ++;
+			}
+	}
+}
+
+/*  Runs the DSP up to emulated time 'now'.  */
+static void dsp_run_to(struct ip12_data *d, struct cpu *cpu, double now)
+{
+	int64_t target, max_behind;
+
+	if (!d->dsp_running)
+		return;
+
+	d->dsp_cpu = cpu;
+	target = (int64_t)((now - d->dsp_t0) * DSP_HZ);
+	max_behind = (int64_t)(DSP_HZ / 5);
+	if (target - d->dsp.cycles > max_behind) {
+		/*  Far behind (the host was busy): skip ahead.  */
+		int64_t skip = target - d->dsp.cycles - max_behind / 4;
+		d->dsp.cycles += skip;
+		d->ssi_next += skip;
+		if (d->dsp_dma_done >= 0)
+			d->dsp_dma_done += skip;
+	}
+
+	while (d->dsp.cycles < target) {
+		int64_t stop = target;
+		/*  Register 2 bit 0: the chip's serial clocks run.  */
+		if ((d->achip[2] & 1) && d->ssi_next < stop)
+			stop = d->ssi_next;
+		if (d->dsp_dma_done >= 0 && d->dsp_dma_done < stop)
+			stop = d->dsp_dma_done;
+		if (stop > d->dsp.cycles)
+			dsp56k_run(&d->dsp, stop - d->dsp.cycles);
+		if (d->dsp_dma_done >= 0 && d->dsp.cycles >= d->dsp_dma_done)
+			dsp_dma_finish(d);
+		if ((d->achip[2] & 1) && d->dsp.cycles >= d->ssi_next) {
+			double period = DSP_HZ / (d->audio_rate * 2.0);
+			dsp_ssi_word(d);
+			d->ssi_frac += period;
+			d->ssi_next += (int64_t)d->ssi_frac;
+			d->ssi_frac -= (int64_t)d->ssi_frac;
+		}
+		if (d->dsp.halted)
+			break;
+	}
+
+	dsp_flush_audio(d);
+}
+
+static void dsp_init(struct ip12_data *d)
+{
+	const char *s = getenv("GXEMUL_DSP_DEBUG");
+
+	d->dsp_debug = s != NULL? atoi(s) : 0;
+	d->dsp.owner = d;
+	d->dsp.ext_read = dsp_ext_read;
+	d->dsp.ext_write = dsp_ext_write;
+	d->dsp.portb_write = dsp_portb_write;
+	d->dsp.portb_read = dsp_portb_read;
+	dsp56k_init(&d->dsp);
+	d->dsp_dma_done = -1;
+	d->audio = audio_out_new();
 }
 
 
@@ -1084,6 +1485,17 @@ static uint64_t pit_instrs(struct cpu *cpu)
 	return cpu->ninstrs + cpu->n_translated_instrs;
 }
 
+/*  Brings the DSP up to the CPU's current time (host access to the DSP).  */
+static void dsp_sync(struct ip12_data *d, struct cpu *cpu)
+{
+	int64_t n;
+
+	if (!d->dsp_running)
+		return;
+	n = (int64_t) (pit_instrs(cpu) - d->pit_instrs);
+	dsp_run_to(d, cpu, d->pit_now + (n > 0? n * PIT_INSTR_TIME : 0.0));
+}
+
 static void pit_advance(struct cpu *cpu, struct ip12_data *d)
 {
 	uint64_t now = pit_instrs(cpu);
@@ -1556,7 +1968,7 @@ static void ip12_reset(struct ip12_data *d)
 	d->scsi_ctrl = 0;
 	d->dsp_miscsr = 0x01;		/*  the DSP starts in reset  */
 	d->dsp_cintstat = d->dsp_cintmask = 0;
-	d->dsp_boot_pending = 0;
+	dsp_reset(d, 1);
 	ip12_enet_reset(d);
 	d->enet_reset = 0;
 	ip12_lio_set(d, LIO_ENET, 0);
@@ -1604,11 +2016,7 @@ DEVICE_TICK(sgi_ip12)
 
 	ip12_enet_tick(d, cpu);
 
-	if (d->dsp_boot_pending > 0 && --d->dsp_boot_pending == 0) {
-		d->dsp_handtx = 0xffff;		/*  "ready", >= 30  */
-		d->dsp_cintstat |= 0x02;	/*  HPC1CINT_TX  */
-		ip12_dsp_update(d);
-	}
+	dsp_run_to(d, cpu, d->pit_now);
 
 	for (nr = 0; nr < N_DUARTS * 2; nr++) {
 		struct zs_channel *c = &d->zs[nr >> 1].ch[nr & 1];
@@ -1748,6 +2156,10 @@ static uint32_t ip12_read(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 {
 	uint32_t odata = 0;
 
+	if ((addr >= 0x1fbe0000 && addr < 0x1fc00000) ||
+	    (addr >= 0x1fb80180 && addr < 0x1fb801b8))
+		dsp_sync(d, cpu);
+
 	if (ip12_is_enet(addr))
 		return ip12_enet_read(d, addr - 0x1fb80000);
 
@@ -1876,8 +2288,14 @@ static uint32_t ip12_read(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 	case 0x1fbd0000:	/*  board revision  */
 		break;
 
+	case 0x1fb80194:	/*  HPC1COUNTER  */
+		odata = dsp_counter(d);
+		break;
 	case 0x1fb80198:	/*  HPC1HANDTX  */
 		odata = d->dsp_handtx;
+		/*  The DSP sees that the CPU has read it:  */
+		d->dsp_intstat |= 0x20;
+		ip12_dsp_update(d);
 		break;
 	case 0x1fb8019c:	/*  HPC1HANDRX  */
 		odata = d->dsp_handrx;
@@ -1912,6 +2330,10 @@ static uint32_t ip12_read(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 	uint32_t idata, uint32_t mask)
 {
+	if ((addr >= 0x1fbe0000 && addr < 0x1fc00000) ||
+	    (addr >= 0x1fb80180 && addr < 0x1fb801b8))
+		dsp_sync(d, cpu);
+
 	if (ip12_is_enet(addr)) {
 		uint32_t off = addr - 0x1fb80000;
 		if (mask != 0xffffffff)
@@ -1943,6 +2365,13 @@ static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 	if (addr >= 0x1fbe0000 && addr < 0x1fc00000) {
 		uint32_t *p = &d->dsp_ram[(addr - 0x1fbe0000) >> 2];
 		*p = ((*p & ~mask) | (idata & mask)) & 0xffffff;
+		if (d->dsp_debug) {
+			uint32_t i = (addr - 0x1fbe0000) >> 2;
+			if (d->dsp_hw_n++ == 0)
+				d->dsp_hw_lo = d->dsp_hw_hi = i;
+			if (i < d->dsp_hw_lo) d->dsp_hw_lo = i;
+			if (i > d->dsp_hw_hi) d->dsp_hw_hi = i;
+		}
 		return;
 	}
 
@@ -2089,10 +2518,23 @@ static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 		break;
 	case 0x1fb8019c:	/*  HPC1HANDRX  */
 		d->dsp_handrx = idata;
-		if (!(d->dsp_miscsr & 0x01)) {
-			/*  The DSP reads it at once:  */
-			d->dsp_cintstat |= 0x04;	/*  HPC1CINT_RX  */
-			ip12_dsp_update(d);
+		if (d->dsp_debug > 1)
+			fprintf(stderr, "[ dsp: HANDRX %04x ]\n",
+			    idata & 0xffff);
+		/*  An interrupt to the DSP (its INTSTAT bit 7):  */
+		d->dsp_intstat |= 0x80;
+		ip12_dsp_update(d);
+		break;
+	case 0x1fb80190:	/*  HPC1DMACTRL  */
+		HPC1_DSP_REG(DSPR_DMACTRL) = idata & 7;
+		if (idata & 1) {
+			d->dsp_cpu = cpu;
+			if (d->dsp_running)
+				dsp_dma_start(d, 1);
+			else {
+				d->dsp_dma_from_host = 1;
+				dsp_dma_finish(d);
+			}
 		}
 		break;
 	case 0x1fb801a0:	/*  HPC1CINTSTAT: writing 0 clears a bit  */
@@ -2104,14 +2546,21 @@ static void ip12_write(struct cpu *cpu, struct ip12_data *d, uint32_t addr,
 		ip12_dsp_update(d);
 		break;
 	case 0x1fb801b0:	/*  HPC1MISCSR  */
-		if ((d->dsp_miscsr & 0x01) && !(idata & 0x01))
-			d->dsp_boot_pending = 2;	/*  out of reset  */
-		if (idata & 0x01) {
-			d->dsp_boot_pending = 0;
-			d->dsp_cintstat = 0;
-			ip12_dsp_update(d);
+		if (d->dsp_debug) {
+			fprintf(stderr, "[ dsp: MISCSR %02x -> %02x; %u SRAM "
+			    "writes %04x-%04x ]\n", d->dsp_miscsr, idata & 0xff,
+			    d->dsp_hw_n, d->dsp_hw_lo, d->dsp_hw_hi);
+			d->dsp_hw_n = 0;
 		}
-		d->dsp_miscsr = idata;
+		if (idata & 0x01) {
+			dsp_reset(d, 1);
+			d->dsp_cintstat = 0;
+		} else if (d->dsp_miscsr & 0x01) {
+			d->dsp_miscsr = idata & 0xff;
+			dsp_reset(d, 0);		/*  out of reset  */
+		}
+		d->dsp_miscsr = idata & 0xff;
+		ip12_dsp_update(d);
 		break;
 
 	default:
@@ -2302,6 +2751,9 @@ int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 	eeprom_load(d, macaddr);
 	d->eeprom.dout = 1;
 	gettimeofday(&d->pit_epoch, NULL);
+
+	dsp_init(d);
+	d->dsp_miscsr = 0x01;		/*  the DSP starts in reset  */
 
 	for (i = 0; i < N_DUARTS; i++)
 		for (j = 0; j < 2; j++) {
