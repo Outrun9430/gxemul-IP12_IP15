@@ -330,6 +330,60 @@ void cpu_create_or_reset_tc(struct cpu *cpu)
 
 
 /*
+ *  cpu_invalidate_code_all_cpus():
+ *
+ *  A write to the physical page paddr (or a mapping of it for writing):
+ *  the code translations of every CPU of the machine on that page are
+ *  invalid.  (Each CPU has its own translations: on a machine with more
+ *  than one CPU, code written by one CPU, or by a device, may have been
+ *  translated by another.)
+ */
+void cpu_invalidate_code_all_cpus(struct cpu *cpu, uint64_t paddr)
+{
+	struct machine *m = cpu->machine;
+
+	if (m->ncpus <= 1) {
+		if (cpu->invalidate_code_translation != NULL)
+			cpu->invalidate_code_translation(cpu, paddr,
+			    INVALIDATE_PADDR);
+		return;
+	}
+
+	for (int i = 0; i < m->ncpus; i++)
+		if (m->cpus[i] != NULL &&
+		    m->cpus[i]->invalidate_code_translation != NULL)
+			m->cpus[i]->invalidate_code_translation(m->cpus[i],
+			    paddr, INVALIDATE_PADDR);
+}
+
+
+/*
+ *  cpu_mark_nonwritable_all_cpus():
+ *
+ *  The first code translation on the physical page paddr: no CPU may write
+ *  to that page through its fast store path anymore, so that each write
+ *  goes through memory_rw() and invalidates the translations.
+ */
+void cpu_mark_nonwritable_all_cpus(struct cpu *cpu, uint64_t paddr)
+{
+	struct machine *m = cpu->machine;
+
+	if (m->ncpus <= 1) {
+		cpu->invalidate_translation_caches(cpu, paddr,
+		    JUST_MARK_AS_NON_WRITABLE | INVALIDATE_PADDR);
+		return;
+	}
+
+	for (int i = 0; i < m->ncpus; i++)
+		if (m->cpus[i] != NULL &&
+		    m->cpus[i]->invalidate_translation_caches != NULL)
+			m->cpus[i]->invalidate_translation_caches(m->cpus[i],
+			    paddr, JUST_MARK_AS_NON_WRITABLE |
+			    INVALIDATE_PADDR);
+}
+
+
+/*
  *  cpu_dumpinfo():
  *
  *  Dumps info about a CPU using debug(). "cpu0: CPUNAME, running" (or similar)

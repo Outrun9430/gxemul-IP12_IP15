@@ -588,7 +588,7 @@ not just the device in question.
 	if ((writeflag == MEM_WRITE
 	    || (ok == 2 && cache == CACHE_DATA)
 	    ) && cpu->invalidate_code_translation != NULL)
-		cpu->invalidate_code_translation(cpu, paddr, INVALIDATE_PADDR);
+		cpu_invalidate_code_all_cpus(cpu, paddr);
 
 	if ((paddr&((1<<BITS_PER_MEMBLOCK)-1)) + len > (1<<BITS_PER_MEMBLOCK)) {
 		fatal_error_cpu(cpu, SUBSYS_MEMORY, "memory", "Write over memblock boundary?");

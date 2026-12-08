@@ -45,9 +45,57 @@
  *  The IO3 board, at 17c00000 to 17ffffff, has two WD33C93 SCSI
  *  controllers, a LANCE Ethernet, the DMA mapper, the NVRAM and the
  *  interrupt vectors.  Memory is at physical 0, and the CPU board also
- *  sees its first 32 MB at 10000000.  Only the first CPU is emulated.
- *  The IO3's boot monitor PROMs are an image given as
- *  the machine's slot 0 (made from sash by sgi_ip15_mkioprom.py).
+ *  sees its first 32 MB at 10000000.  The IO3's boot monitor PROMs are an
+ *  image given as the machine's slot 0 (made from sash by
+ *  sgi_ip15_mkioprom.py).
+ *
+ *  More than one CPU (the machine's "cpus": a 4D/420 has 2, a 4D/440 4,
+ *  up to 8).  Each CPU is on its own board, in sync bus slots 0 to 7, and
+ *  the registers above (all but the lock array) are its own board's: an
+ *  access is answered by the board of the CPU that makes it.
+ *
+ *    o  The MP status register's low 3 bits are the board's sync bus ID,
+ *	 which is the CPU's number (IRIX's getcpuid() reads it, and the
+ *	 PROM indexes its per-CPU data with it).  CPU 0 is the master.
+ *
+ *    o  All CPUs start the PROM at reset.  Each finds its MP
+ *	 configuration block (IP5.h's struct mpconf_blk: 128 bytes a CPU,
+ *	 at physical 500) by its ID, and the exception vectors through it.
+ *	 The slaves write their phys_id there and wait ("CPU 1 waiting for
+ *	 Master to test memory"), polling the block's checksum; the master
+ *	 looks at the blocks of IDs 1 to 7 for 2 seconds ("Looking for
+ *	 additional CPUs", "CPU 1 recognized", "Total of 2 CPUs running"),
+ *	 tests the slaves' caches with them, and leaves them waiting.
+ *
+ *    o  IRIX (allowboot()) takes the CPUs whose block has a phys_id, puts
+ *	 the address of its slave start-up code in the block's launch field
+ *	 and sets the checksum again; a slave then jumps there.
+ *
+ *    o  Inter-processor interrupts go through the SBCCs: the sender
+ *	 writes its SBCC's transmit register (1e4000fc: on the IP7, bit 23
+ *	 to send, bit 20 for a group, the destination ID in bits 16-19 and a
+ *	 status byte in bits 0-7) and waits for bit 23 to clear.  The
+ *	 receiving SBCC keeps the status in its status register of the
+ *	 sender's ID (1e400040 + 4 * ID), sets the ID's bit in its pending
+ *	 mask, and interrupts its CPU at the level in its level register of
+ *	 that ID (IRIX: level 5, the CPU's interrupt 4, which timer 0 shares:
+ *	 see board_lines()).  IRIX's cpuintr()
+ *	 reads the status (which clears the bit) and runs the action queue
+ *	 for status 0xab (DOACTION, from sendintr()).
+ *
+ *    o  The IO board's interrupts go over the sync bus too, to the CPU in
+ *	 bits 8-11 of the level's vector (IOINTVECTOR + 8 * level; IRIX's
+ *	 iointr_at_cpu() writes them).  IRIX keeps them on CPU 0.
+ *
+ *    o  The lock array is one for all CPUs: a read takes a lock.
+ *
+ *    o  Each board has its own 8254 (60 Hz and 100 Hz clocks for its own
+ *	 CPU), whose time counts its own CPU's instructions, and its own
+ *	 DUARTs: those of the other CPUs have nothing connected.
+ *
+ *  The CPUs run in turn (see machine_run()); code written by one CPU or
+ *  a device invalidates every CPU's translations of it (see
+ *  cpu_invalidate_code_all_cpus()).
  *
  *  This is written from SGI's sys/IP5.h and the boot PROM.  Registers that
  *  are not emulated keep what is written to them, so that the PROM's
@@ -139,6 +187,17 @@
 #define	SBCC_EINTPENDING	0xc8
 #define	SBCC_FINTPENDING	0xd0
 #define	SBCC_IDINTPENDING	0xd8
+#define	SBCC_INTXMIT		0xfc	/*  an interrupt to send  */
+#define	XMIT_BUSY		0x00800000	/*  IP7's format  */
+#define	XMIT_GROUP		0x00100000
+#define	XMIT_DESTID_SHIFT	16
+#define	XMIT_STATUS		0x000000ff
+#define	SBCC_ID_F		15	/*  the IO board  */
+#define	SBCC_ID_E		14
+
+/*  CPUs are the sync bus IDs 0 to 7: the MP status register's ID.  */
+#define	IP15_MAX_CPUS		8
+#define	MPSR_IDMASK		0x0007
 
 /*  IO3 board  */
 #define	IO_ID_ADDR		0x17fffff0
@@ -165,6 +224,8 @@
 #define	DMA_BUSERR		0x80000000	/*  active low  */
 #define	SWITCH_ADDR		0x17f30000	/*  byte 1  */
 #define	IOINTVECTOR		0x17f60000	/*  8 bytes a level  */
+#define	DESTID_MASK		0x0f00	/*  in a vector: the CPU  */
+#define	DESTID_SHIFT		8
 #define	SCSI0REQ_MASK		0x01	/*  in level 0's status (IO3: high)  */
 #define	SCSI1REQ_MASK		0x02
 #define	INTSTAT_OK		0x1000	/*  low: a bus error  */
@@ -250,30 +311,52 @@ struct ip15_reg {
 	int		used;
 };
 
-struct ip15_data {
-	struct machine	*machine;
-	int		subsys;
+struct ip15_data;
+
+/*
+ *  A CPU board: what each CPU has of its own, at the same addresses (the
+ *  board of the CPU that makes an access answers it).
+ */
+struct ip15_board {
+	struct ip15_data *d;
+	int		nr;		/*  the CPU, and its sync bus ID  */
+	struct cpu	*cpu;
 
 	uint32_t	mpsr;
 	uint8_t		led;
 
-	struct scn2681_data *duart[3];
+	struct scn2681_data *duart[2];
 
+	/*  The 8254, which counts its CPU's instructions (see below):  */
 	struct pit_counter pit[3];
 	struct timeval	pit_epoch;
 	double		pit_now;	/*  the timer's time, in seconds  */
 	uint64_t	pit_instrs;	/*  instructions at pit_now  */
-	struct interrupt irq_timer[2];
-
-	struct interrupt irq_sbcc[5];	/*  the CPU's levels 3, 4, 5, 7, 8  */
-	int		sbcc_asserted;	/*  a bit for each of irq_sbcc  */
-	uint32_t	io_mask;	/*  IO3: levels 0-7 in bits 24-31  */
 	int		timer_asserted[2];
 
+	/*  The sync bus controller:  */
+	int		sbcc_asserted;	/*  its levels 3, 4, 5, 7, 8: bits 0-4  */
+
+	/*  The CPU's interrupts 2 to 7, which the timer and the SBCC share:  */
+	struct interrupt irq_line[8];
+	int		lines_asserted;
 	uint32_t	sbcc[0x100 / 4];
 
-	uint8_t		switches;
 	uint32_t	*stag;
+};
+
+struct ip15_data {
+	struct machine	*machine;
+	int		subsys;
+
+	int		nboards;
+	struct ip15_board board[IP15_MAX_CPUS];
+
+	struct scn2681_data *duart[2];	/*  the first CPU's  */
+
+	uint32_t	io_mask;	/*  IO3: levels 0-7 in bits 24-31  */
+
+	uint8_t		switches;
 	uint8_t		*locks;		/*  a bit for each word  */
 
 	struct ip15_scsi {
@@ -335,6 +418,46 @@ static struct ip15_reg *ip15_store(struct ip15_data *d, uint32_t addr,
 }
 
 
+/*  The board of the CPU that makes an access:  */
+static struct ip15_board *ip15_board(struct ip15_data *d, struct cpu *cpu)
+{
+	int nr = cpu == NULL? 0 : cpu->cpu_id;
+
+	return &d->board[nr >= 0 && nr < d->nboards? nr : 0];
+}
+
+
+/*
+ *  The CPU's interrupt lines: timer 0 is its interrupt 4 (IRIX's level 5),
+ *  timer 1 its interrupt 6 (level 7), and the SBCC's levels 3, 4, 5, 7 and
+ *  8 are its interrupts 2, 3, 4, 6 and 7.  IRIX has the other CPUs' sync
+ *  bus interrupts at level 5 too, with timer 0: a line is asserted while
+ *  any of its sources is.
+ */
+static void board_lines(struct ip15_board *d)
+{
+	static const int sbcc_line[5] = { 2, 3, 4, 6, 7 };
+	int want = 0, i;
+
+	if (d->timer_asserted[0])
+		want |= 1 << 4;
+	if (d->timer_asserted[1])
+		want |= 1 << 6;
+	for (i = 0; i < 5; i++)
+		if (d->sbcc_asserted & (1 << i))
+			want |= 1 << sbcc_line[i];
+
+	for (i = 2; i < 8; i++) {
+		int bit = 1 << i;
+		if ((want & bit) && !(d->lines_asserted & bit))
+			INTERRUPT_ASSERT(d->irq_line[i]);
+		if (!(want & bit) && (d->lines_asserted & bit))
+			INTERRUPT_DEASSERT(d->irq_line[i]);
+	}
+	d->lines_asserted = want;
+}
+
+
 /*****************************************************************************/
 /*  8254 timer  */
 
@@ -382,7 +505,7 @@ static double pit_instr_time(struct cpu *cpu)
 /*  The longest time between two ticks that the guest sees (seconds):  */
 #define	PIT_MAX_CATCH_UP	0.2
 
-static double pit_host_time(struct ip15_data *d)
+static double pit_host_time(struct ip15_board *d)
 {
 	struct timeval now;
 
@@ -398,7 +521,7 @@ static uint64_t pit_instrs(struct cpu *cpu)
 
 /*  An access to the timer: the time of the instructions since the last
     access or tick goes by.  */
-static void pit_advance(struct cpu *cpu, struct ip15_data *d)
+static void pit_advance(struct cpu *cpu, struct ip15_board *d)
 {
 	uint64_t now = pit_instrs(cpu);
 	int64_t n = (int64_t) (now - d->pit_instrs);
@@ -409,7 +532,7 @@ static void pit_advance(struct cpu *cpu, struct ip15_data *d)
 }
 
 /*  A tick: the time of the instructions since the last access goes by.  */
-static void pit_run(struct cpu *cpu, struct ip15_data *d)
+static void pit_run(struct cpu *cpu, struct ip15_board *d)
 {
 	uint64_t now = pit_instrs(cpu);
 	int64_t n = (int64_t) (now - d->pit_instrs);
@@ -419,7 +542,7 @@ static void pit_run(struct cpu *cpu, struct ip15_data *d)
 		d->pit_now += n * pit_instr_time(cpu);
 }
 
-static double pit_elapsed(struct ip15_data *d, struct pit_counter *c)
+static double pit_elapsed(struct ip15_board *d, struct pit_counter *c)
 {
 	return d->pit_now - c->start;
 }
@@ -430,7 +553,7 @@ static double pit_reload(struct pit_counter *c)
 }
 
 /*  The clock of a counter: counter 2's output clocks counters 0 and 1.  */
-static double pit_clock(struct ip15_data *d, int nr)
+static double pit_clock(struct ip15_board *d, int nr)
 {
 	if (nr == 2)
 		return PIT_CLOCK;
@@ -442,7 +565,7 @@ static int pit_periodic(struct pit_counter *c)
 	return (c->mode & 3) == 2 || (c->mode & 3) == 3;
 }
 
-static uint16_t pit_count(struct ip15_data *d, int nr)
+static uint16_t pit_count(struct ip15_board *d, int nr)
 {
 	struct pit_counter *c = &d->pit[nr];
 	double reload = pit_reload(c);
@@ -459,7 +582,7 @@ static uint16_t pit_count(struct ip15_data *d, int nr)
 	return (uint16_t)(reload - ticks);
 }
 
-static void pit_restart(struct ip15_data *d, int nr)
+static void pit_restart(struct ip15_board *d, int nr)
 {
 	struct pit_counter *c = &d->pit[nr];
 
@@ -475,7 +598,7 @@ static void pit_restart(struct ip15_data *d, int nr)
 	}
 }
 
-static void pit_write(struct cpu *cpu, struct ip15_data *d, int reg,
+static void pit_write(struct cpu *cpu, struct ip15_board *d, int reg,
 	uint8_t idata)
 {
 	struct pit_counter *c;
@@ -541,7 +664,7 @@ static void pit_write(struct cpu *cpu, struct ip15_data *d, int reg,
 	pit_restart(d, reg);
 }
 
-static uint8_t pit_read(struct cpu *cpu, struct ip15_data *d, int reg)
+static uint8_t pit_read(struct cpu *cpu, struct ip15_board *d, int reg)
 {
 	struct pit_counter *c;
 	uint16_t count;
@@ -576,7 +699,7 @@ static uint8_t pit_read(struct cpu *cpu, struct ip15_data *d, int reg)
 }
 
 /*  Counts the interrupts of counters 0 and 1 that are due:  */
-static void pit_catch_up(struct ip15_data *d)
+static void pit_catch_up(struct ip15_board *d)
 {
 	int nr;
 
@@ -608,11 +731,10 @@ static void pit_catch_up(struct ip15_data *d)
 	}
 }
 
-static void pit_ack(struct ip15_data *d, int nr)
+static void pit_ack(struct ip15_board *d, int nr)
 {
-	if (d->timer_asserted[nr])
-		INTERRUPT_DEASSERT(d->irq_timer[nr]);
 	d->timer_asserted[nr] = 0;
+	board_lines(d);
 }
 
 
@@ -814,41 +936,99 @@ static void ip15_scsi_dma(void *extra, struct cpu *cpu, unsigned char *buf,
 		    (sc->offset & 0xfff);
 		cpu->memory_rw(cpu, cpu->mem, paddr, buf, n,
 		    to_memory? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
-		if (to_memory && cpu->invalidate_code_translation != NULL)
-			cpu->invalidate_code_translation(cpu, paddr,
-			    INVALIDATE_PADDR);
+		if (to_memory)
+			cpu_invalidate_code_all_cpus(cpu, paddr);
 		buf += n;
 		len -= n;
 		sc->offset += n;
 	}
 }
 
+/*  The bit of a sync bus ID in the IP7's pending mask: 0-7 and 16-23.  */
+static uint32_t sbcc_idbit(int id)
+{
+	return 1U << (id < 8? id : id + 8);
+}
+
 /*
  *  The CPU's interrupts from the sync bus: the SBCC's level registers say
  *  which of the CPU's levels 3, 4, 5, 7 and 8 an ID interrupts at.  The
- *  IRIX kernel has the IO board (ID F) at level 3, the CPU's interrupt 2.
+ *  IRIX kernel has the IO board (ID F) at level 3, the CPU's interrupt 2,
+ *  and the CPUs (IDs 0 to 7) at level 5, its interrupt 4.
  */
-static void sbcc_update(struct ip15_data *d)
+static void sbcc_update(struct ip15_board *d)
 {
 	uint32_t pend = d->sbcc[SBCC_IDINTPENDING / 4];
-	int want = 0, i;
+	int want = 0, id;
 
-	if (pend & (1 << (15 + 8))) {
+	if (pend & sbcc_idbit(SBCC_ID_F)) {
 		want |= d->sbcc[SBCC_FLEVEL / 4] & 0x1f;
 		if (want == 0)
 			want = 1;
 	}
-	if (pend & (1 << (14 + 8)))
+	if (pend & sbcc_idbit(SBCC_ID_E))
 		want |= d->sbcc[SBCC_ELEVEL / 4] & 0x1f;
+	for (id = 0; id < 14; id++)
+		if (pend & sbcc_idbit(id))
+			want |= d->sbcc[id] & 0x1f;
 
-	for (i = 0; i < 5; i++) {
-		int bit = 1 << i;
-		if ((want & bit) && !(d->sbcc_asserted & bit))
-			INTERRUPT_ASSERT(d->irq_sbcc[i]);
-		if (!(want & bit) && (d->sbcc_asserted & bit))
-			INTERRUPT_DEASSERT(d->irq_sbcc[i]);
-	}
 	d->sbcc_asserted = want;
+	board_lines(d);
+}
+
+/*
+ *  An interrupt over the sync bus, from a CPU (the SBCC's transmit
+ *  register): the receiving SBCC keeps the status byte in its status
+ *  register of the sender's ID, and the sender's ID is pending.  IRIX sends
+ *  0xab (DOACTION) to have another CPU run its action queue.
+ */
+static void sbcc_send(struct ip15_board *from, struct ip15_board *to,
+	int status)
+{
+	to->sbcc[SBCC_STATUS / 4 + from->nr] = status;
+	to->sbcc[SBCC_IDINTPENDING / 4] |= sbcc_idbit(from->nr);
+	sbcc_update(to);
+}
+
+static void sbcc_xmit(struct cpu *cpu, struct ip15_board *b, uint32_t word)
+{
+	struct ip15_data *d = b->d;
+	int dest = (word >> XMIT_DESTID_SHIFT) & 15, i;
+
+	b->sbcc[SBCC_INTXMIT / 4] = word & ~XMIT_BUSY;
+	if (!(word & XMIT_BUSY))
+		return;
+
+	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+	    "CPU %i: interrupt to %s %i, status 0x%02x", b->nr,
+	    word & XMIT_GROUP? "group" : "CPU", dest, word & XMIT_STATUS);
+
+	if (word & XMIT_GROUP) {
+		/*  Groups of IDs: all the other CPUs.  */
+		for (i = 0; i < d->nboards; i++)
+			if (i != b->nr)
+				sbcc_send(b, &d->board[i], word & XMIT_STATUS);
+		return;
+	}
+
+	if (dest < d->nboards)
+		sbcc_send(b, &d->board[dest], word & XMIT_STATUS);
+	else
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+		    "CPU %i: interrupt to ID %i, which is not a CPU", b->nr,
+		    dest);
+}
+
+/*
+ *  The CPU that an IO interrupt level goes to: the destination ID in its
+ *  vector (which IRIX's iointr_at_cpu() sets).
+ */
+static struct ip15_board *io_dest(struct ip15_data *d, int level)
+{
+	struct ip15_reg *r = ip15_store(d, IOINTVECTOR + level * 8, 0);
+	int id = r == NULL? 0 : (r->value & DESTID_MASK) >> DESTID_SHIFT;
+
+	return &d->board[id < d->nboards? id : 0];
 }
 
 /*
@@ -856,23 +1036,41 @@ static void sbcc_update(struct ip15_data *d)
  *  its level 0, whose status has a bit for each.  The IO3 also has an
  *  enable for each (its levels 8 to 10, which IRIX uses), besides level
  *  0's.  When a request comes that is enabled, or is enabled when it is
- *  there, the board sends the interrupt to the SBCC: it is pending at
- *  level 0 of ID F.
+ *  there, the board sends the interrupt over the sync bus to the CPU in
+ *  that level's vector: it is pending at level 0 of ID F there.
  */
 static void io_update(struct ip15_data *d)
 {
+	static const uint32_t own_mask[3] = {
+	    INTMASK_SCSI0, INTMASK_SCSI1, INTMASK_ENET };
 	int l0 = d->io_mask & IO_LEVEL0_MASK;
-	int req = (d->scsi[0].irq && (l0 || d->io_mask & INTMASK_SCSI0)) ||
-	    (d->scsi[1].irq && (l0 || d->io_mask & INTMASK_SCSI1)) ||
-	    (d->enet_irq && (l0 || d->io_mask & INTMASK_ENET));
+	int req[3], i, sent = 0;
 
-	if (req) {
+	req[0] = d->scsi[0].irq;
+	req[1] = d->scsi[1].irq;
+	req[2] = d->enet_irq;
+
+	for (i = 0; i < 3; i++) {
+		struct ip15_board *b;
+		if (!req[i])
+			continue;
+		if (d->io_mask & own_mask[i])
+			b = io_dest(d, 8 + i);
+		else if (l0)
+			b = io_dest(d, 0);
+		else
+			continue;
+		if (sent & (1 << b->nr))
+			continue;
+		sent |= 1 << b->nr;
+
 		debugmsg(d->subsys, "", VERBOSITY_DEBUG,
-		    "IO interrupt at level 0 (SCSI %i %i, Ethernet %i)",
-		    d->scsi[0].irq, d->scsi[1].irq, d->enet_irq);
-		d->sbcc[SBCC_FINTPENDING / 4] |= 1;
-		d->sbcc[SBCC_IDINTPENDING / 4] |= 1 << (15 + 8);
-		sbcc_update(d);
+		    "IO interrupt at level 0 to CPU %i (SCSI %i %i, "
+		    "Ethernet %i)", b->nr, d->scsi[0].irq, d->scsi[1].irq,
+		    d->enet_irq);
+		b->sbcc[SBCC_FINTPENDING / 4] |= 1;
+		b->sbcc[SBCC_IDINTPENDING / 4] |= sbcc_idbit(SBCC_ID_F);
+		sbcc_update(b);
 	}
 }
 
@@ -949,9 +1147,8 @@ static void ip15_enet_mem(void *extra, uint32_t addr, unsigned char *buf,
 		}
 		cpu->memory_rw(cpu, cpu->mem, paddr, buf, n,
 		    writeflag? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
-		if (writeflag && cpu->invalidate_code_translation != NULL)
-			cpu->invalidate_code_translation(cpu, paddr,
-			    INVALIDATE_PADDR);
+		if (writeflag)
+			cpu_invalidate_code_all_cpus(cpu, paddr);
 		addr += n;
 		buf += n;
 		len -= n;
@@ -992,11 +1189,12 @@ static void ip15_unknown_write(struct cpu *cpu, struct ip15_data *d,
 static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 	uint32_t addr, uint32_t mask)
 {
+	struct ip15_board *b = ip15_board(d, cpu);
 	uint32_t base = addr & 0xffe00000;
 
 	if (base == DUART0_ADDR || base == DUART1_ADDR) {
 		int n = base == DUART0_ADDR? 0 : 1;
-		return dev_scn2681_read(d->duart[n], (addr >> 4) & 15) << 24;
+		return dev_scn2681_read(b->duart[n], (addr >> 4) & 15) << 24;
 	}
 
 	/*
@@ -1006,18 +1204,19 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 	 */
 	if ((addr & 0xffffff00) == SBCC_ADDR) {
 		int reg = addr & 0xff;
-		uint32_t v = d->sbcc[reg / 4];
+		uint32_t v = b->sbcc[reg / 4];
 
 		if (reg >= SBCC_STATUS && reg < SBCC_STATUS + 14 * 4) {
 			int id = (reg - SBCC_STATUS) / 4;
-			d->sbcc[SBCC_IDINTPENDING / 4] &=
-			    ~(1 << (id < 8? id : id + 8));
+			b->sbcc[SBCC_IDINTPENDING / 4] &= ~sbcc_idbit(id);
+			sbcc_update(b);
 		} else if (reg == SBCC_ELEVEL)
-			d->sbcc[SBCC_EINTPENDING / 4] &= ~0xff;
+			b->sbcc[SBCC_EINTPENDING / 4] &= ~0xff;
 		else if (reg == SBCC_FLEVEL) {
-			d->sbcc[SBCC_FINTPENDING / 4] &= ~0xff;
-			d->sbcc[SBCC_IDINTPENDING / 4] &= ~(1 << (15 + 8));
-			sbcc_update(d);
+			b->sbcc[SBCC_FINTPENDING / 4] &= ~0xff;
+			b->sbcc[SBCC_IDINTPENDING / 4] &=
+			    ~sbcc_idbit(SBCC_ID_F);
+			sbcc_update(b);
 		}
 		return v;
 	}
@@ -1041,7 +1240,7 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 	}
 
 	if (addr >= IP7STAG_ADDR && addr < IP7STAG_ADDR + IP7STAG_WORDS * 4)
-		return d->stag[(addr - IP7STAG_ADDR) / 4];
+		return b->stag[(addr - IP7STAG_ADDR) / 4];
 	if (addr >= IP7SDATA_ADDR && addr < IP7STAG_ADDR)
 		return 0;
 
@@ -1125,18 +1324,18 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 
 	switch (addr & 0xfff80000) {
 	case MPSR_ADDR:
-		return d->mpsr | (d->timer_asserted[0]? MPSR_T0 : 0) |
-		    (d->timer_asserted[1]? MPSR_T1 : 0);
+		return b->mpsr | (b->timer_asserted[0]? MPSR_T0 : 0) |
+		    (b->timer_asserted[1]? MPSR_T1 : 0);
 	case LED_ADDR:
-		return d->led << 16;
+		return b->led << 16;
 	case TIM0_ACK_ADDR:
-		pit_ack(d, 0);
+		pit_ack(b, 0);
 		return 0;
 	case TIM1_ACK_ADDR:
-		pit_ack(d, 1);
+		pit_ack(b, 1);
 		return 0;
 	case PIT_ADDR:
-		return pit_read(cpu, d, (addr >> 2) & 3) << 24;
+		return pit_read(cpu, b, (addr >> 2) & 3) << 24;
 	}
 
 	return ip15_unknown_read(cpu, d, addr);
@@ -1146,20 +1345,25 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 	uint32_t word, uint32_t mask)
 {
+	struct ip15_board *b = ip15_board(d, cpu);
 	uint32_t base = addr & 0xffe00000;
 
 	if (base == DUART0_ADDR || base == DUART1_ADDR) {
 		int n = base == DUART0_ADDR? 0 : 1;
 		if (mask & 0xff000000)
-			dev_scn2681_write(d->duart[n], (addr >> 4) & 15,
+			dev_scn2681_write(b->duart[n], (addr >> 4) & 15,
 			    word >> 24);
 		return;
 	}
 
 	if ((addr & 0xffffff00) == SBCC_ADDR) {
-		uint32_t *r = &d->sbcc[(addr & 0xff) / 4];
+		uint32_t *r = &b->sbcc[(addr & 0xff) / 4];
+		if ((addr & 0xff) == SBCC_INTXMIT) {
+			sbcc_xmit(cpu, b, (*r & ~mask) | (word & mask));
+			return;
+		}
 		*r = (*r & ~mask) | (word & mask);
-		sbcc_update(d);
+		sbcc_update(b);
 		return;
 	}
 
@@ -1186,7 +1390,7 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 	}
 
 	if (addr >= IP7STAG_ADDR && addr < IP7STAG_ADDR + IP7STAG_WORDS * 4) {
-		uint32_t *r = &d->stag[(addr - IP7STAG_ADDR) / 4];
+		uint32_t *r = &b->stag[(addr - IP7STAG_ADDR) / 4];
 		*r = (*r & ~mask) | (word & mask);
 		return;
 	}
@@ -1272,22 +1476,22 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 	case LED_ADDR:
 		if (mask & 0x00ff0000) {
 			uint8_t led = word >> 16;
-			if (led != d->led)
+			if (led != b->led)
 				debugmsg_cpu(cpu, d->subsys, "",
-				    VERBOSITY_INFO, "LED 0x%02x",
-				    (~led) & 0xff);
-			d->led = led;
+				    VERBOSITY_INFO, "CPU %i: LED 0x%02x",
+				    b->nr, (~led) & 0xff);
+			b->led = led;
 		}
 		return;
 	case TIM0_ACK_ADDR:
-		pit_ack(d, 0);
+		pit_ack(b, 0);
 		return;
 	case TIM1_ACK_ADDR:
-		pit_ack(d, 1);
+		pit_ack(b, 1);
 		return;
 	case PIT_ADDR:
 		if (mask & 0xff000000)
-			pit_write(cpu, d, (addr >> 2) & 3, word >> 24);
+			pit_write(cpu, b, (addr >> 2) & 3, word >> 24);
 		return;
 	}
 
@@ -1369,9 +1573,10 @@ DEVICE_ACCESS(sgi_ip15_empty)
 }
 
 
-DEVICE_TICK(sgi_ip15)
+/*  A CPU board's timer, at a tick:  */
+static void ip15_board_tick(struct ip15_board *d)
 {
-	struct ip15_data *d = (struct ip15_data *) extra;
+	struct cpu *cpu = d->cpu;
 	double host_time;
 	int nr;
 
@@ -1400,23 +1605,34 @@ DEVICE_TICK(sgi_ip15)
 
 	pit_catch_up(d);
 
-	if (d->nvram_dirty)
-		nvram_save(d);
-
 	for (nr = 0; nr < 2; nr++)
 		if (d->pit[nr].pending > 0 && !d->timer_asserted[nr]) {
 			d->pit[nr].pending --;
 			d->timer_asserted[nr] = 1;
-			INTERRUPT_ASSERT(d->irq_timer[nr]);
+			board_lines(d);
 		}
+}
+
+
+DEVICE_TICK(sgi_ip15)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+	int i;
+
+	for (i = 0; i < d->nboards; i++)
+		ip15_board_tick(&d->board[i]);
+
+	if (d->nvram_dirty)
+		nvram_save(d);
 }
 
 
 /*
  *  dev_sgi_ip15_init():
  *
- *  cpu_path is the path of the CPU's interrupts ("machine[0].cpu[0]").
- *  Returns the console handle of the first serial port.
+ *  cpu_path is the path of the first CPU's interrupts ("machine[0].cpu[0]"),
+ *  which has the IO board's devices.  Each of the machine's CPUs (up to 8)
+ *  has a board.  Returns the console handle of the first serial port.
  */
 int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	const char *cpu_path)
@@ -1431,25 +1647,46 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	d->machine = machine;
 	d->subsys = debugmsg_register_subsystem("sgi_ip15");
 
-	/*  An IP7-type board in slot 0, with an FPU:  */
-	d->mpsr = MPSR_IP7BRD | IP7MPSR_BEI;
-	if (getenv("GXEMUL_IP15_MPSR") != NULL)
-		d->mpsr = strtoul(getenv("GXEMUL_IP15_MPSR"), NULL, 0);
+	d->nboards = machine->ncpus;
+	if (d->nboards > IP15_MAX_CPUS)
+		d->nboards = IP15_MAX_CPUS;
 
-	/*  Timer 0 is the CPU's interrupt 2, timer 1 its interrupt 4:  */
-	snprintf(tmpstr, sizeof(tmpstr), "%s.4", cpu_path);
-	INTERRUPT_CONNECT(tmpstr, d->irq_timer[0]);
-	snprintf(tmpstr, sizeof(tmpstr), "%s.6", cpu_path);
-	INTERRUPT_CONNECT(tmpstr, d->irq_timer[1]);
+	/*  The CPU boards: IP7s, with FPUs, in slots (sync bus IDs) 0 to
+	    n-1.  The first one is the CPU that boots.  */
+	for (i = 0; i < d->nboards; i++) {
+		struct ip15_board *b = &d->board[i];
+		char path[200];
+		int k;
 
-	for (i = 0; i < 5; i++) {
-		static const int irq[5] = { 2, 3, 4, 6, 7 };
-		snprintf(tmpstr, sizeof(tmpstr), "%s.%i", cpu_path, irq[i]);
-		INTERRUPT_CONNECT(tmpstr, d->irq_sbcc[i]);
+		b->d = d;
+		b->nr = i;
+		b->cpu = machine->cpus[i];
+		b->mpsr = MPSR_IP7BRD | IP7MPSR_BEI | i;
+		if (getenv("GXEMUL_IP15_MPSR") != NULL)
+			b->mpsr = strtoul(getenv("GXEMUL_IP15_MPSR"), NULL,
+			    0) | i;
+
+		snprintf(path, sizeof(path), "%s.cpu[%i]", machine->path, i);
+
+		for (k = 2; k < 8; k++) {
+			snprintf(tmpstr, sizeof(tmpstr), "%s.%i", path, k);
+			INTERRUPT_CONNECT(tmpstr, b->irq_line[k]);
+		}
+		gettimeofday(&b->pit_epoch, NULL);
+
+		CHECK_ALLOCATION(b->stag = (uint32_t *) calloc(IP7STAG_WORDS,
+		    4));
+
+		/*  The other CPUs' DUARTs have nothing connected:  */
+		if (i > 0) {
+			snprintf(tmpstr, sizeof(tmpstr), "%s.3", path);
+			b->duart[0] = dev_scn2681_init(machine, tmpstr,
+			    NULL, 0, NULL, 0);
+			b->duart[1] = dev_scn2681_init(machine, tmpstr,
+			    NULL, 0, NULL, 0);
+		}
 	}
-	gettimeofday(&d->pit_epoch, NULL);
 
-	CHECK_ALLOCATION(d->stag = (uint32_t *) calloc(IP7STAG_WORDS, 4));
 	CHECK_ALLOCATION(d->locks = (uint8_t *) calloc(LOCK_LENGTH / 32, 1));
 
 	/*  The IO3's monitor (see mkioprom.py in the IP15 notes):  */
@@ -1484,6 +1721,8 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	    "serial port 1", 1, "serial port 2", 0);
 	d->duart[0] = dev_scn2681_init(machine, tmpstr, NULL, 0, NULL, 0);
 	dev_scn2681_set_paced(d->duart[1], 1);
+	d->board[0].duart[0] = d->duart[0];
+	d->board[0].duart[1] = d->duart[1];
 
 	/*  The CPU board sees the first 32 MB of memory at 0x10000000:  */
 	direct = (uint64_t) machine->physical_ram_in_mb << 20;

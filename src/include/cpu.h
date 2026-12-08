@@ -511,6 +511,8 @@ void cpu_functioncall_trace(struct cpu *cpu, uint64_t f);
 void cpu_functioncall_trace_return(struct cpu *cpu);
 
 void cpu_create_or_reset_tc(struct cpu *cpu);
+void cpu_invalidate_code_all_cpus(struct cpu *cpu, uint64_t paddr);
+void cpu_mark_nonwritable_all_cpus(struct cpu *cpu, uint64_t paddr);
 
 void cpu_run_init(struct machine *machine);
 void cpu_run_deinit(struct machine *machine);

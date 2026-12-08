@@ -178,8 +178,10 @@ MACHINE_SETUP(sgi)
 		/*
 		 *  POWER Series 4D/4x0: R3000A CPUs at 40 MHz with R3010A
 		 *  FPUs on IP15 boards, and an IO3 board.  The devices are in
-		 *  dev_sgi_ip15.c.  It runs its real PROM; only the first CPU
-		 *  is emulated.
+		 *  dev_sgi_ip15.c.  It runs its real PROM, on all CPUs (a
+		 *  4D/420 has 2, a 4D/440 4; up to 8): they all start at
+		 *  reset, and the PROM keeps all but the first waiting for the
+		 *  operating system to start them.
 		 */
 		strlcat(machineName, " (POWER Series 4D/4x0)",
 		    MACHINE_NAME_MAXBUF);
@@ -191,8 +193,25 @@ MACHINE_SETUP(sgi)
 		if (machine->emulated_hz == 0)
 			machine->emulated_hz = 40000000;
 
-		/*  64 KB instruction cache, 64 KB data cache:  */
-		mips_cpu_set_r3000_cache_sizes(cpu, 65536, 65536);
+		if (machine->ncpus > 8)
+			fatal_error(SUBSYS_MACHINE, "sgi", "The IP15 has at "
+			    "most 8 CPUs.");
+
+		/*
+		 *  64 KB instruction cache, 64 KB data cache.  The FPU's
+		 *  interrupt is the CPU's interrupt 3 (IRIX's fp_intr() is
+		 *  at level 6), not 5, which is the bus error interrupt.
+		 */
+		for (int i = 0; i < machine->ncpus; i++) {
+			struct cpu *c = machine->cpus[i];
+			mips_cpu_set_r3000_cache_sizes(c, 65536, 65536);
+			interrupt_disconnect(&c->cd.mips.irq_fpu, 0);
+			snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i].5",
+			    machine->path, i);
+			INTERRUPT_CONNECT(tmpstr, c->cd.mips.irq_fpu);
+			if (i != machine->bootstrap_cpu)
+				c->running = true;
+		}
 
 		snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i]",
 		    machine->path, machine->bootstrap_cpu);

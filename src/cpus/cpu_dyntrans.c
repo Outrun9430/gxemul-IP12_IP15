@@ -899,8 +899,7 @@ void DYNTRANS_PC_TO_POINTERS_GENERIC(struct cpu *cpu)
 	 *  should already have been marked as non-writable.
 	 */
 	if (ppp->translations_bitmap == 0) {
-		cpu->invalidate_translation_caches(cpu, physaddr,
-		    JUST_MARK_AS_NON_WRITABLE | INVALIDATE_PADDR);
+		cpu_mark_nonwritable_all_cpus(cpu, physaddr);
 	}
 
 	cpu->cd.DYNTRANS_ARCH.cur_ic_page = &ppp->ics[0];
@@ -1900,9 +1899,8 @@ void DYNTRANS_UPDATE_TRANSLATION_TABLE(struct cpu *cpu, uint64_t vaddr_page,
 		 */
 		if (cpu->cd.DYNTRANS_ARCH.cur_physpage->translations_bitmap
 		    == 0)
-			cpu->invalidate_translation_caches(cpu,
-			    cpu->cd.DYNTRANS_ARCH.cur_physpage->physaddr,
-			    JUST_MARK_AS_NON_WRITABLE | INVALIDATE_PADDR);
+			cpu_mark_nonwritable_all_cpus(cpu,
+			    cpu->cd.DYNTRANS_ARCH.cur_physpage->physaddr);
 
 		cpu->cd.DYNTRANS_ARCH.cur_physpage->
 		    translations_bitmap |= (1 << x);
@@ -2033,8 +2031,7 @@ bad:	/*
 		int x = (addr & (DYNTRANS_PAGESIZE - 1)) / (DYNTRANS_PAGESIZE /
 		    (8 * sizeof(pp->translations_bitmap)));
 		if (pp->translations_bitmap == 0)
-			cpu->invalidate_translation_caches(cpu, pp->physaddr,
-			    JUST_MARK_AS_NON_WRITABLE | INVALIDATE_PADDR);
+			cpu_mark_nonwritable_all_cpus(cpu, pp->physaddr);
 		pp->translations_bitmap |= (1 << x);
 	}
 
