@@ -237,36 +237,48 @@ static void periph_write(struct dsp56k *d, uint16_t addr, uint32_t v)
 	}
 }
 
-int dsp56k_ssi_frame(struct dsp56k *d, uint32_t rx, uint32_t *tx)
+/*  One transmit word: returns 1 if the transmitter is on (*tx set).  */
+int dsp56k_ssi_tx(struct dsp56k *d, uint32_t *tx)
 {
-	int r = 0;
-
-	if (d->halted)
+	if (d->halted || !(d->crb & CRB_TE))
 		return 0;
 
-	if (d->crb & CRB_TE) {
-		if (d->ssi_tx_full) {
-			d->ssi_tx_full = 0;
-			d->ssisr |= SSISR_TDE;
-		} else
-			d->ssisr |= SSISR_TUE;
-		*tx = d->ssi_tx;
-		r |= 1;
+	if (d->ssi_tx_full) {
+		d->ssi_tx_full = 0;
+		d->ssisr |= SSISR_TDE;
+	} else {
+		d->ssisr |= SSISR_TUE;
+		d->ssi_tx_underruns ++;
 	}
+	*tx = d->ssi_tx;
 
-	if (d->crb & CRB_RE) {
-		if (d->ssisr & SSISR_RDF)
-			d->ssisr |= SSISR_ROE;
-		d->ssi_rx = rx & M24;
-		d->ssisr |= SSISR_RDF;
-		r |= 2;
-	}
-
-	if (d->waiting && (((d->crb & (CRB_TE|CRB_TIE)) == (CRB_TE|CRB_TIE)) ||
-	    ((d->crb & (CRB_RE|CRB_RIE)) == (CRB_RE|CRB_RIE))))
+	if (d->waiting && (d->crb & CRB_TIE))
 		d->waiting = 0;
+	return 1;
+}
 
-	return r;
+/*  One receive word: returns 1 if the receiver is on.  */
+int dsp56k_ssi_rx(struct dsp56k *d, uint32_t rx)
+{
+	if (d->halted || !(d->crb & CRB_RE))
+		return 0;
+
+	if (d->ssisr & SSISR_RDF) {
+		d->ssisr |= SSISR_ROE;
+		d->ssi_rx_overruns ++;
+	}
+	d->ssi_rx = rx & M24;
+	d->ssisr |= SSISR_RDF;
+
+	if (d->waiting && (d->crb & CRB_RIE))
+		d->waiting = 0;
+	return 1;
+}
+
+/*  A synchronous frame: one word each way.  */
+int dsp56k_ssi_frame(struct dsp56k *d, uint32_t rx, uint32_t *tx)
+{
+	return dsp56k_ssi_tx(d, tx) | (dsp56k_ssi_rx(d, rx) << 1);
 }
 
 void dsp56k_set_irqa(struct dsp56k *d, int level)
@@ -1788,7 +1800,8 @@ int64_t dsp56k_run(struct dsp56k *d, int64_t budget)
 {
 	int64_t start = d->cycles;
 
-	while (d->cycles - start < budget) {
+	d->run_break = 0;
+	while (d->cycles - start < budget && !d->run_break) {
 		uint16_t pc0;
 		int c;
 

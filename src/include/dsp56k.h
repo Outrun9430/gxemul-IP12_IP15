@@ -14,7 +14,8 @@
  *
  *  The owner supplies external memory and the external Y peripherals
  *  through callbacks, and the SSI's serial clocks by calling
- *  dsp56k_ssi_frame().
+ *  dsp56k_ssi_tx() and dsp56k_ssi_rx() (asynchronous mode, separate
+ *  clocks) or dsp56k_ssi_frame() (synchronous mode).
  */
 
 #include <stdint.h>
@@ -61,6 +62,7 @@ struct dsp56k {
 	uint32_t	pbc, pbddr, pbd_out, pbd_in;
 	uint32_t	pcc, pcddr, pcd_out, pcd_in;
 	uint32_t	cra, crb, ssisr, ssi_tx, ssi_rx;
+	uint32_t	ssi_rx_overruns, ssi_tx_underruns;	/*  counts  */
 	int		ssi_tx_full;		/*  TX register written, not yet shifted  */
 	uint32_t	scr, ssr, sccr;
 	int64_t		sci_timer_cycles;	/*  cycles until next timer tick  */
@@ -76,6 +78,8 @@ struct dsp56k {
 
 	/*  Execution state  */
 	int		halted;			/*  in reset, or after STOP/illegal  */
+	int		run_break;		/*  set by a callback: dsp56k_run()
+						    returns after this instruction  */
 	int		waiting;		/*  WAIT  */
 	int64_t		cycles;			/*  instruction cycles executed  */
 	int		cur_ipl;		/*  level of the last long interrupt  */
@@ -105,6 +109,8 @@ void dsp56k_set_irqa(struct dsp56k *d, int level);
  *  was shifted out (returns bit 0 set); if the receiver is enabled, rx
  *  is shifted in (bit 1 set).
  */
+int dsp56k_ssi_tx(struct dsp56k *d, uint32_t *tx);
+int dsp56k_ssi_rx(struct dsp56k *d, uint32_t rx);
 int dsp56k_ssi_frame(struct dsp56k *d, uint32_t rx, uint32_t *tx);
 
 /*  Disassembler-free debug helpers.  */

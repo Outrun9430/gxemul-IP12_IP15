@@ -73,6 +73,7 @@
 #include "net.h"
 #include "dsp56k.h"
 #include "audio_out.h"
+#include "audio_in.h"
 
 
 #define	IP12_IO_BASE		0x1fa00000ULL
@@ -306,6 +307,16 @@ struct ip12_data {
 	int16_t		audio_buf[2048 * 2];
 	int		audio_n;
 	struct audio_out *audio;
+
+	/*  Input: the SSI receives on its own clock (asynchronous mode).  */
+	int		audio_in_rate;
+	int64_t		rx_next;	/*  cycle of the next received word  */
+	double		rx_frac;
+	int		rx_slot;	/*  0 = left, 1 = right  */
+	int16_t		in_buf[256 * 2];
+	int		in_n, in_i;
+	int32_t		in_gain[64];	/*  attenuation steps, 1.0 = 65536  */
+	struct audio_in	*audio_in;
 
 	struct eeprom	eeprom;
 	const char	*nvram_file;
@@ -637,6 +648,7 @@ static void dsp_dma_start(struct ip12_data *d, int from_host)
 	uint32_t count = HPC1_DSP_REG(DSPR_BYTECNT) & 0xffff;
 	d->dsp_dma_from_host = from_host;
 	d->dsp_dma_done = d->dsp.cycles + 20 + count * 4;
+	d->dsp.run_break = 1;		/*  let dsp_run_to() see it  */
 }
 
 static void dsp_dma_finish(struct ip12_data *d)
@@ -735,6 +747,17 @@ static void dsp_ext_write(void *owner, int space, uint16_t addr,
  *  a low pulse on bit 14 as the strobe.
  */
 static void dsp_audio_rate_update(struct ip12_data *d);
+
+/*
+ *  The chip's serial clocks: register $02 bit 0 runs both, and bit 0 of
+ *  the rate registers ($0a output, $09 input) runs each one.  With the
+ *  digital input ($02 bit 4) the input clock would come from the AES
+ *  input; that is emulated as an AES source sending silence at 48 kHz.
+ */
+#define	ACHIP_TX_ON(d)	(((d)->achip[0x02] & (d)->achip[0x0a]) & 1)
+#define	ACHIP_RX_ON(d)	(((d)->achip[0x02] & 1) && \
+			    (((d)->achip[0x09] & 1) || ((d)->achip[0x02] & 0x10)))
+
 static void dsp_flush_audio(struct ip12_data *d);
 
 static void dsp_portb_write(void *owner, uint32_t pbd, uint32_t ddr)
@@ -746,20 +769,34 @@ static void dsp_portb_write(void *owner, uint32_t pbd, uint32_t ddr)
 	if (!(last & 0x4000) && (pbd & 0x4000) && (pbd & 0x2000) &&
 	    (ddr & 0xff) == 0xff) {
 		int reg = (pbd >> 8) & 0x1f;
+		int tx_was = ACHIP_TX_ON(d), rx_was = ACHIP_RX_ON(d);
+
 		if (d->dsp_debug && d->achip[reg] != (pbd & 0xff))
 			fprintf(stderr, "[ dsp: audio chip reg %02x = %02x ]\n",
 			    reg, pbd & 0xff);
-		if (reg == 0x02 && !(d->achip[2] & 1) && (pbd & 1)) {
-			/*
-			 *  The chip starts its serial clocks: the first word
-			 *  the DSP sends goes to the left channel.
-			 */
+		d->achip[reg] = pbd & 0xff;
+		dsp_audio_rate_update(d);
+
+		/*
+		 *  A serial clock (re)starts: its first word is the left
+		 *  channel.  The microcode relies on this for the input: after
+		 *  leaving the digital input it stops the input clock, rounds
+		 *  its receive ring's write pointer up to an even (left) slot,
+		 *  and starts the clock again.
+		 */
+		if (!tx_was && ACHIP_TX_ON(d)) {
 			d->ssi_slot = 0;
 			d->ssi_frac = 0;
 			d->ssi_next = d->dsp.cycles + 1;
 		}
-		d->achip[reg] = pbd & 0xff;
-		dsp_audio_rate_update(d);
+		if (!rx_was && ACHIP_RX_ON(d)) {
+			d->rx_slot = 0;
+			d->rx_frac = 0;
+			d->rx_next = d->dsp.cycles + 1;
+		}
+		/*  dsp_run_to() must stop for the new clock's first word.  */
+		if (tx_was != ACHIP_TX_ON(d) || rx_was != ACHIP_RX_ON(d))
+			d->dsp.run_break = 1;
 	}
 }
 
@@ -769,23 +806,35 @@ static uint32_t dsp_portb_read(void *owner, uint32_t pbd, uint32_t ddr)
 	return d->achip[(pbd >> 8) & 0x1f];
 }
 
+static int achip_rate(uint8_t r)
+{
+	int base = (r & 4)? 44100 : (r & 2)? 32000 : 48000;
+	return base / (((r >> 4) & 15) + 1);
+}
+
 static void dsp_audio_rate_update(struct ip12_data *d)
 {
 	/*
-	 *  Register $0a: the low bits pick the clock (1 = 48 kHz, 3 = 32 kHz,
-	 *  5 = 44.1 kHz) and the high nibble plus one divides it.  Found by
-	 *  setting the rates of libaudio's AL_OUTPUT_RATE:
+	 *  Register $0a (output) and $09 (input): bit 0 runs the clock, bits
+	 *  2-1 pick it (0 = 48 kHz, 1 = 32 kHz, 2 = 44.1 kHz) and the high
+	 *  nibble plus one divides it.  Found by setting libaudio's
+	 *  AL_OUTPUT_RATE (AL_INPUT_RATE gives the same values in $09):
 	 *  48000 01, 44100 05, 32000 03, 22050 15, 16000 21, 11025 35, 8000 51.
 	 */
-	uint8_t r = d->achip[0x0a];
-	int base = (r & 4)? 44100 : (r & 2)? 32000 : 48000;
-	int rate = base / (((r >> 4) & 15) + 1);
+	int rate = achip_rate(d->achip[0x0a]);
+	int in_rate = achip_rate(d->achip[0x09]);	/*  AL_INPUT_RATE  */
 
 	if (rate != d->audio_rate) {
 		dsp_flush_audio(d);
 		if (d->dsp_debug && d->audio_rate != 0)
 			fprintf(stderr, "[ dsp: audio rate %d ]\n", rate);
 		d->audio_rate = rate;
+	}
+	if (in_rate != d->audio_in_rate) {
+		if (d->dsp_debug && d->audio_in_rate != 0)
+			fprintf(stderr, "[ dsp: input rate %d ]\n", in_rate);
+		d->audio_in_rate = in_rate;
+		d->in_n = d->in_i = 0;
 	}
 }
 
@@ -803,7 +852,7 @@ static void dsp_ssi_word(struct ip12_data *d)
 	uint32_t tx = 0;
 	int16_t s;
 
-	dsp56k_ssi_frame(&d->dsp, 0, &tx);
+	dsp56k_ssi_tx(&d->dsp, &tx);
 	s = (int16_t)(tx >> 8);
 	if (d->ssi_slot == 0) {
 		d->ssi_left = s;
@@ -816,6 +865,35 @@ static void dsp_ssi_word(struct ip12_data *d)
 	d->audio_buf[d->audio_n * 2 + 1] = s * (int)d->dsp_mdac[0] / 255;
 	if (++d->audio_n >= 2048)
 		dsp_flush_audio(d);
+}
+
+/*
+ *  One word into the SSI's receiver (half a stereo frame).  Registers
+ *  $00/$01 hold the left/right input attenuation in bits 7-2 (libaudio's
+ *  AL_LEFT/RIGHT_INPUT_ATTEN / 4), and $00 bits 1-0 the source (1 line,
+ *  2 microphone); $02 bit 4 selects the digital input.  Line and
+ *  microphone both come from the host's input (with the microphone, the
+ *  microcode itself uses the left channel for both and adds 24 dB); the
+ *  digital input is silent.
+ */
+static void dsp_ssi_rx_word(struct ip12_data *d)
+{
+	int c = d->rx_slot, v;
+
+	if (d->rx_slot == 0 && ++d->in_i >= d->in_n) {
+		d->in_n = sizeof(d->in_buf) / 4;
+		d->in_i = 0;
+		audio_in_read(d->audio_in, d->in_buf, d->in_n,
+		    d->audio_in_rate);
+	}
+	d->rx_slot ^= 1;
+
+	if (d->achip[0x02] & 0x10)
+		v = 0;
+	else
+		v = (int)(((int64_t) d->in_buf[d->in_i * 2 + c] *
+		    d->in_gain[d->achip[c] >> 2]) >> 16);	/*  $00 L, $01 R  */
+	dsp56k_ssi_rx(&d->dsp, ((uint32_t) v << 8) & 0xffffff);
 }
 
 static void dsp_reset(struct ip12_data *d, int hold)
@@ -836,6 +914,10 @@ static void dsp_reset(struct ip12_data *d, int hold)
 	d->ssi_next = 0;
 	d->ssi_frac = 0;
 	d->ssi_slot = 0;
+	d->rx_next = 0;
+	d->rx_frac = 0;
+	d->rx_slot = 0;
+	d->dsp.ssi_rx_overruns = d->dsp.ssi_tx_underruns = 0;
 	dsp_audio_rate_update(d);
 	if (d->dsp_debug) {
 		int i, n = 0;
@@ -866,30 +948,51 @@ static void dsp_run_to(struct ip12_data *d, struct cpu *cpu, double now)
 		int64_t skip = target - d->dsp.cycles - max_behind / 4;
 		d->dsp.cycles += skip;
 		d->ssi_next += skip;
+		d->rx_next += skip;
 		if (d->dsp_dma_done >= 0)
 			d->dsp_dma_done += skip;
 	}
 
 	while (d->dsp.cycles < target) {
 		int64_t stop = target;
-		/*  Register 2 bit 0: the chip's serial clocks run.  */
-		if ((d->achip[2] & 1) && d->ssi_next < stop)
+		if (ACHIP_TX_ON(d) && d->ssi_next < stop)
 			stop = d->ssi_next;
+		if (ACHIP_RX_ON(d) && d->rx_next < stop)
+			stop = d->rx_next;
 		if (d->dsp_dma_done >= 0 && d->dsp_dma_done < stop)
 			stop = d->dsp_dma_done;
 		if (stop > d->dsp.cycles)
 			dsp56k_run(&d->dsp, stop - d->dsp.cycles);
 		if (d->dsp_dma_done >= 0 && d->dsp.cycles >= d->dsp_dma_done)
 			dsp_dma_finish(d);
-		if ((d->achip[2] & 1) && d->dsp.cycles >= d->ssi_next) {
+		if (ACHIP_TX_ON(d) && d->dsp.cycles >= d->ssi_next) {
 			double period = DSP_HZ / (d->audio_rate * 2.0);
 			dsp_ssi_word(d);
 			d->ssi_frac += period;
 			d->ssi_next += (int64_t)d->ssi_frac;
 			d->ssi_frac -= (int64_t)d->ssi_frac;
 		}
+		if (ACHIP_RX_ON(d) && d->dsp.cycles >= d->rx_next) {
+			double period = DSP_HZ / (d->audio_in_rate * 2.0);
+			dsp_ssi_rx_word(d);
+			d->rx_frac += period;
+			d->rx_next += (int64_t)d->rx_frac;
+			d->rx_frac -= (int64_t)d->rx_frac;
+		}
 		if (d->dsp.halted)
 			break;
+	}
+
+	if (d->dsp_debug) {
+		static uint32_t last_roe, last_tue;
+		if (d->dsp.ssi_rx_overruns != last_roe ||
+		    d->dsp.ssi_tx_underruns != last_tue) {
+			fprintf(stderr, "[ dsp: SSI rx overruns %u, tx underruns"
+			    " %u, pc %04x ]\n", d->dsp.ssi_rx_overruns,
+			    d->dsp.ssi_tx_underruns, d->dsp.pc);
+			last_roe = d->dsp.ssi_rx_overruns;
+			last_tue = d->dsp.ssi_tx_underruns;
+		}
 	}
 
 	dsp_flush_audio(d);
@@ -908,6 +1011,18 @@ static void dsp_init(struct ip12_data *d)
 	dsp56k_init(&d->dsp);
 	d->dsp_dma_done = -1;
 	d->audio = audio_out_new();
+	d->audio_in = audio_in_new();
+
+	/*  Input attenuation: 1.5 dB per step (the codec is not identified;
+	    this is the usual step of 6-bit codec gain registers).  */
+	{
+		double g = 65536.0;
+		int i;
+		for (i = 0; i < 64; i++) {
+			d->in_gain[i] = (int32_t) (g + 0.5);
+			g *= 0.84139514164519509;	/*  10^(-1.5/20)  */
+		}
+	}
 }
 
 
