@@ -1316,6 +1316,18 @@ struct le_data *dev_le_mem_init(struct machine *machine,
 
 
 /*
+ *  dev_le_station_address():
+ *
+ *  The station address (6 bytes) of a LANCE from dev_le_mem_init(), for
+ *  the board to provide in its address PROM.
+ */
+const uint8_t *dev_le_station_address(struct le_data *d)
+{
+	return d->rom;
+}
+
+
+/*
  *  dev_le_reg_access():
  *
  *  Reads or writes the register data port (RDP, rap = 0) or the register

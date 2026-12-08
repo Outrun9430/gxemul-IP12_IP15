@@ -45,8 +45,8 @@
  *  The IO3 board, at 17c00000 to 17ffffff, has two WD33C93 SCSI
  *  controllers, a LANCE Ethernet, the DMA mapper, the NVRAM and the
  *  interrupt vectors.  Memory is at physical 0, and the CPU board also
- *  sees its first 32 MB at 10000000.  Only the first CPU is emulated, and
- *  not the Ethernet.  The IO3's boot monitor PROMs are an image given as
+ *  sees its first 32 MB at 10000000.  Only the first CPU is emulated.
+ *  The IO3's boot monitor PROMs are an image given as
  *  the machine's slot 0 (made from sash by sgi_ip15_mkioprom.py).
  *
  *  This is written from SGI's sys/IP5.h and the boot PROM.  Registers that
@@ -175,6 +175,34 @@
 #define	IO_LEVEL0_MASK		0x01000000
 #define	INTMASK_SCSI0		0x00000100	/*  IO3's own enables  */
 #define	INTMASK_SCSI1		0x00000200
+/*
+ *  Ethernet: a LANCE with 4 KB of memory on the board at its addresses
+ *  800000 and up (where IRIX has the initialization block and the
+ *  descriptor rings), a 16-bit word in the high half of each 8 bytes at
+ *  17ff4000.  Below 800000, its addresses are main memory through its
+ *  256 entries of the mapper (8 bits of entry and 12 of offset), for the
+ *  packets' buffers.  Its request is bit 2 of level 0's status, and the
+ *  IO3's own enable is its level 10.  The status and address PROM: the
+ *  status byte is the last of the first word; the address is in byte 2
+ *  of each 8 bytes, last byte first.  Bit 0 of mode register 3 low holds
+ *  the LANCE reset.
+ */
+#define	LANCE_RDP_ADDR		0x17fc0000	/*  the last 16 bits  */
+#define	LANCE_RAP_ADDR		0x17fc0008
+#define	ENET_MAPREG		0x1e00
+#define	ENET_LOCAL		0x800000
+#define	ENET_MEM_ADDR		0x17ff4000
+#define	ENET_MEM_SIZE		4096
+#define	ENETREQ_MASK		0x04
+#define	INTMASK_ENET		0x00000400
+#define	ENETPROM_ADDR		0x17ff0000
+#define	ENETPROM_LENGTH		0x30
+#define	EI_ENETPROM		0x40	/*  the LANCE's interrupt  */
+#define	SC1I_ENETPROM		0x20
+#define	SC0I_ENETPROM		0x10
+#define	EBE_ENETPROM		0x04	/*  low: an Ethernet DMA bus error  */
+#define	MODE3_ADDR		0x17f4c000	/*  the last byte  */
+#define	ET_NRESET		0x01
 #define	IO3_PROM_ADDR		0x17e00000	/*  the boot monitor's PROMs  */
 #define	IO3_PROM_LENGTH		0x00080000
 #define	IO3_BANK_SIZE		0x10000
@@ -257,6 +285,10 @@ struct ip15_data {
 		int		buserr;
 		int		irq;
 	} scsi[2];
+
+	struct le_data	*enet;
+	int		enet_irq;
+	uint8_t		enet_mem[ENET_MEM_SIZE];	/*  big-endian  */
 
 	uint8_t		nvram[NVRAM_SIZE];
 	const char	*nvram_file;
@@ -831,12 +863,13 @@ static void io_update(struct ip15_data *d)
 {
 	int l0 = d->io_mask & IO_LEVEL0_MASK;
 	int req = (d->scsi[0].irq && (l0 || d->io_mask & INTMASK_SCSI0)) ||
-	    (d->scsi[1].irq && (l0 || d->io_mask & INTMASK_SCSI1));
+	    (d->scsi[1].irq && (l0 || d->io_mask & INTMASK_SCSI1)) ||
+	    (d->enet_irq && (l0 || d->io_mask & INTMASK_ENET));
 
 	if (req) {
 		debugmsg(d->subsys, "", VERBOSITY_DEBUG,
-		    "IO interrupt at level 0 (SCSI %i %i)", d->scsi[0].irq,
-		    d->scsi[1].irq);
+		    "IO interrupt at level 0 (SCSI %i %i, Ethernet %i)",
+		    d->scsi[0].irq, d->scsi[1].irq, d->enet_irq);
 		d->sbcc[SBCC_FINTPENDING / 4] |= 1;
 		d->sbcc[SBCC_IDINTPENDING / 4] |= 1 << (15 + 8);
 		sbcc_update(d);
@@ -856,6 +889,73 @@ static void ip15_scsi_deassert(struct interrupt *interrupt)
 {
 	struct ip15_scsi *sc = (struct ip15_scsi *) interrupt->extra;
 	sc->irq = 0;
+}
+
+static void ip15_enet_assert(struct interrupt *interrupt)
+{
+	struct ip15_data *d = (struct ip15_data *) interrupt->extra;
+	if (!d->enet_irq) {
+		d->enet_irq = 1;
+		io_update(d);
+	}
+}
+
+static void ip15_enet_deassert(struct interrupt *interrupt)
+{
+	struct ip15_data *d = (struct ip15_data *) interrupt->extra;
+	d->enet_irq = 0;
+}
+
+/*
+ *  The LANCE's memory: the board's memory, or an entry of its part of the
+ *  mapper (8 bits) and the offset in the page (12 bits).
+ */
+static void ip15_enet_mem(void *extra, uint32_t addr, unsigned char *buf,
+	size_t len, int writeflag)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+	struct cpu *cpu = d->machine->cpus[d->machine->bootstrap_cpu];
+
+	while (len > 0) {
+		uint32_t offset = addr & 0xfff;
+		uint32_t paddr = ((uint32_t)
+		    d->map[ENET_MAPREG + ((addr >> 12) & 0xff)] << 12) | offset;
+		size_t n = 0x1000 - offset;
+
+		if (n > len)
+			n = len;
+		if (addr & ENET_LOCAL) {
+			uint8_t *p = d->enet_mem + (addr & (ENET_MEM_SIZE - 1));
+			if (writeflag)
+				memcpy(p, buf, n);
+			else
+				memcpy(buf, p, n);
+			addr += n;
+			buf += n;
+			len -= n;
+			continue;
+		}
+		if ((uint64_t) paddr + n >
+		    ((uint64_t) d->machine->physical_ram_in_mb << 20)) {
+			debugmsg(d->subsys, "", VERBOSITY_WARNING,
+			    "Ethernet DMA outside memory: LANCE address "
+			    "0x%06x, 0x%08x", addr, paddr);
+			if (!writeflag)
+				memset(buf, 0, n);
+			addr += n;
+			buf += n;
+			len -= n;
+			continue;
+		}
+		cpu->memory_rw(cpu, cpu->mem, paddr, buf, n,
+		    writeflag? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
+		if (writeflag && cpu->invalidate_code_translation != NULL)
+			cpu->invalidate_code_translation(cpu, paddr,
+			    INVALIDATE_PADDR);
+		addr += n;
+		buf += n;
+		len -= n;
+	}
 }
 
 
@@ -961,7 +1061,30 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 		return v;
 	}
 
+	if (addr >= ENET_MEM_ADDR && addr < ENET_MEM_ADDR + ENET_MEM_SIZE * 4) {
+		uint8_t *p = d->enet_mem + (addr - ENET_MEM_ADDR) / 4;
+		return (addr & 4)? 0 : (p[0] << 24) | (p[1] << 16);
+	}
+
+	if (addr >= ENETPROM_ADDR && addr < ENETPROM_ADDR + ENETPROM_LENGTH) {
+		const uint8_t *ea = dev_le_station_address(d->enet);
+		int k = (addr - ENETPROM_ADDR) / 8;
+		uint32_t v;
+		if (addr & 4)
+			return 0;
+		v = ea[5 - k] << 8;
+		if (k == 0)
+			v |= EBE_ENETPROM | (d->enet_irq? EI_ENETPROM : 0) |
+			    (d->scsi[0].irq? SC0I_ENETPROM : 0) |
+			    (d->scsi[1].irq? SC1I_ENETPROM : 0);
+		return v;
+	}
+
 	switch (addr) {
+	case LANCE_RDP_ADDR:
+	case LANCE_RAP_ADDR:
+		return dev_le_reg_access(cpu, d->enet, addr == LANCE_RAP_ADDR,
+		    MEM_READ, 0);
 	case SCSI0A_ADDR:
 	case SCSI1A_ADDR:
 		return dev_wd33c93_aux_r(d->scsi[addr == SCSI1A_ADDR].wd);
@@ -988,13 +1111,15 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 	case A24MAPDATA_ADDR:
 		return d->map[d->map_index] << 12;
 	case IOINTVECTOR: {
-		/*  The status of level 0 has the SCSI controllers' requests:  */
+		/*  The status of level 0 has the SCSI controllers' and the
+		    Ethernet's requests:  */
 		struct ip15_reg *r = ip15_store(d, addr, 1);
 		uint32_t v = r == NULL? 0 : r->value;
-		v &= ~(SCSI0REQ_MASK | SCSI1REQ_MASK);
+		v &= ~(SCSI0REQ_MASK | SCSI1REQ_MASK | ENETREQ_MASK);
 		v |= INTSTAT_OK;
 		return v | (d->scsi[0].irq? SCSI0REQ_MASK : 0) |
-		    (d->scsi[1].irq? SCSI1REQ_MASK : 0);
+		    (d->scsi[1].irq? SCSI1REQ_MASK : 0) |
+		    (d->enet_irq? ENETREQ_MASK : 0);
 	    }
 	}
 
@@ -1068,7 +1193,42 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 	if (addr >= IP7SDATA_ADDR && addr < IP7STAG_ADDR)
 		return;
 
+	if (addr >= ENET_MEM_ADDR && addr < ENET_MEM_ADDR + ENET_MEM_SIZE * 4) {
+		uint8_t *p = d->enet_mem + (addr - ENET_MEM_ADDR) / 4;
+		if (addr & 4)
+			return;
+		if (mask & 0xff000000)
+			p[0] = word >> 24;
+		if (mask & 0x00ff0000)
+			p[1] = word >> 16;
+		return;
+	}
+
+	/*  Writes to the status clear a bus error; there are none.  */
+	if (addr >= ENETPROM_ADDR && addr < ENETPROM_ADDR + ENETPROM_LENGTH)
+		return;
+
 	switch (addr) {
+	case LANCE_RDP_ADDR:
+	case LANCE_RAP_ADDR:
+		if (mask & 0xffff)
+			dev_le_reg_access(cpu, d->enet,
+			    addr == LANCE_RAP_ADDR, MEM_WRITE, word & 0xffff);
+		return;
+	case MODE3_ADDR:
+	    {
+		struct ip15_reg *r = ip15_store(d, addr, 1);
+		if (r == NULL)
+			return;
+		if ((mask & 0xff) && !(word & ET_NRESET) &&
+		    (r->value & ET_NRESET)) {
+			/*  The LANCE is reset: it stops.  */
+			dev_le_reg_access(cpu, d->enet, 1, MEM_WRITE, 0);
+			dev_le_reg_access(cpu, d->enet, 0, MEM_WRITE, 0x0004);
+		}
+		r->value = (r->value & ~mask) | (word & mask);
+		return;
+	    }
 	case SCSI0A_ADDR:
 	case SCSI1A_ADDR:
 		if (mask & 0xff)
@@ -1361,6 +1521,20 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 		interrupt_handler_register(&templ);
 		sc->wd = dev_wd33c93_init(machine, tmpstr, 1, ip15_scsi_dma, sc);
 		dev_wd33c93_set_id_base(sc->wd, i * 8);
+	}
+
+	/*  The Ethernet:  */
+	{
+		struct interrupt templ;
+		snprintf(tmpstr, sizeof(tmpstr), "%s.ip15.enet", cpu_path);
+		memset(&templ, 0, sizeof(templ));
+		templ.line = 0;
+		templ.name = tmpstr;
+		templ.extra = d;
+		templ.interrupt_assert = ip15_enet_assert;
+		templ.interrupt_deassert = ip15_enet_deassert;
+		interrupt_handler_register(&templ);
+		d->enet = dev_le_mem_init(machine, tmpstr, ip15_enet_mem, d);
 	}
 
 	machine_add_tickfunction(machine, dev_sgi_ip15_tick, d,

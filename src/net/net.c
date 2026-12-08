@@ -198,9 +198,10 @@ static void net_arp(struct net *net, struct nic_data *nic,
 			lp = net_allocate_ethernet_packet_link(
 			    net, nic, 60 + 14);
 
-			/*  Copy the old packet first:  */
+			/*  Copy the old packet first (not the padding of a
+			    longer frame):  */
 			memset(lp->data, 0, 60 + 14);
-			memcpy(lp->data + 14, packet, len);
+			memcpy(lp->data + 14, packet, len < 60? len : 60);
 
 			/*  Add ethernet ARP header:  */
 			memcpy(lp->data + 0, lp->data + 8 + 14, 6);
@@ -223,9 +224,10 @@ static void net_arp(struct net *net, struct nic_data *nic,
 			lp = net_allocate_ethernet_packet_link(
 			    net, nic, 60 + 14);
 
-			/*  Copy the old packet first:  */
+			/*  Copy the old packet first (not the padding of a
+			    longer frame):  */
 			memset(lp->data, 0, 60 + 14);
-			memcpy(lp->data + 14, packet, len);
+			memcpy(lp->data + 14, packet, len < 60? len : 60);
 
 			/*  Add ethernet RARP header:  */
 			memcpy(lp->data + 0, packet + 8, 6);
