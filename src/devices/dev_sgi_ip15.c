@@ -1,0 +1,1370 @@
+/*
+ *  Copyright (C) 2026  Antoni Sawicki.  All rights reserved.
+ *
+ *  Redistribution and use in source and binary forms, with or without
+ *  modification, are permitted provided that the following conditions are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *  2. Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *  3. The name of the author may not be used to endorse or promote products
+ *     derived from this software without specific prior written permission.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ *  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ *  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ *  ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ *  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ *  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ *  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ *  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ *  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ *  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ *  SUCH DAMAGE.
+ *
+ *
+ *  COMMENT: SGI IP15 CPU board and IO3 board (POWER Series 4D/4x0)
+ *
+ *  The CPU board (as in SGI's sys/IP5.h for the IP5, IP7 and IP9):
+ *
+ *	1c000000  second level cache data (the PROM reads it for a delay)
+ *	1c800000  second level cache tags (IP7)
+ *	1e000000  hardware lock array
+ *	1e400000  SBCC: sync bus controller (interrupt levels, IDs)
+ *	1f000000  MP status register: board type, bus ID, FPU, timers
+ *	1f080000  bus error interrupt clear
+ *	1f100000  timer 0 acknowledge; 1f180000: timer 1 acknowledge
+ *	1f200001  LED register
+ *	1f400000  second level cache tags (DUART 2 on the IP9)
+ *	1f600000  8254 timer
+ *	1f800000  DUART 0 (keyboard, mouse); 1fa00000: DUART 1
+ *	1fe00000  3-way transfer status
+ *
+ *  The IO3 board, at 17c00000 to 17ffffff, has two WD33C93 SCSI
+ *  controllers, a LANCE Ethernet, the DMA mapper, the NVRAM and the
+ *  interrupt vectors.  Memory is at physical 0, and the CPU board also
+ *  sees its first 32 MB at 10000000.  Only the first CPU is emulated, and
+ *  not the Ethernet.  The IO3's boot monitor PROMs are an image given as
+ *  the machine's slot 0 (made from sash by sgi_ip15_mkioprom.py).
+ *
+ *  This is written from SGI's sys/IP5.h and the boot PROM.  Registers that
+ *  are not emulated keep what is written to them, so that the PROM's
+ *  write-and-read-back tests pass, and each is logged once.
+ */
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <time.h>
+
+#include "console.h"
+#include "cpu.h"
+#include "cop0.h"
+#include "device.h"
+#include "devices.h"
+#include "emul.h"
+#include "interrupt.h"
+#include "machine.h"
+#include "memory.h"
+#include "misc.h"
+
+
+#define	IP15_CPU_BASE		0x1c000000ULL
+#define	IP15_CPU_LENGTH		0x03c00000
+#define	IP15_IO_BASE		0x17c00000ULL
+#define	IP15_IO_LENGTH		0x00400000
+#define	IP15_VME24_BASE		0x12000000ULL
+#define	IP15_VME24_LENGTH	0x02000000
+#define	IP15_DIRECT_MEM		0x10000000ULL
+
+/*
+ *  Where there is nothing on the VME bus, reads are bus errors (as the
+ *  IRIX kernel's badaddr() takes them, for "no board"): the VME A16 space
+ *  (through the IO board), and the A24 and A32 spaces.  Where a graphics
+ *  board or an IO board in slot E would be, reads get all ones (the PROM
+ *  and sash look there with the CPU's interrupts and exceptions not set
+ *  up for a bus error): neither the graphics drivers' probes nor sash's
+ *  test of the IO board's ID find a board.
+ */
+#define	IP15_VME16_BASE		0x17c00000
+#define	IP15_VME16_LENGTH	0x00020000
+#define	IP15_GFX_BASE		0x17000000ULL
+#define	IP15_GFX_LENGTH		0x00c00000
+#define	IP15_VME32_BASE		0x20000000ULL
+#define	IP15_VME32_LENGTH	0x20000000
+
+/*  The IO board's error logging RAM: a byte in each 8.  */
+#define	LOGRAM_ADDR		0x17d00000
+#define	LOGRAM_SIZE		0x20000
+
+#define	IP15_TICK_SHIFT		14
+
+/*  MP status register  */
+#define	MPSR_ADDR		0x1f000000
+#define	MPSR_IP7BRD		0x0008
+#define	MPSR_FP			0x0010	/*  0 = FPU present  */
+#define	MPSR_T0			0x0020
+#define	MPSR_T1			0x0040
+#define	IP7MPSR_BEI		0x80000	/*  0 = bus error pending  */
+
+#define	LED_ADDR		0x1f200000
+#define	DUART0_ADDR		0x1f800000
+#define	DUART1_ADDR		0x1fa00000
+#define	DUART2_ADDR		0x1f400000
+
+#define	N_STORE			8192
+
+/*  Second level cache: data (read for a delay) and tags (IP7)  */
+#define	IP7SDATA_ADDR		0x1c000000
+#define	IP7STAG_ADDR		0x1c800000
+#define	IP7STAG_WORDS		0x40000
+
+/*  The lock array: reading a lock takes it (and returns what it was),
+    writing 0 frees it.  1024 pages of 64 locks, and the diagnostics' view
+    of it.  */
+#define	LOCK_ADDR		0x1e000000
+#define	LOCK_LENGTH		0x00400000
+#define	LOCK_DIAGADDR		0x1ec00000
+#define	LOCK_TAKEN		1
+
+/*  Sync bus controller  */
+#define	SBCC_ADDR		0x1e400000
+#define	SBCC_STATUS		0x40	/*  14 words, one per bus ID  */
+#define	SBCC_ELEVEL		0x80
+#define	SBCC_FLEVEL		0xa0
+#define	SBCC_EINTPENDING	0xc8
+#define	SBCC_FINTPENDING	0xd0
+#define	SBCC_IDINTPENDING	0xd8
+
+/*  IO3 board  */
+#define	IO_ID_ADDR		0x17fffff0
+#define	IO3_REV1_ID		3
+#define	A24MAPW_ADDR		0x17fa0000
+#define	A24MAPR_ADDR		0x17fb0000
+#define	A24MAPDATA_ADDR		0x17f28000
+#define	N_MAP			8192
+
+/*
+ *  SCSI: two WD33C93As.  A channel's DMA goes through its 64 entries of
+ *  the mapper (pages of 4 KB); its counter register has the offset in
+ *  the first page, and DMA_READFLAG for a transfer from memory.
+ */
+#define	SCSI0A_ADDR		0x17f08004	/*  the last byte  */
+#define	SCSI0D_ADDR		0x17f08104
+#define	SCSI1A_ADDR		0x17f0c004
+#define	SCSI1D_ADDR		0x17f0c104
+#define	SCSI0CNTR_ADDR		0x17f54000
+#define	SCSI1CNTR_ADDR		0x17f58000
+#define	SCSI0_MAPREG		8128
+#define	SCSI1_MAPREG		8064
+#define	DMA_READFLAG		0x00008000
+#define	DMA_BUSERR		0x80000000	/*  active low  */
+#define	SWITCH_ADDR		0x17f30000	/*  byte 1  */
+#define	IOINTVECTOR		0x17f60000	/*  8 bytes a level  */
+#define	SCSI0REQ_MASK		0x01	/*  in level 0's status (IO3: high)  */
+#define	SCSI1REQ_MASK		0x02
+#define	INTSTAT_OK		0x1000	/*  low: a bus error  */
+#define	INTMASK_ADDR		0x17fe0000	/*  write 1s: disable  */
+#define	SETMASK_ADDR		0x17fe8000	/*  write 1s: enable  */
+#define	IOLED_ADDR		0x17f20000
+#define	IOLED_INT		0x20	/*  the IO board has sent an interrupt  */
+#define	IO_LEVEL0_MASK		0x01000000
+#define	INTMASK_SCSI0		0x00000100	/*  IO3's own enables  */
+#define	INTMASK_SCSI1		0x00000200
+#define	IO3_PROM_ADDR		0x17e00000	/*  the boot monitor's PROMs  */
+#define	IO3_PROM_LENGTH		0x00080000
+#define	IO3_BANK_SIZE		0x10000
+
+/*
+ *  The NVRAM: 2 KB, a byte in the first byte of each 8.  Its last byte is
+ *  where a DS1216 SmartWatch under it listens: after 64 writes of a
+ *  pattern in bit 0, the next 64 reads or writes are the clock's bits.
+ */
+#define	NVRAM_ADDR		0x17f10000
+#define	NVRAM_SIZE		2048
+#define	RTC_BYTE		(NVRAM_SIZE - 1)
+
+/*
+ *  The board's switches: 0x84 has the PROM run no diagnostics after the
+ *  first cache test.  Its full memory test needs the data cache to hold
+ *  the PROM's stack (which GXemul does not emulate): when the cache test
+ *  fails, it falls back to a test of all memory that overwrites the stack.
+ */
+#define	NODIAG_SWITCH_PATTERN	0x84
+#define	PIT_CLOCK		3686400.0
+#define	PIT_ADDR		0x1f600000
+#define	TIM0_ACK_ADDR		0x1f100000
+#define	TIM1_ACK_ADDR		0x1f180000
+
+struct pit_counter {
+	int		mode;
+	int		rw;		/*  1 = LSB, 2 = MSB, 3 = both  */
+	int		write_msb, read_msb;
+	uint16_t	reload;
+	uint16_t	latch;
+	int		latched;
+	double		start;		/*  when it was loaded  */
+	int		frozen;		/*  a new mode, and no count yet  */
+	uint16_t	frozen_count;
+	uint64_t	periods_seen;	/*  of counters 0 and 1  */
+	int		pending;	/*  interrupts to deliver  */
+	int		expired;	/*  one-shot modes  */
+};
+
+
+struct ip15_reg {
+	uint32_t	addr;
+	uint32_t	value;
+	int		used;
+};
+
+struct ip15_data {
+	struct machine	*machine;
+	int		subsys;
+
+	uint32_t	mpsr;
+	uint8_t		led;
+
+	struct scn2681_data *duart[3];
+
+	struct pit_counter pit[3];
+	struct timeval	pit_epoch;
+	double		pit_now;	/*  the timer's time, in seconds  */
+	uint64_t	pit_instrs;	/*  instructions at pit_now  */
+	struct interrupt irq_timer[2];
+
+	struct interrupt irq_sbcc[5];	/*  the CPU's levels 3, 4, 5, 7, 8  */
+	int		sbcc_asserted;	/*  a bit for each of irq_sbcc  */
+	uint32_t	io_mask;	/*  IO3: levels 0-7 in bits 24-31  */
+	int		timer_asserted[2];
+
+	uint32_t	sbcc[0x100 / 4];
+
+	uint8_t		switches;
+	uint32_t	*stag;
+	uint8_t		*locks;		/*  a bit for each word  */
+
+	struct ip15_scsi {
+		struct ip15_data *d;
+		int		nr;
+		struct wd33c93_data *wd;
+		uint32_t	cntr;
+		uint32_t	offset;		/*  in the channel's pages  */
+		int		buserr;
+		int		irq;
+	} scsi[2];
+
+	uint8_t		nvram[NVRAM_SIZE];
+	const char	*nvram_file;
+	int		nvram_dirty;
+	int64_t		rtc_offset;	/*  seconds from the host's time  */
+	int64_t		rtc_year_adj;	/*  the year register's, from the
+					    host's year (from 1970)  */
+	uint64_t	rtc_shift;	/*  the bits of the pattern, or clock  */
+	int		rtc_bits;
+	int		rtc_open;	/*  the pattern was recognized  */
+	uint8_t		rtc_regs[8];
+
+	uint8_t		*ioprom;	/*  the monitor, as it is copied  */
+	uint8_t		logram[LOGRAM_SIZE];
+
+	uint16_t	map[N_MAP];
+	int		map_index;
+
+	/*  Registers that are not emulated:  */
+	struct ip15_reg	store[N_STORE];
+};
+
+
+static struct ip15_reg *ip15_store(struct ip15_data *d, uint32_t addr,
+	int create)
+{
+	uint32_t h = (addr >> 2) * 2654435761U;
+	int i;
+
+	for (i = 0; i < N_STORE; i++) {
+		struct ip15_reg *r = &d->store[(h + i) % N_STORE];
+		if (r->used && r->addr == addr)
+			return r;
+		if (!r->used) {
+			if (!create)
+				return NULL;
+			r->used = 1;
+			r->addr = addr;
+			r->value = 0;
+			return r;
+		}
+	}
+	return NULL;
+}
+
+
+/*****************************************************************************/
+/*  8254 timer  */
+
+
+/*
+ *  The counters run in the timer's own time, which is the host's time at
+ *  the last tick, plus the time that the instructions since then take on
+ *  the real CPU (see pit_advance()).
+ *
+ *  The PROM, sash and the IRIX kernels time a short piece of code with
+ *  counter 2 (128 nops in the PROM; 512 turns of a loop, which are about
+ *  300 counts of 271 ns on a 4D/20) to set up their delay loops and to
+ *  find the CPU's frequency, and they divide by what they get.  A host
+ *  runs that code in less than one count of the timer, or in a few, which
+ *  they can't use: they end with a division by zero, and the kernel of
+ *  IRIX 3.3 takes 100 to 1000 counts only.  With the time of the
+ *  instructions, they get what they get on the real machine.  (Their delay
+ *  loops are then shorter in host time, as all code is.)
+ *
+ *  The instruction count is exact to about 120 instructions only (see
+ *  n_translated_instrs), and an access to the timer takes
+ *  PIT_ACCESS_TIME at least, so that none of the results is zero: with N
+ *  counts, the PROM's delay factor is 2 * floor(0.208 * N), and the
+ *  factor of IRIX 4.0.5's sash is floor(0.0527 * N).  6 microseconds are
+ *  22 counts.
+ */
+#define	PIT_ACCESS_TIME		0.000006
+
+/*  The time of an instruction of the IP15's 40 MHz R3000A:  */
+#define	PIT_INSTR_TIME		(1.0 / 40000000.0)
+
+/*
+ *  The PROM runs uncached from the EPROM, at about a fetch in 250 ns.
+ *  Its timer test polls the CPU's cause register 65536 times for a tick
+ *  of 60 Hz, which a host does in less than one tick.
+ */
+#define	PIT_PROM_INSTR_TIME	(1.0 / 4000000.0)
+
+static double pit_instr_time(struct cpu *cpu)
+{
+	return (cpu->pc & 0xfff00000) == 0xbfc00000?
+	    PIT_PROM_INSTR_TIME : PIT_INSTR_TIME;
+}
+
+/*  The longest time between two ticks that the guest sees (seconds):  */
+#define	PIT_MAX_CATCH_UP	0.2
+
+static double pit_host_time(struct ip15_data *d)
+{
+	struct timeval now;
+
+	gettimeofday(&now, NULL);
+	return (now.tv_sec - d->pit_epoch.tv_sec) +
+	    (now.tv_usec - d->pit_epoch.tv_usec) / 1000000.0;
+}
+
+static uint64_t pit_instrs(struct cpu *cpu)
+{
+	return cpu->ninstrs + cpu->n_translated_instrs;
+}
+
+/*  An access to the timer: the time of the instructions since the last
+    access or tick goes by.  */
+static void pit_advance(struct cpu *cpu, struct ip15_data *d)
+{
+	uint64_t now = pit_instrs(cpu);
+	int64_t n = (int64_t) (now - d->pit_instrs);
+	double t = n > 0? n * pit_instr_time(cpu) : 0.0;
+
+	d->pit_instrs = now;
+	d->pit_now += t < PIT_ACCESS_TIME? PIT_ACCESS_TIME : t;
+}
+
+/*  A tick: the time of the instructions since the last access goes by.  */
+static void pit_run(struct cpu *cpu, struct ip15_data *d)
+{
+	uint64_t now = pit_instrs(cpu);
+	int64_t n = (int64_t) (now - d->pit_instrs);
+
+	d->pit_instrs = now;
+	if (n > 0)
+		d->pit_now += n * pit_instr_time(cpu);
+}
+
+static double pit_elapsed(struct ip15_data *d, struct pit_counter *c)
+{
+	return d->pit_now - c->start;
+}
+
+static double pit_reload(struct pit_counter *c)
+{
+	return c->reload == 0? 65536.0 : c->reload;
+}
+
+/*  The clock of a counter: counter 2's output clocks counters 0 and 1.  */
+static double pit_clock(struct ip15_data *d, int nr)
+{
+	if (nr == 2)
+		return PIT_CLOCK;
+	return PIT_CLOCK / pit_reload(&d->pit[2]);
+}
+
+static int pit_periodic(struct pit_counter *c)
+{
+	return (c->mode & 3) == 2 || (c->mode & 3) == 3;
+}
+
+static uint16_t pit_count(struct ip15_data *d, int nr)
+{
+	struct pit_counter *c = &d->pit[nr];
+	double reload = pit_reload(c);
+	double ticks = pit_elapsed(d, c) * pit_clock(d, nr);
+
+	if (c->frozen)
+		return c->frozen_count;
+
+	if (pit_periodic(c))
+		ticks -= reload * (uint64_t)(ticks / reload);
+	else if (ticks > reload)
+		return 0;
+
+	return (uint16_t)(reload - ticks);
+}
+
+static void pit_restart(struct ip15_data *d, int nr)
+{
+	struct pit_counter *c = &d->pit[nr];
+
+	c->start = d->pit_now;
+	c->periods_seen = 0;
+	c->expired = 0;
+	c->frozen = 0;
+
+	/*  A new rate of counter 2 restarts the counters that it clocks:  */
+	if (nr == 2) {
+		pit_restart(d, 0);
+		pit_restart(d, 1);
+	}
+}
+
+static void pit_write(struct cpu *cpu, struct ip15_data *d, int reg,
+	uint8_t idata)
+{
+	struct pit_counter *c;
+	int nr;
+
+	pit_advance(cpu, d);
+
+	if (reg == 3) {
+		nr = idata >> 6;
+		if (nr == 3) {
+			/*  Read-back command: latch the selected counts.  */
+			if (!(idata & 0x20))
+				for (nr = 0; nr < 3; nr++)
+					if (idata & (2 << nr) &&
+					    !d->pit[nr].latched) {
+						d->pit[nr].latch =
+						    pit_count(d, nr);
+						d->pit[nr].latched = 1;
+						d->pit[nr].read_msb = 0;
+					}
+			return;
+		}
+
+		c = &d->pit[nr];
+		if (((idata >> 4) & 3) == 0) {
+			/*  Counter latch command  */
+			if (!c->latched) {
+				c->latch = pit_count(d, nr);
+				c->latched = 1;
+				c->read_msb = 0;
+			}
+			return;
+		}
+
+		/*  A new mode: the counter stops where it is, until it is
+		    loaded.  */
+		c->frozen_count = pit_count(d, nr);
+		c->frozen = 1;
+		c->rw = (idata >> 4) & 3;
+		c->mode = (idata >> 1) & 7;
+		c->write_msb = c->read_msb = 0;
+		c->latched = 0;
+		c->pending = 0;
+		c->expired = 1;
+		return;
+	}
+
+	c = &d->pit[reg];
+	switch (c->rw) {
+	case 1:	c->reload = (c->reload & 0xff00) | idata;
+		break;
+	case 2:	c->reload = (c->reload & 0x00ff) | (idata << 8);
+		break;
+	default:if (!c->write_msb) {
+			c->reload = (c->reload & 0xff00) | idata;
+			c->write_msb = 1;
+			return;
+		}
+		c->reload = (c->reload & 0x00ff) | (idata << 8);
+		c->write_msb = 0;
+	}
+
+	pit_restart(d, reg);
+}
+
+static uint8_t pit_read(struct cpu *cpu, struct ip15_data *d, int reg)
+{
+	struct pit_counter *c;
+	uint16_t count;
+	uint8_t odata;
+
+	if (reg == 3)
+		return 0;
+
+	pit_advance(cpu, d);
+
+	c = &d->pit[reg];
+	count = c->latched? c->latch : pit_count(d, reg);
+
+	switch (c->rw) {
+	case 1:	odata = count & 0xff;
+		c->latched = 0;
+		break;
+	case 2:	odata = count >> 8;
+		c->latched = 0;
+		break;
+	default:if (!c->read_msb) {
+			odata = count & 0xff;
+			c->read_msb = 1;
+		} else {
+			odata = count >> 8;
+			c->read_msb = 0;
+			c->latched = 0;
+		}
+	}
+
+	return odata;
+}
+
+/*  Counts the interrupts of counters 0 and 1 that are due:  */
+static void pit_catch_up(struct ip15_data *d)
+{
+	int nr;
+
+	for (nr = 0; nr < 2; nr++) {
+		struct pit_counter *c = &d->pit[nr];
+		double periods;
+		uint64_t n;
+
+		if (c->rw == 0 || c->expired)
+			continue;
+
+		periods = pit_elapsed(d, c) * pit_clock(d, nr) / pit_reload(c);
+		if (!pit_periodic(c)) {
+			if (periods >= 1.0) {
+				c->expired = 1;
+				c->pending = 1;
+			}
+			continue;
+		}
+
+		n = (uint64_t) periods;
+		if (n > c->periods_seen) {
+			c->pending += n - c->periods_seen;
+			c->periods_seen = n;
+			/*  Don't fall behind by more than a second or so:  */
+			if (c->pending > 100)
+				c->pending = 100;
+		}
+	}
+}
+
+static void pit_ack(struct ip15_data *d, int nr)
+{
+	if (d->timer_asserted[nr])
+		INTERRUPT_DEASSERT(d->irq_timer[nr]);
+	d->timer_asserted[nr] = 0;
+}
+
+
+
+/*****************************************************************************/
+/*  NVRAM and the DS1216 SmartWatch  */
+
+
+static void nvram_save(struct ip15_data *d)
+{
+	FILE *f;
+
+	d->nvram_dirty = 0;
+	if (d->nvram_file == NULL || (f = fopen(d->nvram_file, "wb")) == NULL)
+		return;
+	fwrite(d->nvram, 1, NVRAM_SIZE, f);
+	fwrite(&d->rtc_offset, 1, sizeof(d->rtc_offset), f);
+	fwrite(&d->rtc_year_adj, 1, sizeof(d->rtc_year_adj), f);
+	fclose(f);
+}
+
+static void nvram_load(struct ip15_data *d)
+{
+	FILE *f;
+
+	if (d->nvram_file == NULL || (f = fopen(d->nvram_file, "rb")) == NULL)
+		return;
+	if (fread(d->nvram, 1, NVRAM_SIZE, f) != NVRAM_SIZE ||
+	    fread(&d->rtc_offset, 1, sizeof(d->rtc_offset), f) !=
+	    sizeof(d->rtc_offset) ||
+	    fread(&d->rtc_year_adj, 1, sizeof(d->rtc_year_adj), f) !=
+	    sizeof(d->rtc_year_adj))
+		d->rtc_offset = d->rtc_year_adj = 0;
+	fclose(f);
+}
+
+static int bcd(int x)
+{
+	return ((x / 10) << 4) | (x % 10);
+}
+
+static int unbcd(int x)
+{
+	return (x >> 4) * 10 + (x & 15);
+}
+
+/*
+ *  The clock's registers: hundredths, seconds, minutes, hours, day of the
+ *  week, date, month, year.  The IRIX kernel keeps 72 or 73 in the year
+ *  (whether the year is a leap year) and gets the year from the root file
+ *  system: the clock runs from the host's time and an offset of less than
+ *  a year, and its year register keeps what the guest wrote, from the
+ *  host's year.
+ */
+static void rtc_latch(struct ip15_data *d)
+{
+	struct timeval tv;
+	time_t t;
+	struct tm *tm;
+
+	gettimeofday(&tv, NULL);
+	t = tv.tv_sec + d->rtc_offset;
+	tm = gmtime(&t);
+	d->rtc_regs[0] = bcd(tv.tv_usec / 10000);
+	d->rtc_regs[1] = bcd(tm->tm_sec);
+	d->rtc_regs[2] = bcd(tm->tm_min);
+	d->rtc_regs[3] = bcd(tm->tm_hour);
+	d->rtc_regs[4] = (tm->tm_wday + 1) | 0x10;	/*  RESET ignored  */
+	d->rtc_regs[5] = bcd(tm->tm_mday);
+	d->rtc_regs[6] = bcd(tm->tm_mon + 1);
+	d->rtc_regs[7] = bcd((int) (((tm->tm_year - 70 + d->rtc_year_adj) %
+	    100 + 100) % 100));
+}
+
+/*  timegm(), which not all hosts have:  */
+static time_t rtc_timegm(struct tm *tm)
+{
+	int y = tm->tm_year + 1900, m = tm->tm_mon + 1;
+	int64_t days;
+
+	/*  Days from 1970-01-01 to the date (H. Hinnant's algorithm):  */
+	y -= m <= 2;
+	{
+		int64_t era = (y >= 0? y : y - 399) / 400;
+		int64_t yoe = y - era * 400;
+		int64_t doy = (153 * (m + (m > 2? -3 : 9)) + 2) / 5 +
+		    tm->tm_mday - 1;
+		int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+		days = era * 146097 + doe - 719468;
+	}
+	return (time_t)(days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 +
+	    tm->tm_sec);
+}
+
+/*  64 bits were written to the clock: it runs from that time.  */
+static void rtc_set(struct ip15_data *d, uint64_t bits)
+{
+	struct tm tm;
+	struct timeval tv;
+	time_t t;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		d->rtc_regs[i] = bits >> (i * 8);
+
+	gettimeofday(&tv, NULL);
+	t = tv.tv_sec;
+	tm = *gmtime(&t);
+	d->rtc_year_adj = unbcd(d->rtc_regs[7]) - (tm.tm_year - 70);
+
+	tm.tm_sec = unbcd(d->rtc_regs[1] & 0x7f);
+	tm.tm_min = unbcd(d->rtc_regs[2] & 0x7f);
+	tm.tm_hour = unbcd(d->rtc_regs[3] & 0x3f);
+	tm.tm_mday = unbcd(d->rtc_regs[5] & 0x3f);
+	tm.tm_mon = unbcd(d->rtc_regs[6] & 0x1f) - 1;
+	t = rtc_timegm(&tm);
+
+	d->rtc_offset = (int64_t) t - tv.tv_sec;
+	d->nvram_dirty = 1;
+}
+
+static const uint8_t rtc_pattern[8] = {
+	0xc5, 0x3a, 0xa3, 0x5c, 0xc5, 0x3a, 0xa3, 0x5c };
+
+static uint8_t nvram_read(struct ip15_data *d, int i)
+{
+	if (i == RTC_BYTE) {
+		if (d->rtc_open) {
+			int bit = (d->rtc_regs[d->rtc_bits / 8] >>
+			    (d->rtc_bits % 8)) & 1;
+			if (++ d->rtc_bits == 64)
+				d->rtc_open = d->rtc_bits = 0;
+			return (d->nvram[i] & ~1) | bit;
+		}
+		/*  A read starts the pattern again:  */
+		d->rtc_bits = 0;
+	}
+	return d->nvram[i];
+}
+
+static void nvram_write(struct ip15_data *d, int i, uint8_t v)
+{
+	if (i == RTC_BYTE) {
+		if (d->rtc_open) {
+			d->rtc_shift |= (uint64_t)(v & 1) << d->rtc_bits;
+			if (++ d->rtc_bits == 64) {
+				rtc_set(d, d->rtc_shift);
+				d->rtc_open = d->rtc_bits = 0;
+			}
+			return;
+		}
+		if ((v & 1) == ((rtc_pattern[d->rtc_bits / 8] >>
+		    (d->rtc_bits % 8)) & 1)) {
+			if (++ d->rtc_bits == 64) {
+				d->rtc_open = 1;
+				d->rtc_bits = 0;
+				d->rtc_shift = 0;
+				rtc_latch(d);
+			}
+			return;
+		}
+		d->rtc_bits = 0;
+	}
+	if (d->nvram[i] != v) {
+		d->nvram[i] = v;
+		d->nvram_dirty = 1;
+	}
+}
+
+
+/*****************************************************************************/
+/*  SCSI DMA  */
+
+
+static void ip15_scsi_dma(void *extra, struct cpu *cpu, unsigned char *buf,
+	size_t len, int to_memory)
+{
+	struct ip15_scsi *sc = (struct ip15_scsi *) extra;
+	struct ip15_data *d = sc->d;
+	int base = sc->nr == 0? SCSI0_MAPREG : SCSI1_MAPREG;
+
+	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+	    "SCSI%i DMA: %i bytes %s memory, counter 0x%08x, offset 0x%x",
+	    sc->nr, (int) len, to_memory? "to" : "from", sc->cntr, sc->offset);
+
+	while (len > 0) {
+		uint32_t page = sc->offset >> 12, paddr;
+		size_t n = 4096 - (sc->offset & 0xfff);
+
+		if (n > len)
+			n = len;
+		if (page >= 64) {
+			sc->buserr = 1;
+			if (to_memory == 0)
+				memset(buf, 0, len);
+			return;
+		}
+		paddr = ((uint32_t) d->map[base + page] << 12) |
+		    (sc->offset & 0xfff);
+		cpu->memory_rw(cpu, cpu->mem, paddr, buf, n,
+		    to_memory? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
+		if (to_memory && cpu->invalidate_code_translation != NULL)
+			cpu->invalidate_code_translation(cpu, paddr,
+			    INVALIDATE_PADDR);
+		buf += n;
+		len -= n;
+		sc->offset += n;
+	}
+}
+
+/*
+ *  The CPU's interrupts from the sync bus: the SBCC's level registers say
+ *  which of the CPU's levels 3, 4, 5, 7 and 8 an ID interrupts at.  The
+ *  IRIX kernel has the IO board (ID F) at level 3, the CPU's interrupt 2.
+ */
+static void sbcc_update(struct ip15_data *d)
+{
+	uint32_t pend = d->sbcc[SBCC_IDINTPENDING / 4];
+	int want = 0, i;
+
+	if (pend & (1 << (15 + 8))) {
+		want |= d->sbcc[SBCC_FLEVEL / 4] & 0x1f;
+		if (want == 0)
+			want = 1;
+	}
+	if (pend & (1 << (14 + 8)))
+		want |= d->sbcc[SBCC_ELEVEL / 4] & 0x1f;
+
+	for (i = 0; i < 5; i++) {
+		int bit = 1 << i;
+		if ((want & bit) && !(d->sbcc_asserted & bit))
+			INTERRUPT_ASSERT(d->irq_sbcc[i]);
+		if (!(want & bit) && (d->sbcc_asserted & bit))
+			INTERRUPT_DEASSERT(d->irq_sbcc[i]);
+	}
+	d->sbcc_asserted = want;
+}
+
+/*
+ *  The IO board's interrupts: the SCSI controllers (and the Ethernet) are
+ *  its level 0, whose status has a bit for each.  The IO3 also has an
+ *  enable for each (its levels 8 to 10, which IRIX uses), besides level
+ *  0's.  When a request comes that is enabled, or is enabled when it is
+ *  there, the board sends the interrupt to the SBCC: it is pending at
+ *  level 0 of ID F.
+ */
+static void io_update(struct ip15_data *d)
+{
+	int l0 = d->io_mask & IO_LEVEL0_MASK;
+	int req = (d->scsi[0].irq && (l0 || d->io_mask & INTMASK_SCSI0)) ||
+	    (d->scsi[1].irq && (l0 || d->io_mask & INTMASK_SCSI1));
+
+	if (req) {
+		debugmsg(d->subsys, "", VERBOSITY_DEBUG,
+		    "IO interrupt at level 0 (SCSI %i %i)", d->scsi[0].irq,
+		    d->scsi[1].irq);
+		d->sbcc[SBCC_FINTPENDING / 4] |= 1;
+		d->sbcc[SBCC_IDINTPENDING / 4] |= 1 << (15 + 8);
+		sbcc_update(d);
+	}
+}
+
+static void ip15_scsi_assert(struct interrupt *interrupt)
+{
+	struct ip15_scsi *sc = (struct ip15_scsi *) interrupt->extra;
+	if (!sc->irq) {
+		sc->irq = 1;
+		io_update(sc->d);
+	}
+}
+
+static void ip15_scsi_deassert(struct interrupt *interrupt)
+{
+	struct ip15_scsi *sc = (struct ip15_scsi *) interrupt->extra;
+	sc->irq = 0;
+}
+
+
+static uint32_t ip15_unknown_read(struct cpu *cpu, struct ip15_data *d,
+	uint32_t addr)
+{
+	struct ip15_reg *r = ip15_store(d, addr, 0);
+
+	if (r == NULL) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+		    "read of unknown register 0x%08x", addr);
+		r = ip15_store(d, addr, 1);
+	}
+	return r == NULL? 0 : r->value;
+}
+
+
+static void ip15_unknown_write(struct cpu *cpu, struct ip15_data *d,
+	uint32_t addr, uint32_t word, uint32_t mask)
+{
+	struct ip15_reg *r = ip15_store(d, addr, 0);
+
+	if (r == NULL) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+		    "write of 0x%08x (mask 0x%08x) to unknown register 0x%08x",
+		    word, mask, addr);
+		r = ip15_store(d, addr, 1);
+	}
+	if (r != NULL)
+		r->value = (r->value & ~mask) | (word & mask);
+}
+
+
+static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
+	uint32_t addr, uint32_t mask)
+{
+	uint32_t base = addr & 0xffe00000;
+
+	if (base == DUART0_ADDR || base == DUART1_ADDR) {
+		int n = base == DUART0_ADDR? 0 : 1;
+		return dev_scn2681_read(d->duart[n], (addr >> 4) & 15) << 24;
+	}
+
+	/*
+	 *  The sync bus controller: reading the status of a bus ID clears
+	 *  its pending interrupt (IDs 8 to 15 are bits 16 to 23 on the
+	 *  IP7), and reading the level of the VME IDs E and F clears theirs.
+	 */
+	if ((addr & 0xffffff00) == SBCC_ADDR) {
+		int reg = addr & 0xff;
+		uint32_t v = d->sbcc[reg / 4];
+
+		if (reg >= SBCC_STATUS && reg < SBCC_STATUS + 14 * 4) {
+			int id = (reg - SBCC_STATUS) / 4;
+			d->sbcc[SBCC_IDINTPENDING / 4] &=
+			    ~(1 << (id < 8? id : id + 8));
+		} else if (reg == SBCC_ELEVEL)
+			d->sbcc[SBCC_EINTPENDING / 4] &= ~0xff;
+		else if (reg == SBCC_FLEVEL) {
+			d->sbcc[SBCC_FINTPENDING / 4] &= ~0xff;
+			d->sbcc[SBCC_IDINTPENDING / 4] &= ~(1 << (15 + 8));
+			sbcc_update(d);
+		}
+		return v;
+	}
+
+	if (addr >= LOGRAM_ADDR && addr < LOGRAM_ADDR + LOGRAM_SIZE * 8)
+		return (addr & 4)? 0 :
+		    d->logram[(addr - LOGRAM_ADDR) / 8] << 24;
+
+	if (addr >= NVRAM_ADDR && addr < NVRAM_ADDR + NVRAM_SIZE * 8) {
+		if ((addr & 4) || !(mask & 0xff000000))
+			return 0;
+		return nvram_read(d, (addr - NVRAM_ADDR) / 8) << 24;
+	}
+
+	if ((addr >= LOCK_ADDR && addr < LOCK_ADDR + LOCK_LENGTH) ||
+	    (addr >= LOCK_DIAGADDR && addr < LOCK_DIAGADDR + LOCK_LENGTH)) {
+		uint32_t i = (addr & (LOCK_LENGTH - 1)) / 4;
+		int taken = (d->locks[i / 8] >> (i % 8)) & 1;
+		d->locks[i / 8] |= 1 << (i % 8);
+		return taken? LOCK_TAKEN : 0;
+	}
+
+	if (addr >= IP7STAG_ADDR && addr < IP7STAG_ADDR + IP7STAG_WORDS * 4)
+		return d->stag[(addr - IP7STAG_ADDR) / 4];
+	if (addr >= IP7SDATA_ADDR && addr < IP7STAG_ADDR)
+		return 0;
+
+	/*
+	 *  The boot monitor's PROMs: four of 64 KB, which the CPU's PROM
+	 *  copies to four parts of memory, a byte of each from the second
+	 *  word of each 8 bytes.  (Without an image, it finds zeroes.)
+	 */
+	if (addr >= IO3_PROM_ADDR && addr < IO3_PROM_ADDR + IO3_PROM_LENGTH) {
+		uint32_t o = addr - IO3_PROM_ADDR, v = 0;
+		uint32_t i = (o / 32) * 4 + ((o & 31) / 8);
+		int b;
+		if (d->ioprom == NULL || !(o & 4))
+			return 0;
+		for (b = 0; b < 4; b++)
+			v |= d->ioprom[b * IO3_BANK_SIZE + i] << (24 - 8 * b);
+		return v;
+	}
+
+	switch (addr) {
+	case SCSI0A_ADDR:
+	case SCSI1A_ADDR:
+		return dev_wd33c93_aux_r(d->scsi[addr == SCSI1A_ADDR].wd);
+	case SCSI0D_ADDR:
+	case SCSI1D_ADDR:
+		return dev_wd33c93_reg_r(cpu, d->scsi[addr == SCSI1D_ADDR].wd);
+	case SCSI0CNTR_ADDR:
+	case SCSI1CNTR_ADDR:
+	    {
+		/*  DMA_BUSERR is low after a bus error:  */
+		struct ip15_scsi *sc = &d->scsi[addr == SCSI1CNTR_ADDR];
+		return (sc->cntr & ~DMA_BUSERR) | (sc->buserr? 0 : DMA_BUSERR);
+	    }
+	case IO_ID_ADDR:
+		return IO3_REV1_ID << 24;
+	case INTMASK_ADDR:
+		return d->io_mask;
+	case IOLED_ADDR: {
+		struct ip15_reg *r = ip15_store(d, addr, 1);
+		return (r == NULL? 0 : r->value) | (IOLED_INT << 24);
+	    }
+	case SWITCH_ADDR:
+		return d->switches << 16;
+	case A24MAPDATA_ADDR:
+		return d->map[d->map_index] << 12;
+	case IOINTVECTOR: {
+		/*  The status of level 0 has the SCSI controllers' requests:  */
+		struct ip15_reg *r = ip15_store(d, addr, 1);
+		uint32_t v = r == NULL? 0 : r->value;
+		v &= ~(SCSI0REQ_MASK | SCSI1REQ_MASK);
+		v |= INTSTAT_OK;
+		return v | (d->scsi[0].irq? SCSI0REQ_MASK : 0) |
+		    (d->scsi[1].irq? SCSI1REQ_MASK : 0);
+	    }
+	}
+
+	switch (addr & 0xfff80000) {
+	case MPSR_ADDR:
+		return d->mpsr | (d->timer_asserted[0]? MPSR_T0 : 0) |
+		    (d->timer_asserted[1]? MPSR_T1 : 0);
+	case LED_ADDR:
+		return d->led << 16;
+	case TIM0_ACK_ADDR:
+		pit_ack(d, 0);
+		return 0;
+	case TIM1_ACK_ADDR:
+		pit_ack(d, 1);
+		return 0;
+	case PIT_ADDR:
+		return pit_read(cpu, d, (addr >> 2) & 3) << 24;
+	}
+
+	return ip15_unknown_read(cpu, d, addr);
+}
+
+
+static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
+	uint32_t word, uint32_t mask)
+{
+	uint32_t base = addr & 0xffe00000;
+
+	if (base == DUART0_ADDR || base == DUART1_ADDR) {
+		int n = base == DUART0_ADDR? 0 : 1;
+		if (mask & 0xff000000)
+			dev_scn2681_write(d->duart[n], (addr >> 4) & 15,
+			    word >> 24);
+		return;
+	}
+
+	if ((addr & 0xffffff00) == SBCC_ADDR) {
+		uint32_t *r = &d->sbcc[(addr & 0xff) / 4];
+		*r = (*r & ~mask) | (word & mask);
+		sbcc_update(d);
+		return;
+	}
+
+	if (addr >= LOGRAM_ADDR && addr < LOGRAM_ADDR + LOGRAM_SIZE * 8) {
+		if (!(addr & 4) && (mask & 0xff000000))
+			d->logram[(addr - LOGRAM_ADDR) / 8] = word >> 24;
+		return;
+	}
+
+	if (addr >= NVRAM_ADDR && addr < NVRAM_ADDR + NVRAM_SIZE * 8) {
+		if (!(addr & 4) && (mask & 0xff000000))
+			nvram_write(d, (addr - NVRAM_ADDR) / 8, word >> 24);
+		return;
+	}
+
+	if ((addr >= LOCK_ADDR && addr < LOCK_ADDR + LOCK_LENGTH) ||
+	    (addr >= LOCK_DIAGADDR && addr < LOCK_DIAGADDR + LOCK_LENGTH)) {
+		uint32_t i = (addr & (LOCK_LENGTH - 1)) / 4;
+		if (word & mask & LOCK_TAKEN)
+			d->locks[i / 8] |= 1 << (i % 8);
+		else if (mask & LOCK_TAKEN)
+			d->locks[i / 8] &= ~(1 << (i % 8));
+		return;
+	}
+
+	if (addr >= IP7STAG_ADDR && addr < IP7STAG_ADDR + IP7STAG_WORDS * 4) {
+		uint32_t *r = &d->stag[(addr - IP7STAG_ADDR) / 4];
+		*r = (*r & ~mask) | (word & mask);
+		return;
+	}
+	if (addr >= IP7SDATA_ADDR && addr < IP7STAG_ADDR)
+		return;
+
+	switch (addr) {
+	case SCSI0A_ADDR:
+	case SCSI1A_ADDR:
+		if (mask & 0xff)
+			dev_wd33c93_addr_w(d->scsi[addr == SCSI1A_ADDR].wd,
+			    word);
+		return;
+	case SCSI0D_ADDR:
+	case SCSI1D_ADDR:
+		if (mask & 0xff)
+			dev_wd33c93_reg_w(cpu,
+			    d->scsi[addr == SCSI1D_ADDR].wd, word);
+		return;
+	case SCSI0CNTR_ADDR:
+	case SCSI1CNTR_ADDR: {
+		struct ip15_scsi *sc = &d->scsi[addr == SCSI1CNTR_ADDR];
+		sc->cntr = (sc->cntr & ~mask) | (word & mask);
+		sc->offset = sc->cntr & 0xfff;
+		sc->buserr = 0;
+		return;
+	}
+	case A24MAPW_ADDR:
+		d->map[(word >> 16) % N_MAP] = word;
+		return;
+	case INTMASK_ADDR:
+		d->io_mask &= ~(word & mask);
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "IO mask 0x%08x (cleared 0x%08x)", d->io_mask, word & mask);
+		return;
+	case SETMASK_ADDR:
+		d->io_mask |= word & mask;
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "IO mask 0x%08x (set 0x%08x)", d->io_mask, word & mask);
+		io_update(d);
+		return;
+	case A24MAPR_ADDR:
+		d->map_index = (word >> 16) % N_MAP;
+		return;
+	}
+
+	switch (addr & 0xfff80000) {
+	case LED_ADDR:
+		if (mask & 0x00ff0000) {
+			uint8_t led = word >> 16;
+			if (led != d->led)
+				debugmsg_cpu(cpu, d->subsys, "",
+				    VERBOSITY_INFO, "LED 0x%02x",
+				    (~led) & 0xff);
+			d->led = led;
+		}
+		return;
+	case TIM0_ACK_ADDR:
+		pit_ack(d, 0);
+		return;
+	case TIM1_ACK_ADDR:
+		pit_ack(d, 1);
+		return;
+	case PIT_ADDR:
+		if (mask & 0xff000000)
+			pit_write(cpu, d, (addr >> 2) & 3, word >> 24);
+		return;
+	}
+
+	ip15_unknown_write(cpu, d, addr, word, mask);
+}
+
+
+DEVICE_ACCESS(sgi_ip15)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+	uint32_t addr = relative_addr;
+	int first = addr & 3;
+	uint32_t mask = 0, word = 0;
+	size_t i;
+
+	if (first + len > 4) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_ERROR,
+		    "unaligned access to 0x%08x, len %i", addr, (int) len);
+		return 0;
+	}
+
+	if (addr >= IP15_VME16_BASE && addr < IP15_VME16_BASE +
+	    IP15_VME16_LENGTH) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+		    "%s nothing at VME A16 0x%04x", writeflag == MEM_WRITE?
+		    "write to" : "read of", (int) (addr & 0xffff));
+		return writeflag == MEM_WRITE;
+	}
+
+	for (i = 0; i < len; i++)
+		mask |= 0xff000000U >> ((first + i) * 8);
+
+	if (writeflag == MEM_WRITE) {
+		for (i = 0; i < len; i++)
+			word |= data[i] << ((3 - first - i) * 8);
+		ip15_write(cpu, d, addr & ~3, word, mask);
+	} else {
+		word = ip15_read(cpu, d, addr & ~3, mask);
+		for (i = 0; i < len; i++)
+			data[i] = word >> ((3 - first - i) * 8);
+	}
+
+	return 1;
+}
+
+
+DEVICE_ACCESS(sgi_ip15_cpu)
+{
+	return dev_sgi_ip15_access(cpu, mem, relative_addr + IP15_CPU_BASE,
+	    data, len, writeflag, extra);
+}
+
+
+DEVICE_ACCESS(sgi_ip15_io)
+{
+	return dev_sgi_ip15_access(cpu, mem, relative_addr + IP15_IO_BASE,
+	    data, len, writeflag, extra);
+}
+
+
+/*  The VME bus has no boards: bus errors.  */
+DEVICE_ACCESS(sgi_ip15_buserr)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+
+	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
+	    "%s nothing on the VME bus", writeflag == MEM_WRITE?
+	    "write to" : "read of");
+	return writeflag == MEM_WRITE;
+}
+
+
+/*  No graphics board, and no IO board in slot E:  */
+DEVICE_ACCESS(sgi_ip15_empty)
+{
+	if (writeflag == MEM_READ)
+		memset(data, 0xff, len);
+	return 1;
+}
+
+
+DEVICE_TICK(sgi_ip15)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+	double host_time;
+	int nr;
+
+	/*
+	 *  The timer's time catches up with the host's.  A long time since
+	 *  the last tick is one in which the emulator did not run: the guest
+	 *  does not see it.  The instructions since the last tick take
+	 *  their time on the real CPU, if that is longer.
+	 */
+	pit_run(cpu, d);
+	host_time = pit_host_time(d);
+	if (host_time > d->pit_now + PIT_MAX_CATCH_UP) {
+		double skip = host_time - d->pit_now - PIT_MAX_CATCH_UP;
+		long usec = (long) (skip * 1000000.0);
+
+		d->pit_epoch.tv_sec += usec / 1000000;
+		d->pit_epoch.tv_usec += usec % 1000000;
+		if (d->pit_epoch.tv_usec >= 1000000) {
+			d->pit_epoch.tv_sec ++;
+			d->pit_epoch.tv_usec -= 1000000;
+		}
+		host_time -= skip;
+	}
+	if (host_time > d->pit_now)
+		d->pit_now = host_time;
+
+	pit_catch_up(d);
+
+	if (d->nvram_dirty)
+		nvram_save(d);
+
+	for (nr = 0; nr < 2; nr++)
+		if (d->pit[nr].pending > 0 && !d->timer_asserted[nr]) {
+			d->pit[nr].pending --;
+			d->timer_asserted[nr] = 1;
+			INTERRUPT_ASSERT(d->irq_timer[nr]);
+		}
+}
+
+
+/*
+ *  dev_sgi_ip15_init():
+ *
+ *  cpu_path is the path of the CPU's interrupts ("machine[0].cpu[0]").
+ *  Returns the console handle of the first serial port.
+ */
+int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
+	const char *cpu_path)
+{
+	struct ip15_data *d;
+	char tmpstr[300];
+	uint64_t direct;
+	int i;
+
+	CHECK_ALLOCATION(d = (struct ip15_data *) malloc(sizeof(*d)));
+	memset(d, 0, sizeof(*d));
+	d->machine = machine;
+	d->subsys = debugmsg_register_subsystem("sgi_ip15");
+
+	/*  An IP7-type board in slot 0, with an FPU:  */
+	d->mpsr = MPSR_IP7BRD | IP7MPSR_BEI;
+	if (getenv("GXEMUL_IP15_MPSR") != NULL)
+		d->mpsr = strtoul(getenv("GXEMUL_IP15_MPSR"), NULL, 0);
+
+	/*  Timer 0 is the CPU's interrupt 2, timer 1 its interrupt 4:  */
+	snprintf(tmpstr, sizeof(tmpstr), "%s.4", cpu_path);
+	INTERRUPT_CONNECT(tmpstr, d->irq_timer[0]);
+	snprintf(tmpstr, sizeof(tmpstr), "%s.6", cpu_path);
+	INTERRUPT_CONNECT(tmpstr, d->irq_timer[1]);
+
+	for (i = 0; i < 5; i++) {
+		static const int irq[5] = { 2, 3, 4, 6, 7 };
+		snprintf(tmpstr, sizeof(tmpstr), "%s.%i", cpu_path, irq[i]);
+		INTERRUPT_CONNECT(tmpstr, d->irq_sbcc[i]);
+	}
+	gettimeofday(&d->pit_epoch, NULL);
+
+	CHECK_ALLOCATION(d->stag = (uint32_t *) calloc(IP7STAG_WORDS, 4));
+	CHECK_ALLOCATION(d->locks = (uint8_t *) calloc(LOCK_LENGTH / 32, 1));
+
+	/*  The IO3's monitor (see mkioprom.py in the IP15 notes):  */
+	if (machine->tc_rom_filename[0] != NULL) {
+		FILE *f = fopen(machine->tc_rom_filename[0], "rb");
+		size_t n = 0;
+		if (f == NULL) {
+			fprintf(stderr, "IO3 PROM image %s: %s\n",
+			    machine->tc_rom_filename[0], strerror(errno));
+			exit(1);
+		}
+		CHECK_ALLOCATION(d->ioprom = (uint8_t *) calloc(1,
+		    4 * IO3_BANK_SIZE));
+		n = fread(d->ioprom, 1, 4 * IO3_BANK_SIZE, f);
+		fclose(f);
+		debugmsg(d->subsys, "", VERBOSITY_INFO,
+		    "IO3 PROMs: %s (%i bytes)", machine->tc_rom_filename[0],
+		    (int) n);
+	}
+
+	d->nvram_file = machine->nvram_filename;
+	nvram_load(d);
+
+	d->switches = NODIAG_SWITCH_PATTERN;
+	if (getenv("GXEMUL_IP15_SWITCHES") != NULL)
+		d->switches = strtoul(getenv("GXEMUL_IP15_SWITCHES"), NULL, 0);
+
+	snprintf(tmpstr, sizeof(tmpstr), "%s.3", cpu_path);
+	/*  DUART 0 has the keyboard and the mouse, DUART 1 the console
+	    (serial port 1) and serial port 2:  */
+	d->duart[1] = dev_scn2681_init(machine, tmpstr,
+	    "serial port 1", 1, "serial port 2", 0);
+	d->duart[0] = dev_scn2681_init(machine, tmpstr, NULL, 0, NULL, 0);
+	dev_scn2681_set_paced(d->duart[1], 1);
+
+	/*  The CPU board sees the first 32 MB of memory at 0x10000000:  */
+	direct = (uint64_t) machine->physical_ram_in_mb << 20;
+	if (direct > 32 << 20)
+		direct = 32 << 20;
+	dev_ram_init(machine, IP15_DIRECT_MEM, direct, DEV_RAM_MIRROR, 0, NULL);
+
+	memory_device_register(mem, "sgi_ip15_cpu", IP15_CPU_BASE,
+	    IP15_CPU_LENGTH, dev_sgi_ip15_cpu_access, d, DM_DEFAULT, NULL);
+	memory_device_register(mem, "sgi_ip15_io", IP15_IO_BASE,
+	    IP15_IO_LENGTH, dev_sgi_ip15_io_access, d, DM_DEFAULT, NULL);
+	memory_device_register(mem, "sgi_ip15_vme", IP15_VME24_BASE,
+	    IP15_VME24_LENGTH, dev_sgi_ip15_buserr_access, d, DM_DEFAULT,
+	    NULL);
+	memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
+	    IP15_GFX_LENGTH, dev_sgi_ip15_empty_access, d, DM_DEFAULT, NULL);
+	memory_device_register(mem, "sgi_ip15_vme32", IP15_VME32_BASE,
+	    IP15_VME32_LENGTH, dev_sgi_ip15_buserr_access, d, DM_DEFAULT,
+	    NULL);
+
+	/*  The SCSI controllers; the second one's disks are IDs 8 to 15:  */
+	for (i = 0; i < 2; i++) {
+		struct interrupt templ;
+		struct ip15_scsi *sc = &d->scsi[i];
+
+		sc->d = d;
+		sc->nr = i;
+		snprintf(tmpstr, sizeof(tmpstr), "%s.ip15.scsi%i", cpu_path, i);
+		memset(&templ, 0, sizeof(templ));
+		templ.line = i;
+		templ.name = tmpstr;
+		templ.extra = sc;
+		templ.interrupt_assert = ip15_scsi_assert;
+		templ.interrupt_deassert = ip15_scsi_deassert;
+		interrupt_handler_register(&templ);
+		sc->wd = dev_wd33c93_init(machine, tmpstr, 1, ip15_scsi_dma, sc);
+		dev_wd33c93_set_id_base(sc->wd, i * 8);
+	}
+
+	machine_add_tickfunction(machine, dev_sgi_ip15_tick, d,
+	    IP15_TICK_SHIFT);
+
+	return dev_scn2681_console_handle(d->duart[1], 0);
+}

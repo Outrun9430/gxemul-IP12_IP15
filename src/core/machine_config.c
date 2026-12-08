@@ -2286,7 +2286,8 @@ int machine_config_max_gfx_cards(const struct machine_config *c)
  *  machine_pmax.c and dev_dec3000.c set them up: graphics cards (one, or
  *  "cards", with the framebuffer on), and on the 5000/200, the SCSI and
  *  Ethernet interfaces.  On the Jensen, the EISA slot of the QVision
- *  (with the display on).
+ *  (with the display on).  On the SGI POWER Series (IP15), "slot" 0 is the
+ *  IO3 board, whose PROMs have the boot monitor.
  *  Returns how many there are (at most MC_MAX_SLOTS), or -1 if the machine
  *  has no such slots.
  */
@@ -2307,6 +2308,12 @@ int machine_config_slots(const struct machine_config *c,
 			slots[n].slot = 2;
 			slots[n++].device = "Compaq QVision 1024/E (EISA)";
 		}
+		return n;
+	}
+	if (type == MACHINE_SGI && subtype == 15) {
+		/*  The IO3 board's boot monitor PROMs (dev_sgi_ip15.c):  */
+		slots[n].slot = 0;
+		slots[n++].device = "IO3 board (boot monitor PROMs)";
 		return n;
 	}
 	if (type != MACHINE_PMAX && type != MACHINE_DEC3000)

@@ -155,6 +155,7 @@ struct wd33c93_data {
 	struct machine	*machine;
 	int		subsys;
 	int		chip;		/*  0: 33C93, 1: 33C93A, 2: 33C93B  */
+	int		id_base;	/*  its bus's first disk ID  */
 
 	struct interrupt irq;
 	int		irq_asserted;
@@ -268,10 +269,10 @@ static int tgt_select(struct wd33c93_data *d, int id, int atn)
 {
 	tgt_free(d);
 
-	if (!diskimage_exist(d->machine, id, DISKIMAGE_SCSI))
+	if (!diskimage_exist(d->machine, id + d->id_base, DISKIMAGE_SCSI))
 		return 0;
 
-	d->target = id;
+	d->target = id + d->id_base;
 	d->xfer = scsi_transfer_alloc();
 	d->cdb_len = 0;
 	d->msg_out_len = 0;
@@ -963,4 +964,14 @@ struct wd33c93_data *dev_wd33c93_init(struct machine *machine,
 	machine_add_tickfunction(machine, dev_wd33c93_tick, d, WD_TICK_SHIFT);
 
 	return d;
+}
+
+
+/*
+ *  A second controller on its own bus: its disks are GXemul's SCSI disks
+ *  id_base to id_base + 7.
+ */
+void dev_wd33c93_set_id_base(struct wd33c93_data *d, int id_base)
+{
+	d->id_base = id_base;
 }

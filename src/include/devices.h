@@ -605,6 +605,7 @@ uint8_t dev_scn2681_read(struct scn2681_data *d, int reg);
 void dev_scn2681_write(struct scn2681_data *d, int reg, uint8_t idata);
 void dev_scn2681_set_input(struct scn2681_data *d, uint8_t ip);
 int dev_scn2681_console_handle(struct scn2681_data *d, int channel);
+void dev_scn2681_set_paced(struct scn2681_data *d, int paced);
 void dev_scn2681_connect(struct scn2681_data *d, int channel,
 	void (*tx)(void *extra, uint8_t ch), void *extra);
 int dev_scn2681_receive(struct scn2681_data *d, int channel, uint8_t ch);
@@ -643,6 +644,7 @@ uint8_t dev_wd33c93_reg_r(struct cpu *cpu, struct wd33c93_data *d);
 void dev_wd33c93_reg_w(struct cpu *cpu, struct wd33c93_data *d,
 	uint8_t idata);
 void dev_wd33c93_reset_line(struct wd33c93_data *d, int asserted);
+void dev_wd33c93_set_id_base(struct wd33c93_data *d, int id_base);
 
 /*  dev_sgi_ip6.c:  */
 int dev_sgi_ip6_init(struct machine *machine, struct memory *mem,
@@ -651,6 +653,10 @@ int dev_sgi_ip6_init(struct machine *machine, struct memory *mem,
 /*  dev_sgi_ip12.c:  */
 int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 	const char *cpu_path, unsigned char *macaddr);
+
+/*  dev_sgi_ip15.c:  */
+int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
+	const char *cpu_path);
 
 /*  dev_sgi_ip20.c:  */
 #define	DEV_SGI_IP20_LENGTH		0x40

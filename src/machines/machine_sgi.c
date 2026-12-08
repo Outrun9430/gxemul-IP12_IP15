@@ -174,6 +174,33 @@ MACHINE_SETUP(sgi)
 
 		return;
 
+	case 15:
+		/*
+		 *  POWER Series 4D/4x0: R3000A CPUs at 40 MHz with R3010A
+		 *  FPUs on IP15 boards, and an IO3 board.  The devices are in
+		 *  dev_sgi_ip15.c.  It runs its real PROM; only the first CPU
+		 *  is emulated.
+		 */
+		strlcat(machineName, " (POWER Series 4D/4x0)",
+		    MACHINE_NAME_MAXBUF);
+
+		if (machine->prom_emulation)
+			fatal_error(SUBSYS_MACHINE, "sgi", "The IP15 has no "
+			    "PROM emulation: give it a ROM image.");
+
+		if (machine->emulated_hz == 0)
+			machine->emulated_hz = 40000000;
+
+		/*  64 KB instruction cache, 64 KB data cache:  */
+		mips_cpu_set_r3000_cache_sizes(cpu, 65536, 65536);
+
+		snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i]",
+		    machine->path, machine->bootstrap_cpu);
+		machine->main_console_handle = dev_sgi_ip15_init(machine,
+		    mem, tmpstr);
+
+		return;
+
 	case 19:
 		strlcat(machineName,
 		    " (Everest IP19)", MACHINE_NAME_MAXBUF);
@@ -694,7 +721,7 @@ j = 0;
 
 MACHINE_DEFAULT_CPU(sgi)
 {
-	if (machine->machine_subtype <= 12)
+	if (machine->machine_subtype <= 12 || machine->machine_subtype == 15)
 	        machine->cpu_name = strdup("R3000");
 	if (machine->cpu_name == NULL && machine->machine_subtype == 35)
 	        machine->cpu_name = strdup("R12000");
@@ -726,6 +753,8 @@ MACHINE_DEFAULT_RAM(sgi)
 	/*  The Personal IRIS has banks of 4 or 16 MB:  */
 	if (machine->machine_subtype == 6 || machine->machine_subtype == 12)
 		machine->physical_ram_in_mb = 16;
+	if (machine->machine_subtype == 15)
+		machine->physical_ram_in_mb = 32;
 }
 
 
@@ -743,6 +772,9 @@ MACHINE_REGISTER(sgi)
 
 	machine_entry_add_subtype(me, "IP12", 12,
 	    "ip12", "4d35", "4d30", NULL);
+
+	machine_entry_add_subtype(me, "IP15", 15,
+	    "ip15", "4d420", "4d440", "power series", NULL);
 
 	machine_entry_add_subtype(me, "IP19", 19, "ip19", NULL);
 

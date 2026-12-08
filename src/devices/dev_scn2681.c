@@ -80,6 +80,7 @@ struct scn_channel {
 	int		fifo_len;
 	int		break_change;
 	int		break_received;
+	int		rx_credit;		/*  paced: a character may come  */
 
 	/*  A device on the line, instead of a console:  */
 	void		(*tx_func)(void *extra, uint8_t ch);
@@ -91,6 +92,7 @@ struct scn2681_data {
 	int		irq_asserted;
 
 	struct scn_channel ch[2];
+	int		paced;		/*  a character per tick only  */
 
 	uint8_t		acr;
 	uint8_t		imr;
@@ -110,9 +112,13 @@ static void scn_receive(struct scn_channel *c)
 		return;
 	if ((c->mr[1] & 0xc0) == 0x80)		/*  local loopback  */
 		return;
-	if (c->fifo_len < 1 && console_charavail(c->console_handle))
+	if (c->rx_credit <= 0)
+		return;
+	if (c->fifo_len < 1 && console_charavail(c->console_handle)) {
 		c->fifo[c->fifo_len++] =
 		    console_readchar(c->console_handle);
+		c->rx_credit --;
+	}
 }
 
 
@@ -157,7 +163,21 @@ static void scn_update_irq(struct scn2681_data *d)
 
 DEVICE_TICK(scn2681)
 {
-	scn_update_irq((struct scn2681_data *) extra);
+	struct scn2681_data *d = (struct scn2681_data *) extra;
+	int i;
+
+	/*  Paced, a channel receives a character per tick, as a line at a
+	    real baud rate would: a reader that polls the receiver as fast as
+	    it can (the POWER Series PROM's sload) can then keep up.  */
+	for (i = 0; i < 2; i++)
+		d->ch[i].rx_credit = d->paced? 1 : 1 << 30;
+	scn_update_irq(d);
+}
+
+
+void dev_scn2681_set_paced(struct scn2681_data *d, int paced)
+{
+	d->paced = paced;
 }
 
 
@@ -405,6 +425,7 @@ struct scn2681_data *dev_scn2681_init(struct machine *machine,
 	CHECK_ALLOCATION(d = (struct scn2681_data *) malloc(sizeof(*d)));
 	memset(d, 0, sizeof(*d));
 
+	d->ch[0].rx_credit = d->ch[1].rx_credit = 1 << 30;
 	d->ch[0].console_handle = name_a == NULL? -1 :
 	    console_start_slave(machine, name_a, in_use_a);
 	d->ch[1].console_handle = name_b == NULL? -1 :
