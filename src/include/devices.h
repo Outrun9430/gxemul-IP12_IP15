@@ -639,6 +639,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_flush(struct sgi_gt *g, int show, int x, int y);
 void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n);
+void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n);
+void dev_sgi_gt_auxcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_cursorcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value);
 void dev_sgi_gt_loadwid(struct sgi_gt *g, int wid);

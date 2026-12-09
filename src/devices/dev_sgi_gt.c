@@ -83,6 +83,8 @@ struct gt_cx {
 					    buffers written (front, back, z)  */
 	uint32_t	reg_f;		/*  register 0xf: 0x180, the WID planes  */
 	int		wid;		/*  draws where the WID is this; -1: all  */
+	int		pat_on;		/*  a 16 x 16 pattern (GM command 0xc)  */
+	uint16_t	pat[16];	/*  rows from the bottom, MSB left  */
 };
 
 #define	GT_CURSOR	64
@@ -101,6 +103,11 @@ struct sgi_gt {
 	struct gt_cx	c[GT_NCX];
 	uint8_t		cmap[GT_CMAPSIZE][3];
 	uint8_t		wid[GT_YSIZE][GT_XSIZE];	/*  window IDs  */
+
+	/*  The overlay (popup) planes, 4 bits; 0 shows the colour planes,
+	    others the colour auxmapcolor() gave them.  */
+	uint8_t		ovl[GT_YSIZE][GT_XSIZE];
+	uint8_t		auxmap[16][3];
 	int		dx0, dy0, dx1, dy1;	/*  dirty, fb coordinates  */
 	int		shown;		/*  the image is on the screen  */
 };
@@ -141,6 +148,13 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb)
 		gt_reset_cx(&g->c[i]);
 	g->dx0 = g->dy0 = GT_XSIZE;
 	g->dx1 = g->dy1 = -1;
+
+	/*  No command sets the popup colours 1 to 3; 4Sight draws its
+	    menus' text and shadows in 2 and fills them with 3, black and
+	    white in its litemenu.ps.  */
+	memset(g->auxmap[1], 0x80, 3);
+	memset(g->auxmap[2], 0x00, 3);
+	memset(g->auxmap[3], 0xff, 3);
 	return g;
 }
 
@@ -172,6 +186,15 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 
 	fy = GT_YSIZE - 1 - y;
 
+	/*  The overlay planes (register 0xf 0x1a0, popup menus).  */
+	if ((c->reg_f & 0x1a0) == 0x1a0 && (c->reg_a & 0xf) != 0) {
+		for (x = x0; x <= x1; x++)
+			if (!c->pat_on || (c->pat[y & 15] & (0x8000 >> (x & 15))))
+				g->ovl[fy][x] = c->ci & 0xf;
+		gt_dirty(g, x0, fy, x1, fy);
+		return;
+	}
+
 	/*  Not to the colour planes: the window ID planes, or nothing.  */
 	if ((c->reg_a & 0xf) == 0) {
 		if ((c->reg_f & 0x180) == 0x180)
@@ -183,6 +206,8 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	p = g->img[fy][x0];
 	for (x = x0; x <= x1; x++, p += 3) {
 		if (c->wid >= 0 && g->wid[fy][x] != c->wid)
+			continue;
+		if (c->pat_on && !(c->pat[y & 15] & (0x8000 >> (x & 15))))
 			continue;
 		for (i = 0; i < 3; i++)
 			p[i] = (p[i] & ~c->mask[i]) | (c->rgb[i] & c->mask[i]);
@@ -372,6 +397,18 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
  *  The screen mask (the GM's command 0xf; y comes with 0x400 added),
  *  for the current context.
  */
+/*  A fill pattern (GM command 0xc): 16 rows, or none to stop.  */
+void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int i;
+
+	c->pat_on = n >= 18;
+	if (c->pat_on)
+		for (i = 0; i < 16; i++)
+			c->pat[i] = a[2 + i];
+}
+
 void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1)
 {
 	struct gt_cx *c = &g->c[g->cx];
@@ -466,9 +503,14 @@ static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	if (y1 >= GT_YSIZE) y1 = GT_YSIZE - 1;
 	if (x0 > x1 || y0 > y1)
 		return;
-	for (y = y0; y <= y1; y++)
-		memcpy(g->fb->framebuffer + (y * GT_XSIZE + x0) * 3,
-		    g->img[y][x0], (x1 - x0 + 1) * 3);
+	for (y = y0; y <= y1; y++) {
+		unsigned char *p = g->fb->framebuffer + (y * GT_XSIZE + x0) * 3;
+		int x;
+		memcpy(p, g->img[y][x0], (x1 - x0 + 1) * 3);
+		for (x = x0; x <= x1; x++, p += 3)
+			if (g->ovl[y][x] != 0)
+				memcpy(p, g->auxmap[g->ovl[y][x]], 3);
+	}
 	gt_fb_update(g->fb, x0, y0, x1, y1);
 }
 
@@ -561,6 +603,18 @@ void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n)
 	if (g->shown)
 		gt_copy(g, g->cur_dx, g->cur_dy, g->cur_dx + GT_CURSOR - 1,
 		    g->cur_dy + GT_CURSOR - 1);
+}
+
+/*  auxmapcolor() (GM function 0x14): an overlay colour.  */
+void dev_sgi_gt_auxcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr)
+{
+	uint8_t *e = g->auxmap[index & 15];
+
+	e[0] = abgr; e[1] = abgr >> 8; e[2] = abgr >> 16;
+	if (g->shown) {
+		g->dx0 = g->dy0 = 0;
+		g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+	}
 }
 
 /*  cursormapcolor() (GM function 0x19).  */

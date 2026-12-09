@@ -171,9 +171,11 @@
 #define	GMFN_MAPCOLOR		0x23	/*  its argument 0: mapcolor  */
 #define	GMFN_LOADWID		0x49	/*  gl_gmloadwid  */
 #define	GMFN_CURSORCOLOR	0x19	/*  gl_cursormapcolor  */
+#define	GMFN_AUXCOLOR		0x14	/*  gl_auxmapcolor (overlay)  */
 #define	GMFN_LOADCURSOR		0x27	/*  gl_loadcursor: 0x400, glyph  */
 #define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
 #define	GMCMD_BITMAP		0x65	/*  a character's bitmap (charstr)  */
+#define	GMCMD_PATTERN		0x0c	/*  2 + 16 words: a pattern; 0: none  */
 #define	GMCMD_CHARMAP		0x13	/*  the same, from a font (outcharmap)  */
 #define	GMCMD_SCRMASK		0x0f	/*  x0 x1 y0 y1, y + 0x400  */
 #define	GMCMD_PIXDMA_W		0x60	/*  pixel DMA (kernel gt_pixel_dma)  */
@@ -746,6 +748,12 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    d->gmarg_n - 2);
 			break;
 		}
+		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_AUXCOLOR) {
+			if (d->gt != NULL)
+				dev_sgi_gt_auxcolor(d->gt, d->gmarg[1],
+				    (d->gmarg[2] << 16) | d->gmarg[3]);
+			break;
+		}
 		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_CURSORCOLOR) {
 			if (d->gt != NULL)
 				dev_sgi_gt_cursorcolor(d->gt, d->gmarg[1],
@@ -774,6 +782,10 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	case GMCMD_CHARMAP:
 		if (d->gt != NULL)
 			dev_sgi_gt_bitmap(d->gt, d->gmarg, d->gmarg_n);
+		break;
+	case GMCMD_PATTERN:
+		if (d->gt != NULL)
+			dev_sgi_gt_pattern(d->gt, d->gmarg, d->gmarg_n);
 		break;
 	case GMCMD_SCRMASK:
 		if (d->gmarg_n >= 4 && d->gt != NULL)
