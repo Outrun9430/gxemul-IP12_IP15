@@ -171,10 +171,13 @@
 #define	GMFN_MAPCOLOR		0x23	/*  its argument 0: mapcolor  */
 #define	GMFN_LOADWID		0x49	/*  gl_gmloadwid  */
 #define	GMFN_CURSORCOLOR	0x19	/*  gl_cursormapcolor  */
+#define	GMFN_SWAP		0x0a	/*  swapbuffers (kernel): 0, mode, ?  */
 #define	GMFN_AUXCOLOR		0x14	/*  gl_auxmapcolor (overlay)  */
 #define	GMFN_LOADCURSOR		0x27	/*  gl_loadcursor: 0x400, glyph  */
 #define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
 #define	GMCMD_BITMAP		0x65	/*  a character's bitmap (charstr)  */
+#define	GMCMD_VARIABLE		0x08	/*  a GM variable: number, value  */
+#define	GMCMD_CLEAR		0x0d	/*  x0, y0+0x400, x1, y1+0x400, 0, 0  */
 #define	GMCMD_PATTERN		0x0c	/*  2 + 16 words: a pattern; 0: none  */
 #define	GMCMD_CHARMAP		0x13	/*  the same, from a font (outcharmap)  */
 #define	GMCMD_SCRMASK		0x0f	/*  x0 x1 y0 y1, y + 0x400  */
@@ -772,6 +775,12 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    d->gmarg_n - 2);
 			break;
 		}
+		if (d->gmarg_n >= 3 && d->gmarg[0] == GMFN_SWAP) {
+			if (d->gt != NULL)
+				dev_sgi_gt_swap(d->gt, d->gmarg[2]);
+			gm_readback(d, GMFN_SWAP);
+			break;
+		}
 		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_AUXCOLOR) {
 			if (d->gt != NULL)
 				dev_sgi_gt_auxcolor(d->gt, d->gmarg[1],
@@ -806,6 +815,16 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	case GMCMD_CHARMAP:
 		if (d->gt != NULL)
 			dev_sgi_gt_bitmap(d->gt, d->gmarg, d->gmarg_n);
+		break;
+	case GMCMD_CLEAR:
+		if (d->gmarg_n >= 4 && d->gt != NULL)
+			dev_sgi_gt_clear(d->gt, (int16_t) d->gmarg[0],
+			    (int16_t) d->gmarg[1] - 0x400, (int16_t) d->gmarg[2],
+			    (int16_t) d->gmarg[3] - 0x400);
+		break;
+	case GMCMD_VARIABLE:
+		if (d->gmarg_n >= 2 && d->gt != NULL)
+			dev_sgi_gt_variable(d->gt, d->gmarg[0], d->gmarg[1]);
 		break;
 	case GMCMD_PATTERN:
 		if (d->gt != NULL)

@@ -82,8 +82,9 @@ struct gt_cx {
 	int		npoly;
 	float		px[GT_MAXPOLY], py[GT_MAXPOLY];	/*  on the screen  */
 	float		hx[GT_MAXPOLY], hy[GT_MAXPOLY], hw[GT_MAXPOLY];
+	float		hz[GT_MAXPOLY], pz[GT_MAXPOLY];
 	int		nh;		/*  vertices, homogeneous (before clipping)  */
-	float		lhx, lhy, lhw;	/*  the last vertex, homogeneous  */
+	float		lhx, lhy, lhw, lhz;	/*  the last vertex, homogeneous  */
 	float		cmovx, cmovy;
 	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
 	uint32_t	ci;		/*  colour index  */
@@ -92,6 +93,11 @@ struct gt_cx {
 	uint32_t	reg_f;		/*  register 0xf: 0x180, the WID planes  */
 	int		wid;		/*  draws where the WID is this; -1: all  */
 	int		pat_on;		/*  a 16 x 16 pattern (GM command 0xc)  */
+	int		zbuffer;	/*  zbuffer(): GM variable 0xfa2  */
+	uint32_t	reg_5;		/*  GM register 5: the raster mode  */
+	int		dbl;		/*  has drawn to the back buffer  */
+	int		zon;		/*  the primitive has a z plane:  */
+	float		za, zb, zc;	/*  z = za x + zb y + zc  */
 	uint16_t	pat[16];	/*  rows from the bottom, MSB left  */
 };
 
@@ -99,7 +105,13 @@ struct gt_cx {
 
 struct sgi_gt {
 	struct vfb_data	*fb;
-	uint8_t		img[GT_YSIZE][GT_XSIZE][3];	/*  the planes' colours  */
+	/*  The colour planes: two banks, A and B.  Register 0xa's bits 0
+	    and 1 say which a context draws to; each window ID shows one
+	    (disp), which swapbuffers changes.  */
+	uint8_t		img[GT_YSIZE][GT_XSIZE][3];	/*  bank A  */
+	uint8_t		imgb[GT_YSIZE][GT_XSIZE][3];	/*  bank B  */
+	uint8_t		disp[256];
+	float		zbuf[GT_YSIZE][GT_XSIZE];	/*  z, -1 near .. 1 far  */
 
 	/*  The cursor: 64 x 64, two planes, rows from the top; colour 0
 	    is transparent.  Its hot spot is pixel (32, 32).  */
@@ -160,6 +172,8 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb)
 	/*  No command sets the popup colours 1 to 3; 4Sight draws its
 	    menus' text and shadows in 2 and fills them with 3, black and
 	    white in its litemenu.ps.  */
+	for (i = 0; i < GT_XSIZE * GT_YSIZE; i++)
+		(&g->zbuf[0][0])[i] = 1.0;
 	memset(g->auxmap[1], 0x80, 3);
 	memset(g->auxmap[2], 0x00, 3);
 	memset(g->auxmap[3], 0xff, 3);
@@ -182,7 +196,7 @@ static void gt_dirty(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 /*  A horizontal span, GL coordinates (y from the bottom), x1 included.  */
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
-	unsigned char *p;
+	unsigned char *p, *q;
 	int x, fy, i;
 
 	if (y < c->my0 || y > c->my1)
@@ -212,13 +226,27 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	}
 
 	p = g->img[fy][x0];
-	for (x = x0; x <= x1; x++, p += 3) {
+	q = g->imgb[fy][x0];
+	for (x = x0; x <= x1; x++, p += 3, q += 3) {
 		if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 			continue;
 		if (c->pat_on && !(c->pat[y & 15] & (0x8000 >> (x & 15))))
 			continue;
-		for (i = 0; i < 3; i++)
-			p[i] = (p[i] & ~c->mask[i]) | (c->rgb[i] & c->mask[i]);
+		if (c->zbuffer && c->zon) {
+			float z = c->za * x + c->zb * y + c->zc;
+			if (z > g->zbuf[fy][x])
+				continue;
+			if (c->reg_a & 0x1000)
+				g->zbuf[fy][x] = z;
+		}
+		for (i = 0; i < 3; i++) {
+			if (c->reg_a & 1)
+				p[i] = (p[i] & ~c->mask[i]) |
+				    (c->rgb[i] & c->mask[i]);
+			if (c->reg_a & 2)
+				q[i] = (q[i] & ~c->mask[i]) |
+				    (c->rgb[i] & c->mask[i]);
+		}
 	}
 	gt_dirty(g, x0, fy, x1, fy);
 }
@@ -230,6 +258,7 @@ static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 	int x1 = (int) (fx1 + 0.5), y1 = (int) (fy1 + 0.5);
 	int dx = abs(x1 - x0), dy = -abs(y1 - y0);
 	int sx = x0 < x1? 1 : -1, sy = y0 < y1? 1 : -1, err = dx + dy, n = 0;
+
 
 	for (;;) {
 		gt_span(g, c, x0, x0, y0);
@@ -244,10 +273,27 @@ static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
 	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY];
-	int n = c->npoly, i, j, y, k;
+	int n = c->npoly, i, j, y, k = 0, spans = 0, flat;
 
 	if (n < 3)
 		return;
+
+	/*  The polygon's z plane, from its first vertex and the two
+	    farthest from it (Newell's normal).  */
+	{
+		float nx = 0, ny = 0, nz = 0;
+		for (i = 0, j = n - 1; i < n; j = i++) {
+			nx += (c->py[j] - c->py[i]) * (c->pz[j] + c->pz[i]);
+			ny += (c->pz[j] - c->pz[i]) * (c->px[j] + c->px[i]);
+			nz += (c->px[j] - c->px[i]) * (c->py[j] + c->py[i]);
+		}
+		c->zon = nz > 1e-6 || nz < -1e-6;
+		if (c->zon) {
+			c->za = -nx / nz; c->zb = -ny / nz;
+			c->zc = c->pz[0] - c->za * c->px[0] - c->zb * c->py[0];
+		}
+	}
+
 	for (i = 0; i < n; i++) {
 		if (c->py[i] < ymin) ymin = c->py[i];
 		if (c->py[i] > ymax) ymax = c->py[i];
@@ -272,14 +318,22 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 		for (i = 0; i + 1 < k; i += 2) {
 			int xa = (int) (xs[i] + 0.5), xb = (int) (xs[i + 1] - 0.5);
 			gt_span(g, c, xa, xb, y);
+			spans ++;
 		}
 	}
 
 	/*  Polygons with no area (a rectfi of one pixel's width) still
-	    show their edges, as on the hardware:  */
-	if (ymax - ymin < 1.0 || k == 0)
+	    show their edges, as on the hardware, and 2D ones (rectf and
+	    the like) their right and top edges as well; 3D ones fill only
+	    what their pixel centres cover.  */
+	flat = 1;
+	for (i = 0; i < c->nh; i++)
+		if (c->hw[i] != 1.0 || c->hz[i] != 0.0)
+			flat = 0;
+	if (spans == 0 || (flat && k == 0))
 		for (i = 0, j = n - 1; i < n; j = i++)
 			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i]);
+	c->zon = 0;
 }
 
 
@@ -297,25 +351,33 @@ static void gt_project(struct gt_cx *c, float x, float y, float w,
 	*sy = c->vp[3] + y / w * c->vp[2];
 }
 
-/*  Clips the polygon's vertices to w >= GT_WMIN (in front of the eye)
-    and puts them on the screen, in px, py and npoly.  */
+/*  In front of the near plane (z >= -w), with w > 0: d >= 0.  */
+#define	GT_NEAR(z, w)	(((z) + (w) < (w)? (z) + (w) : (w)) - GT_WMIN)
+
+/*  Clips the polygon's vertices to the near plane and puts them on the
+    screen, in px, py, pz and npoly.  */
 static void gt_poly_project(struct gt_cx *c)
 {
 	int i, j, n = 0;
 
 	for (i = 0; i < c->nh; i++) {
+		float di, dj;
 		j = (i + 1) % c->nh;
-		if (c->hw[i] >= GT_WMIN && n < GT_MAXPOLY) {
+		di = GT_NEAR(c->hz[i], c->hw[i]);
+		dj = GT_NEAR(c->hz[j], c->hw[j]);
+		if (di >= 0 && n < GT_MAXPOLY) {
 			gt_project(c, c->hx[i], c->hy[i], c->hw[i],
 			    &c->px[n], &c->py[n]);
+			c->pz[n] = c->hz[i] / c->hw[i];
 			n ++;
 		}
-		if ((c->hw[i] >= GT_WMIN) != (c->hw[j] >= GT_WMIN) &&
-		    n < GT_MAXPOLY) {
-			float t = (GT_WMIN - c->hw[i]) / (c->hw[j] - c->hw[i]);
+		if ((di >= 0) != (dj >= 0) && n < GT_MAXPOLY) {
+			float t = di / (di - dj);
+			float w = c->hw[i] + t * (c->hw[j] - c->hw[i]);
 			gt_project(c, c->hx[i] + t * (c->hx[j] - c->hx[i]),
-			    c->hy[i] + t * (c->hy[j] - c->hy[i]), GT_WMIN,
+			    c->hy[i] + t * (c->hy[j] - c->hy[i]), w,
 			    &c->px[n], &c->py[n]);
+			c->pz[n] = (c->hz[i] + t * (c->hz[j] - c->hz[i])) / w;
 			n ++;
 		}
 	}
@@ -325,26 +387,28 @@ static void gt_poly_project(struct gt_cx *c)
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	float z, float w)
 {
-	float tx, ty, tw, ax, ay, bx, by;
+	float tx, ty, tz, tw, ax, ay, bx, by;
 
 	tx = x * c->m[0][0] + y * c->m[1][0] + z * c->m[2][0] + w * c->m[3][0];
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
+	tz = x * c->m[0][2] + y * c->m[1][2] + z * c->m[2][2] + w * c->m[3][2];
 	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
 
 	switch (c->mode) {
 	case V_DRAW:
 		/*  The part of the line in front of the eye.  */
 		ax = c->lhx; ay = c->lhy; bx = tx; by = ty;
-		if (c->lhw >= GT_WMIN || tw >= GT_WMIN) {
+		if (GT_NEAR(c->lhz, c->lhw) >= 0 || GT_NEAR(tz, tw) >= 0) {
 			float aw = c->lhw, bw = tw;
-			if (aw < GT_WMIN) {
-				float t = (GT_WMIN - aw) / (bw - aw);
+			float da = GT_NEAR(c->lhz, c->lhw), db = GT_NEAR(tz, tw);
+			if (da < 0) {
+				float t = da / (da - db);
 				ax += t * (bx - ax); ay += t * (by - ay);
-				aw = GT_WMIN;
-			} else if (bw < GT_WMIN) {
-				float t = (GT_WMIN - bw) / (aw - bw);
+				aw += t * (bw - aw);
+			} else if (db < 0) {
+				float t = db / (db - da);
 				bx += t * (ax - bx); by += t * (ay - by);
-				bw = GT_WMIN;
+				bw += t * (aw - bw);
 			}
 			gt_project(c, ax, ay, aw, &ax, &ay);
 			gt_project(c, bx, by, bw, &bx, &by);
@@ -356,18 +420,18 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	case V_OUTLINE:
 		if (c->nh < GT_MAXPOLY) {
 			c->hx[c->nh] = tx; c->hy[c->nh] = ty;
-			c->hw[c->nh] = tw;
+			c->hw[c->nh] = tw; c->hz[c->nh] = tz;
 			c->nh ++;
 		}
 		break;
 	case V_CMOV:
-		if (tw >= GT_WMIN)
+		if (GT_NEAR(tz, tw) >= 0)
 			gt_project(c, tx, ty, tw, &c->cmovx, &c->cmovy);
 		c->mode = V_MOVE;
 		break;
 	}
-	c->lhx = tx; c->lhy = ty; c->lhw = tw;
-	if (tw >= GT_WMIN)
+	c->lhx = tx; c->lhy = ty; c->lhw = tw; c->lhz = tz;
+	if (GT_NEAR(tz, tw) >= 0)
 		gt_project(c, tx, ty, tw, &c->lx, &c->ly);
 }
 
@@ -477,6 +541,20 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			for (i = 0; i < 3; i++)
 				c->mask[i] = w[i];
 		break;
+	case 0x23:	/*  clear(): the viewport, in the colour  */
+		/*  Only to the colour planes: 4Sight sends it with
+		    register 0xf 0 and for the overlay and WID planes,
+		    where it changes nothing that shows.  And, for now,
+		    only for double-buffered GL programs: wsh's clears
+		    (white, then black) would wipe its text.  */
+		if ((c->reg_f & 0x1f0) != 0x10 || !c->dbl)
+			break;
+		dev_sgi_gt_clear(g,
+		    (int) (c->vp[1] - c->vp[0] + 0.5),
+		    (int) (c->vp[3] - c->vp[2] + 0.5),
+		    (int) (c->vp[1] + c->vp[0] - 0.5),
+		    (int) (c->vp[3] + c->vp[2] - 0.5));
+		break;
 	case 0xc4:
 		if (n == 1 && w[0] < GT_NCX)
 			g->cx = w[0];
@@ -497,8 +575,12 @@ void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p)
 	p[0] = 0; p[1] = p[2] = p[3] = 0;
 	if (x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
 		return;
-	p[1] = g->img[fy][x][2]; p[2] = g->img[fy][x][1];
-	p[3] = g->img[fy][x][0];
+	{
+		struct gt_cx *c = &g->c[g->cx];
+		uint8_t *e = (c->reg_a & 1) || !(c->reg_a & 2)?
+		    g->img[fy][x] : g->imgb[fy][x];
+		p[1] = e[2]; p[2] = e[1]; p[3] = e[0];
+	}
 }
 
 void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
@@ -511,8 +593,14 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 		return;
 	if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 		return;
-	g->img[fy][x][0] = p[3]; g->img[fy][x][1] = p[2];
-	g->img[fy][x][2] = p[1];
+	if (c->reg_a & 1) {
+		g->img[fy][x][0] = p[3]; g->img[fy][x][1] = p[2];
+		g->img[fy][x][2] = p[1];
+	}
+	if (c->reg_a & 2) {
+		g->imgb[fy][x][0] = p[3]; g->imgb[fy][x][1] = p[2];
+		g->imgb[fy][x][2] = p[1];
+	}
 	gt_dirty(g, x, fy, x, fy);
 }
 
@@ -587,14 +675,80 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 }
 
 /*  A raster register (the GM's command 0x16).  */
+/*  The window shows bank B if register 0xa's bit 0x100 is set.  */
+static void gt_setdisp(struct sgi_gt *g, struct gt_cx *c)
+{
+	int d = (c->reg_a & 0x100)? 1 : 0;
+
+	if (c->wid < 0 || c->wid > 255 || g->disp[c->wid] == d)
+		return;
+	g->disp[c->wid] = d;
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+}
+
+/*  swapbuffers() (GM function 0xa, from the kernel): the new mode.  */
+void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	c->reg_a = mode;
+	gt_setdisp(g, c);
+}
+
+/*  clear(), zclear(), czclear() (GM command 0xd): a rectangle, screen
+    coordinates from the bottom, in the colour, to far z, or both, as
+    register 0xa says.  */
+void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int x, y, zon = c->zon;
+
+
+	if (c->reg_a & 4)
+		for (y = y0; y <= y1; y++) {
+			int fy = GT_YSIZE - 1 - y;
+			if (y < c->my0 || y > c->my1 || fy < 0 || fy >= GT_YSIZE)
+				continue;
+			for (x = x0 < c->mx0? c->mx0 : x0;
+			    x <= x1 && x <= c->mx1 && x < GT_XSIZE; x++)
+				if (x >= 0 && (c->wid < 0 ||
+				    g->wid[fy][x] == c->wid))
+					g->zbuf[fy][x] = 1.0;
+		}
+	if (c->reg_a & 3) {
+		c->zon = 0;
+		for (y = y0; y <= y1; y++)
+			gt_span(g, c, x0, x1, y);
+		c->zon = zon;
+	}
+}
+
 void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value)
 {
 	struct gt_cx *c = &g->c[g->cx];
 
 	switch (reg) {
-	case 0xa: c->reg_a = value; break;
+	case 0xa:
+		if (value == 0xffffffff)	/*  the first of each pair  */
+			break;
+		c->reg_a = value;
+		if (value & 2)
+			c->dbl = 1;
+		gt_setdisp(g, c);
+		break;
 	case 0xf: c->reg_f = value; break;
+	case 5: c->reg_5 = value; break;
 	}
+}
+
+/*  GM command 8: a GM variable for the context.  */
+void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	if (var == 0xfa2)
+		c->zbuffer = value != 0;
 }
 
 /*  gmloadwid(): the current context draws only where the WID is wid.  */
@@ -638,10 +792,14 @@ static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	for (y = y0; y <= y1; y++) {
 		unsigned char *p = g->fb->framebuffer + (y * GT_XSIZE + x0) * 3;
 		int x;
-		memcpy(p, g->img[y][x0], (x1 - x0 + 1) * 3);
-		for (x = x0; x <= x1; x++, p += 3)
+		for (x = x0; x <= x1; x++, p += 3) {
 			if (g->ovl[y][x] != 0)
 				memcpy(p, g->auxmap[g->ovl[y][x]], 3);
+			else if (g->disp[g->wid[y][x]])
+				memcpy(p, g->imgb[y][x], 3);
+			else
+				memcpy(p, g->img[y][x], 3);
+		}
 	}
 	gt_fb_update(g->fb, x0, y0, x1, y1);
 }
