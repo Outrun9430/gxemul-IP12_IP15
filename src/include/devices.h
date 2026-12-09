@@ -624,6 +624,15 @@ int dev_sgi_gr1_tick(struct cpu *cpu, struct sgi_gr1_data *d);
 int dev_sgi_gr1_dma_write(struct sgi_gr1_data *d, uint32_t word);
 int dev_sgi_gr1_dma_read(struct sgi_gr1_data *d, uint32_t *word);
 
+/*  dev_sgi_gm.c:  */
+struct sgi_gm_data;
+struct sgi_gm_data *dev_sgi_gm_init(struct machine *machine,
+	struct memory *mem, void (*intr)(void *, int), void *intr_extra);
+void dev_sgi_gm_doorbell(struct sgi_gm_data *d, int status);
+void dev_sgi_gm_tick(struct sgi_gm_data *d);
+uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
+	uint32_t offset, uint32_t value, int writeflag);
+
 /*  dev_sgi_kbd.c:  */
 struct sgi_kbd_data;
 struct sgi_kbd_data *dev_sgi_kbd_init(struct machine *machine,

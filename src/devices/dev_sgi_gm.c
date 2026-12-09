@@ -1,0 +1,629 @@
+/*
+ *  Copyright (C) 2026  Antoni Sawicki.  All rights reserved.
+ *
+ *  Redistribution and use in source and binary forms, with or without
+ *  modification, are permitted provided that the following conditions are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *  2. Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *  3. The name of the author may not be used to endorse or promote products
+ *     derived from this software without specific prior written permission.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ *  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ *  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ *  ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ *  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ *  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ *  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ *  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ *  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ *  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ *  SUCH DAMAGE.
+ *
+ *
+ *  COMMENT: SGI GT graphics ("Clover2") Graphics Manager, high level
+ *
+ *  The GT and GTX graphics of the POWER Series (and of the IRIS 4D/70 to
+ *  4D/240) are a board set behind the GM, the Graphics Manager: a 68020
+ *  board on the sync bus (ID 0xC) with its own PROM and DRAM.  The host
+ *  does not draw: it gives the GM commands, and the GM's firmware (its
+ *  PROM's at power-on, then gm.u, which IRIX's grcond loads from
+ *  /etc/gl/ucode) draws the text console and runs the GL's tokens on the
+ *  geometry engines (ge1-5.u), the polygon processor (pp.u) and the raster
+ *  boards.  Neither the GM's PROM nor the formats of that microcode are
+ *  available, so this is not an emulation of the boards: it does what the
+ *  GM's firmware does for the host, in C.
+ *
+ *  How the host and the GM talk (the CPU board's PROM, sash, and IRIX's
+ *  gm.o, gt_dev.o and gm_cons.o):
+ *
+ *	o)  The GM communication area: 8 KB of main memory at physical
+ *	    0x1000 (GMCOMM_ADDR in <sys/IP5addrs.h>), which the GM reads
+ *	    and writes over the sync bus:
+ *
+ *		0x000	busy: the host sets 1 with a command, the GM sets 0
+ *			when it has done it
+ *		0x004	the command
+ *		0x008	the length of the string (with its NUL)
+ *		0x00c	arguments: a string to print, the monitor type ...
+ *		0x1400	0xbaad when the GM has started
+ *		0x140c	not 0 when the GM's textport works
+ *
+ *	o)  The host tells the GM that there is a command with a sync bus
+ *	    interrupt to ID 0xC (status 2); see dev_sgi_gm_doorbell().
+ *
+ *	o)  Registers at 0x17000000: a word written there resets the GM (0)
+ *	    or lets it run (1); 0x17000008 has the board's type in bits
+ *	    5-7 (lboot: 0xa0 is a GT, 0x00 a VGX).
+ *
+ *  The commands, as the PROM and sash use them:
+ *
+ *	54	(after a reset) start: the GM writes 0xbaad at 0x1400
+ *	52	start the textport (0x00c: the monitor type << 8)
+ *	53	print the string at 0x00c
+ *
+ *  The textport is an 80 by 40 character window in the middle of the
+ *  1280 by 1024 screen, with an ANSI terminal's control sequences.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cpu.h"
+#include "device.h"
+#include "devices.h"
+#include "machine.h"
+#include "memory.h"
+#include "misc.h"
+
+
+#define	GM_XSIZE		1280
+#define	GM_YSIZE		1024
+
+/*  The framebuffer device needs an address; nothing of the machine
+    is there:  */
+#define	GM_FAKE_FB_ADDRESS	0x100000000ULL
+
+#define	GMCOMM_ADDR		0x1000
+#define	GMCOMM_BUSY		0x000
+#define	GMCOMM_CMD		0x004
+#define	GMCOMM_LEN		0x008
+#define	GMCOMM_ARG		0x00c
+#define	GMCOMM_ALIVE		0x1400
+#define	GMCOMM_TXOK		0x140c
+#define	GM_ALIVE_MAGIC		0xbaad
+
+#define	GMCMD_TXINIT		52
+#define	GMCMD_TXPRINT		53
+#define	GMCMD_START		54
+
+#define	GM_REG_RESET		0x000
+#define	GM_REG_TYPE		0x008
+#define	GM_TYPE_GT		0xa0
+
+/*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
+#define	GM_START_TICKS		2
+
+/*  The textport:  */
+#define	TX_COLS			80
+#define	TX_ROWS			40
+#define	TX_FONTW		8
+#define	TX_FONTH		16
+#define	TX_BORDER		6
+#define	TX_X0			((GM_XSIZE - TX_COLS * TX_FONTW) / 2)
+#define	TX_Y0			((GM_YSIZE - TX_ROWS * TX_FONTH) / 2)
+
+extern unsigned char font8x16[];
+
+struct sgi_gm_data {
+	struct machine	*machine;
+	int		subsys;
+	struct vfb_data	*fb;
+
+	int		running;	/*  the reset register's 1  */
+	int		start_ticks;	/*  to 0xbaad  */
+	int		doorbell;	/*  a command to look at  */
+
+	void		(*intr)(void *, int);
+	void		*intr_extra;
+
+	/*  The textport:  */
+	int		tx_on;
+	uint8_t		text[TX_ROWS][TX_COLS];
+	uint8_t		attr[TX_ROWS][TX_COLS];	/*  1 = reverse  */
+	int		cx, cy;
+	int		cur_attr;
+	int		esc;		/*  0, 1 (ESC), 2 (ESC [)  */
+	int		esc_arg[8];
+	int		esc_nargs;
+	int		esc_priv;
+	int		dirty_y0, dirty_y1;	/*  rows  */
+	int		cursor_drawn_x, cursor_drawn_y;
+
+	uint32_t	unknown_regs[16];
+};
+
+
+/*****************************************************************************/
+/*  Main memory, as the GM sees it  */
+
+
+static void gm_mem(struct sgi_gm_data *d, uint32_t paddr, void *buf,
+	size_t len, int writeflag)
+{
+	struct cpu *cpu = d->machine->cpus[0];
+
+	cpu->memory_rw(cpu, cpu->mem, paddr, (unsigned char *) buf, len,
+	    writeflag? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
+}
+
+static uint32_t gm_rd32(struct sgi_gm_data *d, uint32_t paddr)
+{
+	unsigned char b[4];
+
+	gm_mem(d, paddr, b, 4, 0);
+	return ((uint32_t) b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+}
+
+static void gm_wr32(struct sgi_gm_data *d, uint32_t paddr, uint32_t v)
+{
+	unsigned char b[4];
+
+	b[0] = v >> 24; b[1] = v >> 16; b[2] = v >> 8; b[3] = v;
+	gm_mem(d, paddr, b, 4, 1);
+}
+
+
+/*****************************************************************************/
+/*  The textport  */
+
+
+static const uint8_t tx_bg[3] = { 0x00, 0x00, 0x00 };
+static const uint8_t tx_fg[3] = { 0xd0, 0xd0, 0xd0 };
+static const uint8_t tx_frame[3] = { 0x60, 0x60, 0x90 };
+
+static void fb_rect(struct sgi_gm_data *d, int x0, int y0, int x1, int y1,
+	const uint8_t *rgb)
+{
+	int x, y;
+
+	for (y = y0; y < y1; y++) {
+		unsigned char *p = d->fb->framebuffer + (y * GM_XSIZE + x0) * 3;
+		for (x = x0; x < x1; x++, p += 3) {
+			p[0] = rgb[0]; p[1] = rgb[1]; p[2] = rgb[2];
+		}
+	}
+	if (d->fb->update_x1 == -1 || d->fb->update_x1 > x0)
+		d->fb->update_x1 = x0;
+	if (d->fb->update_x2 == -1 || d->fb->update_x2 < x1 - 1)
+		d->fb->update_x2 = x1 - 1;
+	if (d->fb->update_y1 == -1 || d->fb->update_y1 > y0)
+		d->fb->update_y1 = y0;
+	if (d->fb->update_y2 == -1 || d->fb->update_y2 < y1 - 1)
+		d->fb->update_y2 = y1 - 1;
+}
+
+static void tx_dirty(struct sgi_gm_data *d, int row)
+{
+	if (row < d->dirty_y0)
+		d->dirty_y0 = row;
+	if (row > d->dirty_y1)
+		d->dirty_y1 = row;
+}
+
+static void tx_draw_char(struct sgi_gm_data *d, int col, int row, int cursor)
+{
+	int ch = d->text[row][col], x, y;
+	int rev = d->attr[row][col] ^ (cursor? 1 : 0);
+	const uint8_t *fg = rev? tx_bg : tx_fg, *bg = rev? tx_fg : tx_bg;
+	int px = TX_X0 + col * TX_FONTW, py = TX_Y0 + row * TX_FONTH;
+
+	for (y = 0; y < TX_FONTH; y++) {
+		uint8_t bits = font8x16[ch * TX_FONTH + y];
+		unsigned char *p = d->fb->framebuffer +
+		    ((py + y) * GM_XSIZE + px) * 3;
+		for (x = 0; x < TX_FONTW; x++, p += 3) {
+			const uint8_t *c = (bits & (0x80 >> x))? fg : bg;
+			p[0] = c[0]; p[1] = c[1]; p[2] = c[2];
+		}
+	}
+}
+
+/*  Draws the rows that changed, and the cursor.  */
+static void tx_refresh(struct sgi_gm_data *d)
+{
+	int row, col, y0, y1;
+
+	if (!d->tx_on || d->fb == NULL)
+		return;
+
+	if (d->cursor_drawn_y >= 0 && (d->cursor_drawn_x != d->cx ||
+	    d->cursor_drawn_y != d->cy))
+		tx_dirty(d, d->cursor_drawn_y);
+	tx_dirty(d, d->cy);
+
+	if (d->dirty_y0 > d->dirty_y1)
+		return;
+
+	for (row = d->dirty_y0; row <= d->dirty_y1; row++)
+		for (col = 0; col < TX_COLS; col++)
+			tx_draw_char(d, col, row,
+			    row == d->cy && col == d->cx);
+	d->cursor_drawn_x = d->cx;
+	d->cursor_drawn_y = d->cy;
+
+	y0 = TX_Y0 + d->dirty_y0 * TX_FONTH;
+	y1 = TX_Y0 + (d->dirty_y1 + 1) * TX_FONTH;
+	if (d->fb->update_x1 == -1 || d->fb->update_x1 > TX_X0)
+		d->fb->update_x1 = TX_X0;
+	if (d->fb->update_x2 == -1 ||
+	    d->fb->update_x2 < TX_X0 + TX_COLS * TX_FONTW - 1)
+		d->fb->update_x2 = TX_X0 + TX_COLS * TX_FONTW - 1;
+	if (d->fb->update_y1 == -1 || d->fb->update_y1 > y0)
+		d->fb->update_y1 = y0;
+	if (d->fb->update_y2 == -1 || d->fb->update_y2 < y1 - 1)
+		d->fb->update_y2 = y1 - 1;
+
+	d->dirty_y0 = TX_ROWS;
+	d->dirty_y1 = -1;
+}
+
+static void tx_clear_rows(struct sgi_gm_data *d, int r0, int r1)
+{
+	int r;
+
+	for (r = r0; r < r1; r++) {
+		memset(d->text[r], ' ', TX_COLS);
+		memset(d->attr[r], 0, TX_COLS);
+		tx_dirty(d, r);
+	}
+}
+
+static void tx_init(struct sgi_gm_data *d)
+{
+	d->tx_on = 1;
+	d->cx = d->cy = 0;
+	d->cur_attr = 0;
+	d->esc = 0;
+	d->cursor_drawn_y = -1;
+	tx_clear_rows(d, 0, TX_ROWS);
+
+	if (d->fb == NULL)
+		return;
+	fb_rect(d, 0, 0, GM_XSIZE, GM_YSIZE, tx_bg);
+	fb_rect(d, TX_X0 - TX_BORDER, TX_Y0 - TX_BORDER,
+	    TX_X0 + TX_COLS * TX_FONTW + TX_BORDER,
+	    TX_Y0 + TX_ROWS * TX_FONTH + TX_BORDER, tx_frame);
+	fb_rect(d, TX_X0, TX_Y0, TX_X0 + TX_COLS * TX_FONTW,
+	    TX_Y0 + TX_ROWS * TX_FONTH, tx_bg);
+}
+
+static void tx_scroll(struct sgi_gm_data *d)
+{
+	memmove(d->text[0], d->text[1], (TX_ROWS - 1) * TX_COLS);
+	memmove(d->attr[0], d->attr[1], (TX_ROWS - 1) * TX_COLS);
+	tx_clear_rows(d, TX_ROWS - 1, TX_ROWS);
+	d->dirty_y0 = 0;
+	d->dirty_y1 = TX_ROWS - 1;
+}
+
+static void tx_newline(struct sgi_gm_data *d)
+{
+	if (++d->cy >= TX_ROWS) {
+		d->cy = TX_ROWS - 1;
+		tx_scroll(d);
+	}
+}
+
+static int tx_arg(struct sgi_gm_data *d, int i, int def)
+{
+	if (i >= d->esc_nargs || d->esc_arg[i] == 0)
+		return def;
+	return d->esc_arg[i];
+}
+
+static void tx_csi(struct sgi_gm_data *d, int ch)
+{
+	int i, n;
+
+	switch (ch) {
+	case 'A':
+		d->cy -= tx_arg(d, 0, 1);
+		break;
+	case 'B':
+		d->cy += tx_arg(d, 0, 1);
+		break;
+	case 'C':
+		d->cx += tx_arg(d, 0, 1);
+		break;
+	case 'D':
+		d->cx -= tx_arg(d, 0, 1);
+		break;
+	case 'H':
+	case 'f':
+		d->cy = tx_arg(d, 0, 1) - 1;
+		d->cx = tx_arg(d, 1, 1) - 1;
+		break;
+	case 'J':
+		n = d->esc_nargs > 0? d->esc_arg[0] : 0;
+		if (n == 0) {
+			for (i = d->cx; i < TX_COLS; i++)
+				d->text[d->cy][i] = ' ', d->attr[d->cy][i] = 0;
+			tx_dirty(d, d->cy);
+			tx_clear_rows(d, d->cy + 1, TX_ROWS);
+		} else if (n == 1) {
+			tx_clear_rows(d, 0, d->cy);
+			for (i = 0; i <= d->cx && i < TX_COLS; i++)
+				d->text[d->cy][i] = ' ', d->attr[d->cy][i] = 0;
+			tx_dirty(d, d->cy);
+		} else
+			tx_clear_rows(d, 0, TX_ROWS);
+		break;
+	case 'K':
+		n = d->esc_nargs > 0? d->esc_arg[0] : 0;
+		for (i = 0; i < TX_COLS; i++)
+			if ((n == 0 && i >= d->cx) || (n == 1 && i <= d->cx) ||
+			    n == 2)
+				d->text[d->cy][i] = ' ', d->attr[d->cy][i] = 0;
+		tx_dirty(d, d->cy);
+		break;
+	case 'm':
+		if (d->esc_nargs == 0)
+			d->cur_attr = 0;
+		for (i = 0; i < d->esc_nargs; i++) {
+			if (d->esc_arg[i] == 0)
+				d->cur_attr = 0;
+			else if (d->esc_arg[i] == 7 || d->esc_arg[i] == 1)
+				d->cur_attr = 1;
+		}
+		break;
+	default:
+		debugmsg(d->subsys, "textport", VERBOSITY_DEBUG,
+		    "control sequence ESC [ %c not done", ch);
+	}
+
+	if (d->cx < 0) d->cx = 0;
+	if (d->cx >= TX_COLS) d->cx = TX_COLS - 1;
+	if (d->cy < 0) d->cy = 0;
+	if (d->cy >= TX_ROWS) d->cy = TX_ROWS - 1;
+}
+
+static void tx_putc(struct sgi_gm_data *d, int ch)
+{
+	ch &= 0xff;
+
+	if (d->esc == 1) {
+		if (ch == '[') {
+			d->esc = 2;
+			d->esc_nargs = 0;
+			d->esc_priv = 0;
+			memset(d->esc_arg, 0, sizeof(d->esc_arg));
+			return;
+		}
+		d->esc = 0;
+		return;
+	}
+	if (d->esc == 2) {
+		if (ch >= '0' && ch <= '9') {
+			if (d->esc_nargs == 0)
+				d->esc_nargs = 1;
+			d->esc_arg[d->esc_nargs - 1] =
+			    d->esc_arg[d->esc_nargs - 1] * 10 + ch - '0';
+			return;
+		}
+		if (ch == ';') {
+			if (d->esc_nargs == 0)
+				d->esc_nargs = 1;
+			if (d->esc_nargs < 8)
+				d->esc_nargs++;
+			return;
+		}
+		if (ch == '?') {
+			d->esc_priv = 1;
+			return;
+		}
+		d->esc = 0;
+		tx_csi(d, ch);
+		return;
+	}
+
+	switch (ch) {
+	case 0:
+	case 7:
+		return;
+	case 27:
+		d->esc = 1;
+		return;
+	case '\r':
+		d->cx = 0;
+		return;
+	case '\n':
+		tx_newline(d);
+		return;
+	case '\b':
+		if (d->cx > 0)
+			d->cx--;
+		return;
+	case '\t':
+		d->cx = (d->cx + 8) & ~7;
+		if (d->cx >= TX_COLS)
+			d->cx = TX_COLS - 1;
+		return;
+	case 12:
+		tx_clear_rows(d, 0, TX_ROWS);
+		d->cx = d->cy = 0;
+		return;
+	}
+
+	if (ch < 32)
+		return;
+
+	if (d->cx >= TX_COLS) {
+		d->cx = 0;
+		tx_newline(d);
+	}
+	d->text[d->cy][d->cx] = ch;
+	d->attr[d->cy][d->cx] = d->cur_attr;
+	tx_dirty(d, d->cy);
+	d->cx++;
+}
+
+
+/*****************************************************************************/
+/*  Commands  */
+
+
+static void gm_command(struct sgi_gm_data *d)
+{
+	uint32_t comm = GMCOMM_ADDR;
+	uint32_t cmd, len, i;
+	char buf[2048];
+
+	if (gm_rd32(d, comm + GMCOMM_BUSY) == 0)
+		return;
+
+	cmd = gm_rd32(d, comm + GMCOMM_CMD);
+
+	switch (cmd) {
+
+	case GMCMD_START:
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "start");
+		d->start_ticks = GM_START_TICKS;
+		break;
+
+	case GMCMD_TXINIT:
+		debugmsg(d->subsys, "", VERBOSITY_INFO,
+		    "textport on (monitor 0x%08x)",
+		    gm_rd32(d, comm + GMCOMM_ARG));
+		tx_init(d);
+		gm_wr32(d, comm + GMCOMM_TXOK, 1);
+		break;
+
+	case GMCMD_TXPRINT:
+		len = gm_rd32(d, comm + GMCOMM_LEN);
+		if (len > sizeof(buf))
+			len = sizeof(buf);
+		gm_mem(d, comm + GMCOMM_ARG, buf, len, 0);
+		if (!d->tx_on) {
+			tx_init(d);
+			gm_wr32(d, comm + GMCOMM_TXOK, 1);
+		}
+		for (i = 0; i < len && buf[i] != '\0'; i++)
+			tx_putc(d, buf[i]);
+		tx_refresh(d);
+		break;
+
+	default:
+		debugmsg(d->subsys, "", VERBOSITY_WARNING,
+		    "command %i not done", (int) cmd);
+	}
+
+	gm_wr32(d, comm + GMCOMM_BUSY, 0);
+}
+
+
+/*****************************************************************************/
+
+
+/*
+ *  dev_sgi_gm_doorbell():
+ *
+ *  A sync bus interrupt to the GM (ID 0xC) from a CPU, with a status byte.
+ */
+void dev_sgi_gm_doorbell(struct sgi_gm_data *d, int status)
+{
+	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "interrupt, status 0x%02x",
+	    status);
+	if (!d->running)
+		return;
+	gm_command(d);
+}
+
+/*
+ *  dev_sgi_gm_tick():
+ *
+ *  Called by the machine's tick function.
+ */
+void dev_sgi_gm_tick(struct sgi_gm_data *d)
+{
+	if (d->running && d->start_ticks > 0 && --d->start_ticks == 0) {
+		gm_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_ALIVE_MAGIC);
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "running (0x%x)",
+		    gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE));
+	}
+	tx_refresh(d);
+}
+
+/*
+ *  dev_sgi_gm_access():
+ *
+ *  The GM's registers, at 0x17000000 (offset is from there).
+ */
+uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
+	uint32_t offset, uint32_t value, int writeflag)
+{
+	if (writeflag == MEM_WRITE) {
+		switch (offset) {
+		case GM_REG_RESET:
+			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_INFO,
+			    "reset register: %i", (int) (value & 1));
+			if ((value & 1) && !d->running) {
+				d->running = 1;
+				d->start_ticks = 0;
+			} else if (!(value & 1))
+				d->running = 0;
+			break;
+		default:
+			if (offset < sizeof(d->unknown_regs) &&
+			    (offset & 3) == 0)
+				d->unknown_regs[offset / 4] = value;
+			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+			    "write to 0x%06x: 0x%08x", offset, value);
+		}
+		return 0;
+	}
+
+	switch (offset) {
+	case GM_REG_TYPE:
+		return GM_TYPE_GT;
+	case GM_REG_RESET:
+		return d->running;
+	}
+
+	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+	    "read from 0x%06x", offset);
+	if (offset < sizeof(d->unknown_regs) && (offset & 3) == 0)
+		return d->unknown_regs[offset / 4];
+	return 0;
+}
+
+/*
+ *  dev_sgi_gm_init():
+ *
+ *  intr(intr_extra, status) sends an interrupt from the GM to the host.
+ */
+struct sgi_gm_data *dev_sgi_gm_init(struct machine *machine,
+	struct memory *mem, void (*intr)(void *, int), void *intr_extra)
+{
+	struct sgi_gm_data *d;
+
+	CHECK_ALLOCATION(d = (struct sgi_gm_data *) malloc(sizeof(*d)));
+	memset(d, 0, sizeof(*d));
+	d->machine = machine;
+	d->subsys = debugmsg_register_subsystem("sgi_gm");
+	d->intr = intr;
+	d->intr_extra = intr_extra;
+	d->dirty_y0 = TX_ROWS;
+	d->dirty_y1 = -1;
+	d->cursor_drawn_y = -1;
+
+	d->fb = dev_fb_init(machine, mem, GM_FAKE_FB_ADDRESS, VFB_GENERIC,
+	    GM_XSIZE, GM_YSIZE, GM_XSIZE, GM_YSIZE, 24, "SGI GT");
+
+	return d;
+}

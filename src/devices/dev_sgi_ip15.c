@@ -142,6 +142,7 @@
 #define	IP15_VME16_LENGTH	0x00020000
 #define	IP15_GFX_BASE		0x17000000ULL
 #define	IP15_GFX_LENGTH		0x00c00000
+#define	IP15_GM_LENGTH		0x00400000	/*  the GT's part  */
 #define	IP15_VME32_BASE		0x20000000ULL
 #define	IP15_VME32_LENGTH	0x20000000
 
@@ -194,6 +195,7 @@
 #define	XMIT_STATUS		0x000000ff
 #define	SBCC_ID_F		15	/*  the IO board  */
 #define	SBCC_ID_E		14
+#define	SBCC_ID_GM		12	/*  the graphics' GM  */
 
 /*  CPUs are the sync bus IDs 0 to 7: the MP status register's ID.  */
 #define	IP15_MAX_CPUS		8
@@ -371,6 +373,9 @@ struct ip15_data {
 
 	struct le_data	*enet;
 	int		enet_irq;
+
+	struct sgi_gm_data *gm;		/*  NULL: no graphics  */
+	struct sgi_kbd_data *kbd;
 	uint8_t		enet_mem[ENET_MEM_SIZE];	/*  big-endian  */
 
 	uint8_t		nvram[NVRAM_SIZE];
@@ -1013,6 +1018,8 @@ static void sbcc_xmit(struct cpu *cpu, struct ip15_board *b, uint32_t word)
 
 	if (dest < d->nboards)
 		sbcc_send(b, &d->board[dest], word & XMIT_STATUS);
+	else if (dest == SBCC_ID_GM && d->gm != NULL)
+		dev_sgi_gm_doorbell(d->gm, word & XMIT_STATUS);
 	else
 		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
 		    "CPU %i: interrupt to ID %i, which is not a CPU", b->nr,
@@ -1572,6 +1579,46 @@ DEVICE_ACCESS(sgi_ip15_empty)
 	return 1;
 }
 
+/*
+ *  The graphics (dev_sgi_gm.c): the GM's registers at 0x17000000.  The
+ *  rest of the area reads all ones, as without graphics.
+ */
+DEVICE_ACCESS(sgi_ip15_gfx)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+	uint32_t v = 0;
+	size_t i;
+
+	if (relative_addr >= IP15_GM_LENGTH)
+		return dev_sgi_ip15_empty_access(cpu, mem, relative_addr,
+		    data, len, writeflag, extra);
+
+	if (writeflag == MEM_WRITE) {
+		for (i = 0; i < len; i++)
+			v = (v << 8) | data[i];
+		v <<= 8 * (4 - len - (relative_addr & 3));
+		dev_sgi_gm_access(cpu, d->gm, relative_addr & ~3, v,
+		    MEM_WRITE);
+		return 1;
+	}
+
+	v = dev_sgi_gm_access(cpu, d->gm, relative_addr & ~3, 0, MEM_READ);
+	for (i = 0; i < len; i++)
+		data[i] = v >> (8 * (3 - ((relative_addr + i) & 3)));
+	return 1;
+}
+
+/*  An interrupt from the GM, over the sync bus, to the first CPU.  */
+static void ip15_gm_intr(void *extra, int status)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+	struct ip15_board *b = &d->board[0];
+
+	b->sbcc[SBCC_STATUS / 4 + SBCC_ID_GM] = status;
+	b->sbcc[SBCC_IDINTPENDING / 4] |= sbcc_idbit(SBCC_ID_GM);
+	sbcc_update(b);
+}
+
 
 /*  A CPU board's timer, at a tick:  */
 static void ip15_board_tick(struct ip15_board *d)
@@ -1621,6 +1668,9 @@ DEVICE_TICK(sgi_ip15)
 
 	for (i = 0; i < d->nboards; i++)
 		ip15_board_tick(&d->board[i]);
+
+	if (d->gm != NULL)
+		dev_sgi_gm_tick(d->gm);
 
 	if (d->nvram_dirty)
 		nvram_save(d);
@@ -1737,8 +1787,18 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	memory_device_register(mem, "sgi_ip15_vme", IP15_VME24_BASE,
 	    IP15_VME24_LENGTH, dev_sgi_ip15_buserr_access, d, DM_DEFAULT,
 	    NULL);
-	memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
-	    IP15_GFX_LENGTH, dev_sgi_ip15_empty_access, d, DM_DEFAULT, NULL);
+	/*  With a display, the machine has GT graphics, and a keyboard and a
+	    mouse on DUART 0:  */
+	if (machine->display_md.in_use) {
+		d->gm = dev_sgi_gm_init(machine, mem, ip15_gm_intr, d);
+		d->kbd = dev_sgi_kbd_init(machine, d->duart[0]);
+		memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
+		    IP15_GFX_LENGTH, dev_sgi_ip15_gfx_access, d, DM_DEFAULT,
+		    NULL);
+	} else
+		memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
+		    IP15_GFX_LENGTH, dev_sgi_ip15_empty_access, d, DM_DEFAULT,
+		    NULL);
 	memory_device_register(mem, "sgi_ip15_vme32", IP15_VME32_BASE,
 	    IP15_VME32_LENGTH, dev_sgi_ip15_buserr_access, d, DM_DEFAULT,
 	    NULL);
@@ -1778,6 +1838,11 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 
 	machine_add_tickfunction(machine, dev_sgi_ip15_tick, d,
 	    IP15_TICK_SHIFT);
+
+	/*  The main console is the display's keyboard, or the first serial
+	    port:  */
+	if (d->kbd != NULL)
+		return dev_sgi_kbd_console_handle(d->kbd);
 
 	return dev_scn2681_console_handle(d->duart[1], 0);
 }
