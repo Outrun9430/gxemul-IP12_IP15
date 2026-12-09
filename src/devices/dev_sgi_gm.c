@@ -178,8 +178,8 @@
 #define	GMCMD_PATTERN		0x0c	/*  2 + 16 words: a pattern; 0: none  */
 #define	GMCMD_CHARMAP		0x13	/*  the same, from a font (outcharmap)  */
 #define	GMCMD_SCRMASK		0x0f	/*  x0 x1 y0 y1, y + 0x400  */
-#define	GMCMD_PIXDMA_W		0x60	/*  pixel DMA (kernel gt_pixel_dma)  */
-#define	GMCMD_PIXDMA_R		0x61
+#define	GMCMD_PIXDMA_R		0x60	/*  pixel DMA: screen to host memory  */
+#define	GMCMD_PIXDMA_W		0x61	/*  host memory to screen  */
 #define	GMMSG_DMADONE		63	/*  data: status (>= 0), bytes moved  */
 #define	GM_TYPE_GT		0xa0
 
@@ -713,16 +713,31 @@ static void gm_readback(struct sgi_gm_data *d, uint32_t what)
  */
 static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 {
-	uint32_t bytes = 0, paddr, len;
-	uint8_t reply[8];
-	int i;
+	uint32_t bytes = 0, paddr, len, n = 0;
+	uint8_t reply[8], px[4];
+	int i, x0 = d->gmarg[0], y0 = (int) d->gmarg[1] - 0x400;
+	int h = d->gmarg[2], w = d->gmarg[3];
+
+	/*  The header: x, y + 0x400 (from the bottom), rows, pixels a row,
+	    1, 1, 1, a row's halfwords, y, y.  Pixels are 32 bits,
+	    0xAABBGGRR, rows going down.  */
+	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "pixel DMA %s: %i x %i at "
+	    "%i, %i", code == GMCMD_PIXDMA_R? "read" : "write", w, h, x0, y0);
 
 	for (i = 10; i + 6 <= d->gmarg_n && d->gmarg[i] != 0xffff; i += 6) {
+		uint32_t k;
 		paddr = (d->gmarg[i + 2] << 16) | d->gmarg[i + 3];
 		len = (d->gmarg[i + 4] << 16) | d->gmarg[i + 5];
-		debugmsg(d->subsys, "", VERBOSITY_INFO, "pixel DMA %s: "
-		    "0x%x bytes at 0x%08x", code == GMCMD_PIXDMA_R? "read" :
-		    "write", len, paddr);
+		for (k = 0; k + 4 <= len && d->gt != NULL && w > 0; k += 4, n++) {
+			int x = x0 + n % w, y = y0 - (int) (n / w);
+			if (code == GMCMD_PIXDMA_R) {
+				dev_sgi_gt_readpixel(d->gt, x, y, px);
+				gm_mem(d, paddr + k, px, 4, 1);
+			} else {
+				gm_mem(d, paddr + k, px, 4, 0);
+				dev_sgi_gt_writepixel(d->gt, x, y, px);
+			}
+		}
 		bytes += len;
 	}
 

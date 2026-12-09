@@ -488,6 +488,34 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
  *  The screen mask (the GM's command 0xf; y comes with 0x400 added),
  *  for the current context.
  */
+/*  A pixel of the colour planes for a pixel DMA: x, y from the bottom;
+    p is 0xAABBGGRR, big-endian.  */
+void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p)
+{
+	int fy = GT_YSIZE - 1 - y;
+
+	p[0] = 0; p[1] = p[2] = p[3] = 0;
+	if (x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
+		return;
+	p[1] = g->img[fy][x][2]; p[2] = g->img[fy][x][1];
+	p[3] = g->img[fy][x][0];
+}
+
+void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int fy = GT_YSIZE - 1 - y;
+
+	if (x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1 ||
+	    x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
+		return;
+	if (c->wid >= 0 && g->wid[fy][x] != c->wid)
+		return;
+	g->img[fy][x][0] = p[3]; g->img[fy][x][1] = p[2];
+	g->img[fy][x][2] = p[1];
+	gt_dirty(g, x, fy, x, fy);
+}
+
 /*  The current context's matrix, as getmatrix() reads it.  */
 void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
 {
