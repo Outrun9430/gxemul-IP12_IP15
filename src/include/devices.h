@@ -632,6 +632,12 @@ void dev_sgi_gm_doorbell(struct sgi_gm_data *d, int status);
 void dev_sgi_gm_tick(struct sgi_gm_data *d);
 int dev_sgi_gm_dram(struct sgi_gm_data *d, uint32_t offset, uint8_t *data,
 	size_t len, int writeflag);
+struct sgi_gt;
+struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb);
+void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
+	const uint32_t *w, int n);
+void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
+void dev_sgi_gt_flush(struct sgi_gt *g);
 uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
 	uint32_t offset, uint32_t value, int writeflag);
 

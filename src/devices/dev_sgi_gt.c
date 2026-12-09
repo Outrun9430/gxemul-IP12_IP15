@@ -1,0 +1,361 @@
+/*
+ *  Copyright (C) 2026  Antoni Sawicki.  All rights reserved.
+ *
+ *  Redistribution and use in source and binary forms, with or without
+ *  modification, are permitted provided that the following conditions are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *  2. Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *  3. The name of the author may not be used to endorse or promote products
+ *     derived from this software without specific prior written permission.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ *  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ *  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ *  ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ *  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ *  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ *  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ *  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ *  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ *  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ *  SUCH DAMAGE.
+ *
+ *
+ *  COMMENT: SGI GT graphics: drawing the GL's tokens, high level
+ *
+ *  dev_sgi_gm.c takes the tokens of the GT's pipe apart (an opcode, a
+ *  format and up to four words); this draws them, in C, the way the
+ *  geometry engines, the polygon processor and the raster boards
+ *  would.  What the tokens mean was found from IRIX 3.3.2's libgl_s:
+ *
+ *	0x01-0x04  (4 floats)  the rows of the current matrix (a vertex
+ *		   is a row vector: v' = v M)
+ *	0x2d	   (4 floats)  viewport: x centre, x half size, y centre,
+ *		   y half size, in screen pixels
+ *	0x14	   a vertex: 2 or 3 integers (format 9, 10), 2, 3 or 4
+ *		   floats (format 1, 2, 3)
+ *	0x42	   the next vertex moves (move2i, and before draw2i)
+ *	0x3d	   the next vertex draws a line from the last one
+ *	0x43	   the next vertex sets the character position (cmov)
+ *	0x19	   a filled polygon starts; 0x4c fills it (rectfi is a
+ *		   polygon of four vertices)
+ *	0x1f	   colour index; 0x20 (4 integers) RGB colour
+ *	0x7a	   writemask; 0x7b (4 integers) RGB writemask
+ *
+ *  Each of the GM's 16 graphics contexts (IRIX switches them with the
+ *  token at 0xc4) has its own state.  Pixels are 24-bit RGB, in the
+ *  framebuffer that the textport also uses; y is from the bottom.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "devices.h"
+#include "misc.h"
+
+
+#define	GT_XSIZE	1280
+#define	GT_YSIZE	1024
+#define	GT_NCX		16
+#define	GT_MAXPOLY	256
+#define	GT_CMAPSIZE	4096
+
+enum { V_MOVE, V_DRAW, V_POLY, V_CMOV };
+
+struct gt_cx {
+	float		m[4][4];
+	float		vp[4];		/*  x centre, x half, y centre, y half  */
+	uint8_t		rgb[3];
+	uint8_t		mask[3];
+	int		mode;
+	float		lx, ly;		/*  the last vertex, on the screen  */
+	int		npoly;
+	float		px[GT_MAXPOLY], py[GT_MAXPOLY];
+	float		cmovx, cmovy;
+};
+
+struct sgi_gt {
+	struct vfb_data	*fb;
+	int		cx;
+	struct gt_cx	c[GT_NCX];
+	uint8_t		cmap[GT_CMAPSIZE][3];
+	int		dx0, dy0, dx1, dy1;	/*  dirty, fb coordinates  */
+};
+
+
+static float f32(uint32_t w)
+{
+	union { uint32_t u; float f; } x;
+	x.u = w;
+	return x.f;
+}
+
+static void gt_reset_cx(struct gt_cx *c)
+{
+	int i;
+
+	memset(c, 0, sizeof(*c));
+	for (i = 0; i < 4; i++)
+		c->m[i][i] = 1.0;
+	c->vp[0] = GT_XSIZE / 2.0; c->vp[1] = GT_XSIZE / 2.0;
+	c->vp[2] = GT_YSIZE / 2.0; c->vp[3] = GT_YSIZE / 2.0;
+	c->mask[0] = c->mask[1] = c->mask[2] = 0xff;
+}
+
+struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb)
+{
+	struct sgi_gt *g;
+	int i;
+
+	CHECK_ALLOCATION(g = (struct sgi_gt *) malloc(sizeof(struct sgi_gt)));
+	memset(g, 0, sizeof(*g));
+	g->fb = fb;
+	for (i = 0; i < GT_NCX; i++)
+		gt_reset_cx(&g->c[i]);
+	g->dx0 = g->dy0 = GT_XSIZE;
+	g->dx1 = g->dy1 = -1;
+	return g;
+}
+
+
+/*****************************************************************************/
+/*  Pixels  */
+
+
+static void gt_dirty(struct sgi_gt *g, int x0, int y0, int x1, int y1)
+{
+	if (x0 < g->dx0) g->dx0 = x0;
+	if (y0 < g->dy0) g->dy0 = y0;
+	if (x1 > g->dx1) g->dx1 = x1;
+	if (y1 > g->dy1) g->dy1 = y1;
+}
+
+/*  A horizontal span, GL coordinates (y from the bottom), x1 included.  */
+static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
+{
+	unsigned char *p;
+	int x, fy, i;
+
+	if (y < 0 || y >= GT_YSIZE)
+		return;
+	if (x0 < 0) x0 = 0;
+	if (x1 >= GT_XSIZE) x1 = GT_XSIZE - 1;
+	if (x0 > x1)
+		return;
+
+	fy = GT_YSIZE - 1 - y;
+	p = g->fb->framebuffer + (fy * GT_XSIZE + x0) * 3;
+	for (x = x0; x <= x1; x++, p += 3)
+		for (i = 0; i < 3; i++)
+			p[i] = (p[i] & ~c->mask[i]) | (c->rgb[i] & c->mask[i]);
+	gt_dirty(g, x0, fy, x1, fy);
+}
+
+static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
+	float fx1, float fy1)
+{
+	int x0 = (int) (fx0 + 0.5), y0 = (int) (fy0 + 0.5);
+	int x1 = (int) (fx1 + 0.5), y1 = (int) (fy1 + 0.5);
+	int dx = abs(x1 - x0), dy = -abs(y1 - y0);
+	int sx = x0 < x1? 1 : -1, sy = y0 < y1? 1 : -1, err = dx + dy, n = 0;
+
+	for (;;) {
+		gt_span(g, c, x0, x0, y0);
+		if ((x0 == x1 && y0 == y1) || ++n > 4 * (GT_XSIZE + GT_YSIZE))
+			break;
+		if (2 * err >= dy) { err += dy; x0 += sx; }
+		if (2 * err <= dx) { err += dx; y0 += sy; }
+	}
+}
+
+/*  Fills the polygon (even-odd), sampling pixel centres.  */
+static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
+{
+	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY];
+	int n = c->npoly, i, j, y, k;
+
+	if (n < 3)
+		return;
+	for (i = 0; i < n; i++) {
+		if (c->py[i] < ymin) ymin = c->py[i];
+		if (c->py[i] > ymax) ymax = c->py[i];
+	}
+	if (ymin < 0) ymin = 0;
+	if (ymax > GT_YSIZE - 1) ymax = GT_YSIZE - 1;
+
+	for (y = (int) (ymin + 0.5); y <= (int) (ymax + 0.5); y++) {
+		float sy = y;
+		k = 0;
+		for (i = 0, j = n - 1; i < n; j = i++) {
+			float yi = c->py[i], yj = c->py[j];
+			if ((yi <= sy && yj > sy) || (yj <= sy && yi > sy))
+				xs[k++] = c->px[i] + (sy - yi) *
+				    (c->px[j] - c->px[i]) / (yj - yi);
+		}
+		/*  sort  */
+		for (i = 1; i < k; i++)
+			for (j = i; j > 0 && xs[j - 1] > xs[j]; j--) {
+				float t = xs[j]; xs[j] = xs[j - 1]; xs[j - 1] = t;
+			}
+		for (i = 0; i + 1 < k; i += 2) {
+			int xa = (int) (xs[i] + 0.5), xb = (int) (xs[i + 1] - 0.5);
+			gt_span(g, c, xa, xb, y);
+		}
+	}
+
+	/*  Polygons with no area (a rectfi of one pixel's width) still
+	    show their edges, as on the hardware:  */
+	if (ymax - ymin < 1.0 || k == 0)
+		for (i = 0, j = n - 1; i < n; j = i++)
+			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i]);
+}
+
+
+/*****************************************************************************/
+/*  Tokens  */
+
+
+static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
+	float z, float w)
+{
+	float tx, ty, tw;
+
+	(void) z;
+	tx = x * c->m[0][0] + y * c->m[1][0] + z * c->m[2][0] + w * c->m[3][0];
+	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
+	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
+	if (tw != 0.0 && tw != 1.0) {
+		tx /= tw; ty /= tw;
+	}
+	tx = c->vp[0] + tx * c->vp[1];
+	ty = c->vp[2] + ty * c->vp[3];
+
+	switch (c->mode) {
+	case V_DRAW:
+		gt_line(g, c, c->lx, c->ly, tx, ty);
+		c->mode = V_MOVE;
+		break;
+	case V_POLY:
+		if (c->npoly < GT_MAXPOLY) {
+			c->px[c->npoly] = tx;
+			c->py[c->npoly] = ty;
+			c->npoly ++;
+		}
+		break;
+	case V_CMOV:
+		c->cmovx = tx; c->cmovy = ty;
+		c->mode = V_MOVE;
+		return;
+	}
+	c->lx = tx; c->ly = ty;
+}
+
+void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
+	const uint32_t *w, int n)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int i;
+
+	switch (op) {
+	case 0x01: case 0x02: case 0x03: case 0x04:
+		if (fmt == 3 && n == 4)
+			for (i = 0; i < 4; i++)
+				c->m[op - 1][i] = f32(w[i]);
+		break;
+	case 0x2d:
+		if (fmt == 3 && n == 4)
+			for (i = 0; i < 4; i++)
+				c->vp[i] = f32(w[i]);
+		break;
+	case 0x14:
+		switch (fmt) {
+		case 1: if (n == 2) gt_vertex(g, c, f32(w[0]), f32(w[1]),
+			    0.0, 1.0);
+			break;
+		case 2: if (n == 3) gt_vertex(g, c, f32(w[0]), f32(w[1]),
+			    f32(w[2]), 1.0);
+			break;
+		case 3: if (n == 4) gt_vertex(g, c, f32(w[0]), f32(w[1]),
+			    f32(w[2]), f32(w[3]));
+			break;
+		case 9: if (n == 2) gt_vertex(g, c, (int32_t) w[0],
+			    (int32_t) w[1], 0.0, 1.0);
+			break;
+		case 10: if (n == 3) gt_vertex(g, c, (int32_t) w[0],
+			    (int32_t) w[1], (int32_t) w[2], 1.0);
+			break;
+		}
+		break;
+	case 0x42:
+		c->mode = V_MOVE;
+		break;
+	case 0x3d:
+		c->mode = V_DRAW;
+		break;
+	case 0x43:
+		c->mode = V_CMOV;
+		break;
+	case 0x19:
+		c->mode = V_POLY;
+		c->npoly = 0;
+		break;
+	case 0x4c:
+		if (c->mode == V_POLY)
+			gt_fill(g, c);
+		c->mode = V_MOVE;
+		c->npoly = 0;
+		break;
+	case 0x1f:
+		if (n == 1) {
+			const uint8_t *e = g->cmap[w[0] % GT_CMAPSIZE];
+			c->rgb[0] = e[0]; c->rgb[1] = e[1]; c->rgb[2] = e[2];
+		}
+		break;
+	case 0x20:
+		if (fmt == 0xb && n == 4)
+			for (i = 0; i < 3; i++)
+				c->rgb[i] = w[i];
+		break;
+	case 0x7b:
+		if (fmt == 0xb && n == 4)
+			for (i = 0; i < 3; i++)
+				c->mask[i] = w[i];
+		break;
+	case 0xc4:
+		if (n == 1 && w[0] < GT_NCX)
+			g->cx = w[0];
+		break;
+	}
+}
+
+/*  mapcolor(), from the GM command that carries it.  */
+void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr)
+{
+	uint8_t *e = g->cmap[index % GT_CMAPSIZE];
+
+	e[0] = abgr; e[1] = abgr >> 8; e[2] = abgr >> 16;
+}
+
+/*  Tells the framebuffer what changed since the last call.  */
+void dev_sgi_gt_flush(struct sgi_gt *g)
+{
+	struct vfb_data *fb = g->fb;
+
+	if (g->dx1 < 0)
+		return;
+	if (fb->update_x1 == -1 || fb->update_x1 > g->dx0)
+		fb->update_x1 = g->dx0;
+	if (fb->update_x2 == -1 || fb->update_x2 < g->dx1)
+		fb->update_x2 = g->dx1;
+	if (fb->update_y1 == -1 || fb->update_y1 > g->dy0)
+		fb->update_y1 = g->dy0;
+	if (fb->update_y2 == -1 || fb->update_y2 < g->dy1)
+		fb->update_y2 = g->dy1;
+	g->dx0 = g->dy0 = GT_XSIZE;
+	g->dx1 = g->dy1 = -1;
+}

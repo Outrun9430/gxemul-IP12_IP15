@@ -166,6 +166,7 @@
 #define	GMOP_GMARG4		0x36
 #define	GMOP_GMCMD		0x37
 #define	GMCMD_READBACK		0x03	/*  GL readback: answer in the cx buffer  */
+#define	GMFN_MAPCOLOR		0x23	/*  its argument 0: mapcolor  */
 #define	GMCMD_PIXDMA_W		0x60	/*  pixel DMA (kernel gt_pixel_dma)  */
 #define	GMCMD_PIXDMA_R		0x61
 #define	GMMSG_DMADONE		63	/*  data: status (>= 0), bytes moved  */
@@ -241,6 +242,8 @@ struct sgi_gm_data {
 	int		tok_n;
 	uint16_t	gmarg[GM_GMARGMAX];
 	int		gmarg_n;
+
+	struct sgi_gt	*gt;		/*  the drawing (dev_sgi_gt.c)  */
 
 	/*  Messages waiting for the host to take the one before:  */
 	struct gm_msg {
@@ -726,6 +729,13 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 
 	switch (code) {
 	case GMCMD_READBACK:
+		/*  A GM function: the first argument says which.  */
+		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_MAPCOLOR) {
+			if (d->gt != NULL)
+				dev_sgi_gt_mapcolor(d->gt, d->gmarg[1],
+				    (d->gmarg[2] << 16) | d->gmarg[3]);
+			break;
+		}
 		gm_readback(d, d->gmarg_n > 0? d->gmarg[0] : 0);
 		break;
 	case GMCMD_PIXDMA_W:
@@ -751,14 +761,22 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 {
 	int i;
 
-	debugmsg(d->subsys, "token", VERBOSITY_DEBUG, "0x%03x/%x: %08x%s",
-	    op, fmt, w[n - 1], n > 1? " ..." : "");
+	debugmsg(d->subsys, "token", VERBOSITY_DEBUG, "%03x/%x %08x %08x %08x "
+	    "%08x (%i)", op, fmt, w[0], n > 1? w[1] : 0, n > 2? w[2] : 0,
+	    n > 3? w[3] : 0, n);
 
 	if (op >= GMOP_GMARG1 && op <= GMOP_GMARG4) {
-		for (i = 0; i < n && d->gmarg_n < GM_GMARGMAX; i++)
+		/*  Format 0xc (type 3) is a 32-bit word: two halfwords.  */
+		for (i = 0; i < n && d->gmarg_n < GM_GMARGMAX - 1; i++) {
+			if ((fmt >> 2) == 3)
+				d->gmarg[d->gmarg_n++] = w[i] >> 16;
 			d->gmarg[d->gmarg_n++] = w[i];
+		}
 		return;
 	}
+
+	if (d->gt != NULL)
+		dev_sgi_gt_token(d->gt, op, fmt, w, n);
 
 	switch (op) {
 	case GMOP_GMCMD:
@@ -801,10 +819,7 @@ int dev_sgi_gm_dram(struct sgi_gm_data *d, uint32_t offset, uint8_t *data,
 
 	if (writeflag == MEM_WRITE) {
 		memcpy(d->dram + ofs, data, len);
-		if (len == 4)
-			debugmsg(d->subsys, "dram", VERBOSITY_DEBUG,
-			    "write +0x%05x: 0x%08x", ofs, dram_rd32(d, ofs));
-		else
+		if (len != 4)
 			debugmsg(d->subsys, "dram", VERBOSITY_DEBUG,
 			    "write +0x%05x: %i bytes", ofs, (int) len);
 		if (len == 4)
@@ -997,6 +1012,8 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 	if (d->running)
 		gm_msg_deliver(d);
 	tx_refresh(d);
+	if (d->gt != NULL)
+		dev_sgi_gt_flush(d->gt);
 }
 
 /*
@@ -1091,6 +1108,7 @@ struct sgi_gm_data *dev_sgi_gm_init(struct machine *machine,
 
 	d->fb = dev_fb_init(machine, mem, GM_FAKE_FB_ADDRESS, VFB_GENERIC,
 	    GM_XSIZE, GM_YSIZE, GM_XSIZE, GM_YSIZE, 24, "SGI GT");
+	d->gt = dev_sgi_gt_init(d->fb);
 
 	return d;
 }
