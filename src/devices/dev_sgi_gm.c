@@ -144,6 +144,8 @@
 #define	GM_DRAM_SIZE		0x100000
 #define	GMDRAM_CX		0x3120
 #define	GMSTAT_CXBUF		88	/*  16 context buffers (physical)  */
+#define	GMSTAT_CURX		4	/*  the cursor's position (the kernel)  */
+#define	GMSTAT_CURY		8
 
 /*
  *  The pipe.  The 0x17300000 window (mapped into GL processes at user
@@ -161,13 +163,15 @@
  *  (gt_* in IRIX, and libgl's readbacks).
  */
 #define	GM_TOKMAX		4
-#define	GM_GMARGMAX		256
+#define	GM_GMARGMAX		2048
 #define	GMOP_GMARG1		0x33
 #define	GMOP_GMARG4		0x36
 #define	GMOP_GMCMD		0x37
 #define	GMCMD_READBACK		0x03	/*  GL readback: answer in the cx buffer  */
 #define	GMFN_MAPCOLOR		0x23	/*  its argument 0: mapcolor  */
 #define	GMFN_LOADWID		0x49	/*  gl_gmloadwid  */
+#define	GMFN_CURSORCOLOR	0x19	/*  gl_cursormapcolor  */
+#define	GMFN_LOADCURSOR		0x27	/*  gl_loadcursor: 0x400, glyph  */
 #define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
 #define	GMCMD_BITMAP		0x65	/*  a character's bitmap (charstr)  */
 #define	GMCMD_CHARMAP		0x13	/*  the same, from a font (outcharmap)  */
@@ -736,6 +740,18 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	switch (code) {
 	case GMCMD_READBACK:
 		/*  A GM function: the first argument says which.  */
+		if (d->gmarg_n >= 2 + 512 && d->gmarg[0] == GMFN_LOADCURSOR) {
+			if (d->gt != NULL)
+				dev_sgi_gt_loadcursor(d->gt, d->gmarg + 2,
+				    d->gmarg_n - 2);
+			break;
+		}
+		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_CURSORCOLOR) {
+			if (d->gt != NULL)
+				dev_sgi_gt_cursorcolor(d->gt, d->gmarg[1],
+				    (d->gmarg[2] << 16) | d->gmarg[3]);
+			break;
+		}
 		if (d->gmarg_n >= 2 && d->gmarg[0] == GMFN_LOADWID) {
 			if (d->gt != NULL)
 				dev_sgi_gt_loadwid(d->gt, d->gmarg[1]);
@@ -1042,7 +1058,10 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		gm_msg_deliver(d);
 	tx_refresh(d);
 	if (d->gt != NULL)
-		dev_sgi_gt_flush(d->gt);
+		dev_sgi_gt_flush(d->gt, d->gfx_on,
+		    (int32_t) gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURX),
+		    GM_YSIZE - 1 - (int32_t) gm_rd32(d, GMCOMM_ADDR +
+		    GMCOMM_ALIVE + GMSTAT_CURY));
 }
 
 /*

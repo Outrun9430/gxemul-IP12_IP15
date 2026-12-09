@@ -85,13 +85,24 @@ struct gt_cx {
 	int		wid;		/*  draws where the WID is this; -1: all  */
 };
 
+#define	GT_CURSOR	64
+
 struct sgi_gt {
 	struct vfb_data	*fb;
+	uint8_t		img[GT_YSIZE][GT_XSIZE][3];	/*  the planes' colours  */
+
+	/*  The cursor: 64 x 64, two planes, rows from the top; colour 0
+	    is transparent.  Its hot spot is pixel (32, 32).  */
+	uint8_t		cur[GT_CURSOR][GT_CURSOR];
+	uint8_t		curmap[4][3];
+	int		cur_loaded, cur_x, cur_y;	/*  screen, from the top  */
+	int		cur_drawn, cur_dx, cur_dy;	/*  where it is in fb  */
 	int		cx;
 	struct gt_cx	c[GT_NCX];
 	uint8_t		cmap[GT_CMAPSIZE][3];
 	uint8_t		wid[GT_YSIZE][GT_XSIZE];	/*  window IDs  */
 	int		dx0, dy0, dx1, dy1;	/*  dirty, fb coordinates  */
+	int		shown;		/*  the image is on the screen  */
 };
 
 
@@ -169,7 +180,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		return;
 	}
 
-	p = g->fb->framebuffer + (fy * GT_XSIZE + x0) * 3;
+	p = g->img[fy][x0];
 	for (x = x0; x <= x1; x++, p += 3) {
 		if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 			continue;
@@ -431,21 +442,131 @@ void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr)
 	e[0] = abgr; e[1] = abgr >> 8; e[2] = abgr >> 16;
 }
 
-/*  Tells the framebuffer what changed since the last call.  */
-void dev_sgi_gt_flush(struct sgi_gt *g)
+/*  Marks fb's area x0..x1, y0..y1 (from the top, inclusive) changed.  */
+static void gt_fb_update(struct vfb_data *fb, int x0, int y0, int x1, int y1)
 {
-	struct vfb_data *fb = g->fb;
+	if (fb->update_x1 == -1 || fb->update_x1 > x0)
+		fb->update_x1 = x0;
+	if (fb->update_x2 == -1 || fb->update_x2 < x1)
+		fb->update_x2 = x1;
+	if (fb->update_y1 == -1 || fb->update_y1 > y0)
+		fb->update_y1 = y0;
+	if (fb->update_y2 == -1 || fb->update_y2 < y1)
+		fb->update_y2 = y1;
+}
 
-	if (g->dx1 < 0)
+/*  Copies the image to the framebuffer, x0..x1, y0..y1 (from the top).  */
+static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
+{
+	int y;
+
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 >= GT_XSIZE) x1 = GT_XSIZE - 1;
+	if (y1 >= GT_YSIZE) y1 = GT_YSIZE - 1;
+	if (x0 > x1 || y0 > y1)
 		return;
-	if (fb->update_x1 == -1 || fb->update_x1 > g->dx0)
-		fb->update_x1 = g->dx0;
-	if (fb->update_x2 == -1 || fb->update_x2 < g->dx1)
-		fb->update_x2 = g->dx1;
-	if (fb->update_y1 == -1 || fb->update_y1 > g->dy0)
-		fb->update_y1 = g->dy0;
-	if (fb->update_y2 == -1 || fb->update_y2 < g->dy1)
-		fb->update_y2 = g->dy1;
+	for (y = y0; y <= y1; y++)
+		memcpy(g->fb->framebuffer + (y * GT_XSIZE + x0) * 3,
+		    g->img[y][x0], (x1 - x0 + 1) * 3);
+	gt_fb_update(g->fb, x0, y0, x1, y1);
+}
+
+static void gt_draw_cursor(struct sgi_gt *g)
+{
+	int x0 = g->cur_x - GT_CURSOR / 2, y0 = g->cur_y - GT_CURSOR / 2;
+	int x, y;
+
+	for (y = 0; y < GT_CURSOR; y++) {
+		int fy = y0 + y;
+		if (fy < 0 || fy >= GT_YSIZE)
+			continue;
+		for (x = 0; x < GT_CURSOR; x++) {
+			int fx = x0 + x, v = g->cur[y][x];
+			unsigned char *p;
+			if (v == 0 || fx < 0 || fx >= GT_XSIZE)
+				continue;
+			p = g->fb->framebuffer + (fy * GT_XSIZE + fx) * 3;
+			p[0] = g->curmap[v][0];
+			p[1] = g->curmap[v][1];
+			p[2] = g->curmap[v][2];
+		}
+	}
+	g->cur_drawn = 1;
+	g->cur_dx = x0; g->cur_dy = y0;
+	gt_fb_update(g->fb, x0 < 0? 0 : x0, y0 < 0? 0 : y0,
+	    x0 + GT_CURSOR - 1 >= GT_XSIZE? GT_XSIZE - 1 : x0 + GT_CURSOR - 1,
+	    y0 + GT_CURSOR - 1 >= GT_YSIZE? GT_YSIZE - 1 : y0 + GT_CURSOR - 1);
+}
+
+/*
+ *  Shows what changed: the image where it was drawn, and the cursor at
+ *  (x, y), screen coordinates from the top.  The textport (dev_sgi_gm.c)
+ *  owns the framebuffer while show is 0; becoming 1 shows all of it.
+ */
+void dev_sgi_gt_flush(struct sgi_gt *g, int show, int x, int y)
+{
+	int moved;
+
+	if (!show) {
+		g->shown = 0;
+		g->cur_drawn = 0;
+		return;
+	}
+	if (!g->shown) {
+		g->shown = 1;
+		g->dx0 = g->dy0 = 0;
+		g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+	}
+
+	if (x < 0) x = 0;
+	if (x >= GT_XSIZE) x = GT_XSIZE - 1;
+	if (y < 0) y = 0;
+	if (y >= GT_YSIZE) y = GT_YSIZE - 1;
+	moved = x != g->cur_x || y != g->cur_y;
+
+	if (g->dx1 < 0 && !moved && (g->cur_drawn || !g->cur_loaded))
+		return;
+
+	/*  Take the cursor away, show the changes, then the cursor.  */
+	if (g->cur_drawn)
+		gt_copy(g, g->cur_dx, g->cur_dy, g->cur_dx + GT_CURSOR - 1,
+		    g->cur_dy + GT_CURSOR - 1);
+	g->cur_drawn = 0;
+	if (g->dx1 >= 0)
+		gt_copy(g, g->dx0, g->dy0, g->dx1, g->dy1);
 	g->dx0 = g->dy0 = GT_XSIZE;
 	g->dx1 = g->dy1 = -1;
+
+	g->cur_x = x; g->cur_y = y;
+	if (g->cur_loaded)
+		gt_draw_cursor(g);
+}
+
+/*  A cursor's glyph (GM function 0x27): 64 rows of 4 words, two planes.  */
+void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n)
+{
+	int x, y;
+
+	if (n < 512)
+		return;
+	for (y = 0; y < GT_CURSOR; y++)
+		for (x = 0; x < GT_CURSOR; x++) {
+			int w = y * 4 + x / 16, b = 0x8000 >> (x % 16);
+			g->cur[y][x] = ((a[w] & b)? 1 : 0) |
+			    ((a[256 + w] & b)? 2 : 0);
+		}
+	g->cur_loaded = 1;
+	g->cur_drawn = 0;
+	if (g->shown)
+		gt_copy(g, g->cur_dx, g->cur_dy, g->cur_dx + GT_CURSOR - 1,
+		    g->cur_dy + GT_CURSOR - 1);
+}
+
+/*  cursormapcolor() (GM function 0x19).  */
+void dev_sgi_gt_cursorcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr)
+{
+	uint8_t *e = g->curmap[index & 3];
+
+	e[0] = abgr; e[1] = abgr >> 8; e[2] = abgr >> 16;
 }
