@@ -65,17 +65,25 @@
 #define	GT_MAXPOLY	256
 #define	GT_CMAPSIZE	4096
 
-enum { V_MOVE, V_DRAW, V_POLY, V_CMOV };
+enum { V_MOVE, V_DRAW, V_POLY, V_CMOV, V_OUTLINE };
+
+#define	GT_MSTACK	32
 
 struct gt_cx {
 	float		m[4][4];
+	float		r[4][4];	/*  rows of a matrix to multiply by  */
+	float		stack[GT_MSTACK][4][4];
+	int		sp;
 	float		vp[4];		/*  x half, x centre, y half, y centre  */
 	uint8_t		rgb[3];
 	uint8_t		mask[3];
 	int		mode;
 	float		lx, ly;		/*  the last vertex, on the screen  */
 	int		npoly;
-	float		px[GT_MAXPOLY], py[GT_MAXPOLY];
+	float		px[GT_MAXPOLY], py[GT_MAXPOLY];	/*  on the screen  */
+	float		hx[GT_MAXPOLY], hy[GT_MAXPOLY], hw[GT_MAXPOLY];
+	int		nh;		/*  vertices, homogeneous (before clipping)  */
+	float		lhx, lhy, lhw;	/*  the last vertex, homogeneous  */
 	float		cmovx, cmovy;
 	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
 	uint32_t	ci;		/*  colour index  */
@@ -279,52 +287,147 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 /*  Tokens  */
 
 
+#define	GT_WMIN		1e-5
+
+/*  Homogeneous x, y, w to the screen.  */
+static void gt_project(struct gt_cx *c, float x, float y, float w,
+	float *sx, float *sy)
+{
+	*sx = c->vp[1] + x / w * c->vp[0];
+	*sy = c->vp[3] + y / w * c->vp[2];
+}
+
+/*  Clips the polygon's vertices to w >= GT_WMIN (in front of the eye)
+    and puts them on the screen, in px, py and npoly.  */
+static void gt_poly_project(struct gt_cx *c)
+{
+	int i, j, n = 0;
+
+	for (i = 0; i < c->nh; i++) {
+		j = (i + 1) % c->nh;
+		if (c->hw[i] >= GT_WMIN && n < GT_MAXPOLY) {
+			gt_project(c, c->hx[i], c->hy[i], c->hw[i],
+			    &c->px[n], &c->py[n]);
+			n ++;
+		}
+		if ((c->hw[i] >= GT_WMIN) != (c->hw[j] >= GT_WMIN) &&
+		    n < GT_MAXPOLY) {
+			float t = (GT_WMIN - c->hw[i]) / (c->hw[j] - c->hw[i]);
+			gt_project(c, c->hx[i] + t * (c->hx[j] - c->hx[i]),
+			    c->hy[i] + t * (c->hy[j] - c->hy[i]), GT_WMIN,
+			    &c->px[n], &c->py[n]);
+			n ++;
+		}
+	}
+	c->npoly = n;
+}
+
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	float z, float w)
 {
-	float tx, ty, tw;
+	float tx, ty, tw, ax, ay, bx, by;
 
-	(void) z;
 	tx = x * c->m[0][0] + y * c->m[1][0] + z * c->m[2][0] + w * c->m[3][0];
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
 	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
-	if (tw != 0.0 && tw != 1.0) {
-		tx /= tw; ty /= tw;
-	}
-	tx = c->vp[1] + tx * c->vp[0];
-	ty = c->vp[3] + ty * c->vp[2];
 
 	switch (c->mode) {
 	case V_DRAW:
-		gt_line(g, c, c->lx, c->ly, tx, ty);
+		/*  The part of the line in front of the eye.  */
+		ax = c->lhx; ay = c->lhy; bx = tx; by = ty;
+		if (c->lhw >= GT_WMIN || tw >= GT_WMIN) {
+			float aw = c->lhw, bw = tw;
+			if (aw < GT_WMIN) {
+				float t = (GT_WMIN - aw) / (bw - aw);
+				ax += t * (bx - ax); ay += t * (by - ay);
+				aw = GT_WMIN;
+			} else if (bw < GT_WMIN) {
+				float t = (GT_WMIN - bw) / (aw - bw);
+				bx += t * (ax - bx); by += t * (ay - by);
+				bw = GT_WMIN;
+			}
+			gt_project(c, ax, ay, aw, &ax, &ay);
+			gt_project(c, bx, by, bw, &bx, &by);
+			gt_line(g, c, ax, ay, bx, by);
+		}
 		c->mode = V_MOVE;
 		break;
 	case V_POLY:
-		if (c->npoly < GT_MAXPOLY) {
-			c->px[c->npoly] = tx;
-			c->py[c->npoly] = ty;
-			c->npoly ++;
+	case V_OUTLINE:
+		if (c->nh < GT_MAXPOLY) {
+			c->hx[c->nh] = tx; c->hy[c->nh] = ty;
+			c->hw[c->nh] = tw;
+			c->nh ++;
 		}
 		break;
 	case V_CMOV:
-		c->cmovx = tx; c->cmovy = ty;
+		if (tw >= GT_WMIN)
+			gt_project(c, tx, ty, tw, &c->cmovx, &c->cmovy);
 		c->mode = V_MOVE;
-		return;
+		break;
 	}
-	c->lx = tx; c->ly = ty;
+	c->lhx = tx; c->lhy = ty; c->lhw = tw;
+	if (tw >= GT_WMIN)
+		gt_project(c, tx, ty, tw, &c->lx, &c->ly);
 }
 
+#define	NUM(i)	((intmask & (1 << (i)))? (float) (int32_t) w[i] : f32(w[i]))
+
 void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
-	const uint32_t *w, int n)
+	const uint32_t *w, int n, int intmask)
 {
 	struct gt_cx *c = &g->c[g->cx];
-	int i;
+	float t[4][4];
+	int i, j, k;
 
 	switch (op) {
-	case 0x01: case 0x02: case 0x03: case 0x04:
-		if (fmt == 3 && n == 4)
+	case 0x01: case 0x02: case 0x03: case 0x04:	/*  loadmatrix  */
+		if (n == 4)
 			for (i = 0; i < 4; i++)
-				c->m[op - 1][i] = f32(w[i]);
+				c->m[op - 1][i] = NUM(i);
+		break;
+	case 0x05: case 0x06: case 0x07: case 0x08:	/*  multmatrix  */
+		if (n != 4)
+			break;
+		for (i = 0; i < 4; i++)
+			c->r[op - 5][i] = NUM(i);
+		if (op != 0x08)
+			break;
+		/*  Row vectors: the new matrix applies first.  */
+		for (i = 0; i < 4; i++)
+			for (j = 0; j < 4; j++) {
+				t[i][j] = 0.0;
+				for (k = 0; k < 4; k++)
+					t[i][j] += c->r[i][k] * c->m[k][j];
+			}
+		memcpy(c->m, t, sizeof(t));
+		break;
+	case 0x11:					/*  pushmatrix  */
+		if (c->sp < GT_MSTACK)
+			memcpy(c->stack[c->sp++], c->m, sizeof(c->m));
+		break;
+	case 0x12:					/*  popmatrix  */
+		if (c->sp > 0)
+			memcpy(c->m, c->stack[--c->sp], sizeof(c->m));
+		break;
+	case 0x15:		/*  a vertex of poly() and polf(), 3D  */
+		if (n >= 2)
+			gt_vertex(g, c, NUM(0), NUM(1), n > 2? NUM(2) : 0.0,
+			    n > 3? NUM(3) : 1.0);
+		break;
+	case 0x1a:		/*  poly(): an outline  */
+		c->mode = V_OUTLINE;
+		c->nh = 0;
+		break;
+	case 0x1d:
+		if (c->mode == V_OUTLINE)
+			gt_poly_project(c);
+		if (c->mode == V_OUTLINE && c->npoly > 1)
+			for (i = 0, j = c->npoly - 1; i < c->npoly; j = i++)
+				gt_line(g, c, c->px[j], c->py[j], c->px[i],
+				    c->py[i]);
+		c->mode = V_MOVE;
+		c->npoly = 0;
 		break;
 	case 0x2d:
 		if (fmt == 3 && n == 4)
@@ -332,23 +435,9 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 				c->vp[i] = f32(w[i]);
 		break;
 	case 0x14:
-		switch (fmt) {
-		case 1: if (n == 2) gt_vertex(g, c, f32(w[0]), f32(w[1]),
-			    0.0, 1.0);
-			break;
-		case 2: if (n == 3) gt_vertex(g, c, f32(w[0]), f32(w[1]),
-			    f32(w[2]), 1.0);
-			break;
-		case 3: if (n == 4) gt_vertex(g, c, f32(w[0]), f32(w[1]),
-			    f32(w[2]), f32(w[3]));
-			break;
-		case 9: if (n == 2) gt_vertex(g, c, (int32_t) w[0],
-			    (int32_t) w[1], 0.0, 1.0);
-			break;
-		case 10: if (n == 3) gt_vertex(g, c, (int32_t) w[0],
-			    (int32_t) w[1], (int32_t) w[2], 1.0);
-			break;
-		}
+		if (n >= 2)
+			gt_vertex(g, c, NUM(0), NUM(1), n > 2? NUM(2) : 0.0,
+			    n > 3? NUM(3) : 1.0);
 		break;
 	case 0x42:
 		c->mode = V_MOVE;
@@ -361,11 +450,13 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		break;
 	case 0x19:
 		c->mode = V_POLY;
-		c->npoly = 0;
+		c->nh = 0;
 		break;
 	case 0x4c:
-		if (c->mode == V_POLY)
+		if (c->mode == V_POLY) {
+			gt_poly_project(c);
 			gt_fill(g, c);
+		}
 		c->mode = V_MOVE;
 		c->npoly = 0;
 		break;
@@ -397,6 +488,19 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
  *  The screen mask (the GM's command 0xf; y comes with 0x400 added),
  *  for the current context.
  */
+/*  The current context's matrix, as getmatrix() reads it.  */
+void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		union { uint32_t u; float f; } x;
+		x.f = c->m[i / 4][i % 4];
+		m[i] = x.u;
+	}
+}
+
 /*  A fill pattern (GM command 0xc): 16 rows, or none to stop.  */
 void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n)
 {

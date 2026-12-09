@@ -251,6 +251,7 @@ struct sgi_gm_data {
 	    stream (halfwords, see gm_pipe()):  */
 	uint32_t	tok[GM_TOKMAX];
 	int		tok_n;
+	int		tok_int;	/*  bit i: word i went to an int slot  */
 	uint16_t	gmarg[GM_GMARGMAX];
 	int		gmarg_n;
 
@@ -692,6 +693,14 @@ static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 	    what, buf);
 	gm_wr32(d, buf + 8, 0);
 	gm_wr32(d, buf + 12, 0);
+	if (what == 0x10 && d->gt != NULL) {
+		/*  getmatrix: 16 floats, row by row.  */
+		uint32_t m[16];
+		int i;
+		dev_sgi_gt_getmatrix(d->gt, m);
+		for (i = 0; i < 16; i++)
+			gm_wr32(d, buf + 8 + 4 * i, m[i]);
+	}
 	gm_wr32(d, buf, 1);
 }
 
@@ -830,7 +839,7 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 	}
 
 	if (d->gt != NULL) {
-		dev_sgi_gt_token(d->gt, op, fmt, w, n);
+		dev_sgi_gt_token(d->gt, op, fmt, w, n, d->tok_int);
 		d->gfx_on = 1;
 	}
 
@@ -851,11 +860,18 @@ static void gm_pipe(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
 {
 	uint32_t op = ofs >> 6, fmt = (ofs >> 2) & 15;
 
-	if (d->tok_n < GM_TOKMAX)
+	/*  A token's leading words go to float slots (+0x00..) or integer
+	    slots (+0x20..), one by one; its last word is an integer if
+	    the format's type is 2.  */
+	if (d->tok_n < GM_TOKMAX) {
+		if (op != 0? (fmt >> 2) == 2 : (ofs & 0x20) != 0)
+			d->tok_int |= 1 << d->tok_n;
 		d->tok[d->tok_n++] = v;
+	}
 	if (op != 0) {
 		gm_token(d, op, fmt, d->tok, d->tok_n);
 		d->tok_n = 0;
+		d->tok_int = 0;
 	}
 }
 

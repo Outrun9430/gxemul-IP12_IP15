@@ -635,10 +635,11 @@ int dev_sgi_gm_dram(struct sgi_gm_data *d, uint32_t offset, uint8_t *data,
 struct sgi_gt;
 struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb);
 void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
-	const uint32_t *w, int n);
+	const uint32_t *w, int n, int intmask);
 void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_flush(struct sgi_gt *g, int show, int x, int y);
 void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n);
+void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m);
 void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n);
 void dev_sgi_gt_auxcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_cursorcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
