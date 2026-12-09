@@ -167,6 +167,8 @@
 #define	GMOP_GMCMD		0x37
 #define	GMCMD_READBACK		0x03	/*  GL readback: answer in the cx buffer  */
 #define	GMFN_MAPCOLOR		0x23	/*  its argument 0: mapcolor  */
+#define	GMCMD_BITMAP		0x65	/*  a character's bitmap (charstr)  */
+#define	GMCMD_SCRMASK		0x0f	/*  x0 x1 y0 y1, y + 0x400  */
 #define	GMCMD_PIXDMA_W		0x60	/*  pixel DMA (kernel gt_pixel_dma)  */
 #define	GMCMD_PIXDMA_R		0x61
 #define	GMMSG_DMADONE		63	/*  data: status (>= 0), bytes moved  */
@@ -737,6 +739,15 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 			break;
 		}
 		gm_readback(d, d->gmarg_n > 0? d->gmarg[0] : 0);
+		break;
+	case GMCMD_BITMAP:
+		if (d->gt != NULL)
+			dev_sgi_gt_bitmap(d->gt, d->gmarg, d->gmarg_n);
+		break;
+	case GMCMD_SCRMASK:
+		if (d->gmarg_n >= 4 && d->gt != NULL)
+			dev_sgi_gt_scrmask(d->gt, d->gmarg[0], d->gmarg[1],
+			    d->gmarg[2], d->gmarg[3]);
 		break;
 	case GMCMD_PIXDMA_W:
 	case GMCMD_PIXDMA_R:

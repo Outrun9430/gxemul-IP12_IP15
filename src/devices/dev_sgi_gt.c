@@ -77,6 +77,7 @@ struct gt_cx {
 	int		npoly;
 	float		px[GT_MAXPOLY], py[GT_MAXPOLY];
 	float		cmovx, cmovy;
+	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
 };
 
 struct sgi_gt {
@@ -105,6 +106,8 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->vp[0] = GT_XSIZE / 2.0; c->vp[1] = GT_XSIZE / 2.0;
 	c->vp[2] = GT_YSIZE / 2.0; c->vp[3] = GT_YSIZE / 2.0;
 	c->mask[0] = c->mask[1] = c->mask[2] = 0xff;
+	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
+	c->my0 = 0; c->my1 = GT_YSIZE - 1;
 }
 
 struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb)
@@ -141,10 +144,10 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	unsigned char *p;
 	int x, fy, i;
 
-	if (y < 0 || y >= GT_YSIZE)
+	if (y < c->my0 || y > c->my1)
 		return;
-	if (x0 < 0) x0 = 0;
-	if (x1 >= GT_XSIZE) x1 = GT_XSIZE - 1;
+	if (x0 < c->mx0) x0 = c->mx0;
+	if (x1 > c->mx1) x1 = c->mx1;
 	if (x0 > x1)
 		return;
 
@@ -331,6 +334,55 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			g->cx = w[0];
 		break;
 	}
+}
+
+/*
+ *  The screen mask (the GM's command 0xf; y comes with 0x400 added),
+ *  for the current context.
+ */
+void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	y0 -= 0x400; y1 -= 0x400;
+	c->mx0 = x0 < 0? 0 : x0;
+	c->mx1 = x1 >= GT_XSIZE? GT_XSIZE - 1 : x1;
+	c->my0 = y0 < 0? 0 : y0;
+	c->my1 = y1 >= GT_YSIZE? GT_YSIZE - 1 : y1;
+}
+
+/*
+ *  A bitmap at the character position (the GM's command 0x65, from
+ *  charstr() and the like): its x and y offset from the position, the
+ *  height, the number of 16-bit words in a row, how far it moves the
+ *  position in x and y, then the rows from the bottom one, the leftmost
+ *  pixel in the top bit.  (Offsets and moves are signed.)
+ */
+void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int h, wpr, row, word, bit, x0, y0;
+
+	if (n < 6)
+		return;
+	h = a[2]; wpr = a[3];
+	if (wpr <= 0 || 6 + h * wpr > n)
+		return;
+	x0 = (int) (c->cmovx + 0.5) + (int16_t) a[0];
+	y0 = (int) (c->cmovy + 0.5) + (int16_t) a[1];
+	for (row = 0; row < h; row++) {
+		int y = y0 + row;
+		for (word = 0; word < wpr; word++) {
+			uint16_t bits = a[6 + row * wpr + word];
+			for (bit = 0; bit < 16; bit++)
+				if (bits & (0x8000 >> bit)) {
+					int x = x0 + word * 16 + bit;
+					gt_span(g, c, x, x, y);
+				}
+		}
+	}
+	c->cmovx += (int16_t) a[4];
+	c->cmovy += (int16_t) a[5];
 }
 
 /*  mapcolor(), from the GM command that carries it.  */
