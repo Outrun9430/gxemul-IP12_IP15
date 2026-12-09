@@ -34,8 +34,8 @@
  *
  *	0x01-0x04  (4 floats)  the rows of the current matrix (a vertex
  *		   is a row vector: v' = v M)
- *	0x2d	   (4 floats)  viewport: x centre, x half size, y centre,
- *		   y half size, in screen pixels
+ *	0x2d	   (4 floats)  viewport: x half size, x centre, y half
+ *		   size, y centre, in screen pixels
  *	0x14	   a vertex: 2 or 3 integers (format 9, 10), 2, 3 or 4
  *		   floats (format 1, 2, 3)
  *	0x42	   the next vertex moves (move2i, and before draw2i)
@@ -69,7 +69,7 @@ enum { V_MOVE, V_DRAW, V_POLY, V_CMOV };
 
 struct gt_cx {
 	float		m[4][4];
-	float		vp[4];		/*  x centre, x half, y centre, y half  */
+	float		vp[4];		/*  x half, x centre, y half, y centre  */
 	uint8_t		rgb[3];
 	uint8_t		mask[3];
 	int		mode;
@@ -78,6 +78,11 @@ struct gt_cx {
 	float		px[GT_MAXPOLY], py[GT_MAXPOLY];
 	float		cmovx, cmovy;
 	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
+	uint32_t	ci;		/*  colour index  */
+	uint32_t	reg_a;		/*  raster register 0xa: bits 0-3, the
+					    buffers written (front, back, z)  */
+	uint32_t	reg_f;		/*  register 0xf: 0x180, the WID planes  */
+	int		wid;		/*  draws where the WID is this; -1: all  */
 };
 
 struct sgi_gt {
@@ -85,6 +90,7 @@ struct sgi_gt {
 	int		cx;
 	struct gt_cx	c[GT_NCX];
 	uint8_t		cmap[GT_CMAPSIZE][3];
+	uint8_t		wid[GT_YSIZE][GT_XSIZE];	/*  window IDs  */
 	int		dx0, dy0, dx1, dy1;	/*  dirty, fb coordinates  */
 };
 
@@ -106,6 +112,8 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->vp[0] = GT_XSIZE / 2.0; c->vp[1] = GT_XSIZE / 2.0;
 	c->vp[2] = GT_YSIZE / 2.0; c->vp[3] = GT_YSIZE / 2.0;
 	c->mask[0] = c->mask[1] = c->mask[2] = 0xff;
+	c->reg_a = 0x841;
+	c->wid = -1;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
 	c->my0 = 0; c->my1 = GT_YSIZE - 1;
 }
@@ -152,10 +160,22 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		return;
 
 	fy = GT_YSIZE - 1 - y;
+
+	/*  Not to the colour planes: the window ID planes, or nothing.  */
+	if ((c->reg_a & 0xf) == 0) {
+		if ((c->reg_f & 0x180) == 0x180)
+			for (x = x0; x <= x1; x++)
+				g->wid[fy][x] = c->ci;
+		return;
+	}
+
 	p = g->fb->framebuffer + (fy * GT_XSIZE + x0) * 3;
-	for (x = x0; x <= x1; x++, p += 3)
+	for (x = x0; x <= x1; x++, p += 3) {
+		if (c->wid >= 0 && g->wid[fy][x] != c->wid)
+			continue;
 		for (i = 0; i < 3; i++)
 			p[i] = (p[i] & ~c->mask[i]) | (c->rgb[i] & c->mask[i]);
+	}
 	gt_dirty(g, x0, fy, x1, fy);
 }
 
@@ -235,8 +255,8 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	if (tw != 0.0 && tw != 1.0) {
 		tx /= tw; ty /= tw;
 	}
-	tx = c->vp[0] + tx * c->vp[1];
-	ty = c->vp[2] + ty * c->vp[3];
+	tx = c->vp[1] + tx * c->vp[0];
+	ty = c->vp[3] + ty * c->vp[2];
 
 	switch (c->mode) {
 	case V_DRAW:
@@ -315,6 +335,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		break;
 	case 0x1f:
 		if (n == 1) {
+			c->ci = w[0];
 			const uint8_t *e = g->cmap[w[0] % GT_CMAPSIZE];
 			c->rgb[0] = e[0]; c->rgb[1] = e[1]; c->rgb[2] = e[2];
 		}
@@ -383,6 +404,23 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 	}
 	c->cmovx += (int16_t) a[4];
 	c->cmovy += (int16_t) a[5];
+}
+
+/*  A raster register (the GM's command 0x16).  */
+void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	switch (reg) {
+	case 0xa: c->reg_a = value; break;
+	case 0xf: c->reg_f = value; break;
+	}
+}
+
+/*  gmloadwid(): the current context draws only where the WID is wid.  */
+void dev_sgi_gt_loadwid(struct sgi_gt *g, int wid)
+{
+	g->c[g->cx].wid = wid;
 }
 
 /*  mapcolor(), from the GM command that carries it.  */

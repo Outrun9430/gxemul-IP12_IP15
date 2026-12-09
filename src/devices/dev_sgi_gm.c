@@ -167,7 +167,10 @@
 #define	GMOP_GMCMD		0x37
 #define	GMCMD_READBACK		0x03	/*  GL readback: answer in the cx buffer  */
 #define	GMFN_MAPCOLOR		0x23	/*  its argument 0: mapcolor  */
+#define	GMFN_LOADWID		0x49	/*  gl_gmloadwid  */
+#define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
 #define	GMCMD_BITMAP		0x65	/*  a character's bitmap (charstr)  */
+#define	GMCMD_CHARMAP		0x13	/*  the same, from a font (outcharmap)  */
 #define	GMCMD_SCRMASK		0x0f	/*  x0 x1 y0 y1, y + 0x400  */
 #define	GMCMD_PIXDMA_W		0x60	/*  pixel DMA (kernel gt_pixel_dma)  */
 #define	GMCMD_PIXDMA_R		0x61
@@ -246,6 +249,7 @@ struct sgi_gm_data {
 	int		gmarg_n;
 
 	struct sgi_gt	*gt;		/*  the drawing (dev_sgi_gt.c)  */
+	int		gfx_on;		/*  the GL owns the screen: no textport  */
 
 	/*  Messages waiting for the host to take the one before:  */
 	struct gm_msg {
@@ -353,7 +357,7 @@ static void tx_refresh(struct sgi_gm_data *d)
 {
 	int row, col, y0, y1;
 
-	if (!d->tx_on || d->fb == NULL)
+	if (!d->tx_on || d->fb == NULL || d->gfx_on)
 		return;
 
 	if (d->cursor_drawn_y >= 0 && (d->cursor_drawn_x != d->cx ||
@@ -732,6 +736,11 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	switch (code) {
 	case GMCMD_READBACK:
 		/*  A GM function: the first argument says which.  */
+		if (d->gmarg_n >= 2 && d->gmarg[0] == GMFN_LOADWID) {
+			if (d->gt != NULL)
+				dev_sgi_gt_loadwid(d->gt, d->gmarg[1]);
+			break;
+		}
 		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_MAPCOLOR) {
 			if (d->gt != NULL)
 				dev_sgi_gt_mapcolor(d->gt, d->gmarg[1],
@@ -740,7 +749,13 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 		}
 		gm_readback(d, d->gmarg_n > 0? d->gmarg[0] : 0);
 		break;
+	case GMCMD_REGISTER:
+		if (d->gmarg_n >= 4 && d->gt != NULL)
+			dev_sgi_gt_register(d->gt, d->gmarg[0],
+			    (d->gmarg[2] << 16) | d->gmarg[3]);
+		break;
 	case GMCMD_BITMAP:
+	case GMCMD_CHARMAP:
 		if (d->gt != NULL)
 			dev_sgi_gt_bitmap(d->gt, d->gmarg, d->gmarg_n);
 		break;
@@ -786,8 +801,10 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 		return;
 	}
 
-	if (d->gt != NULL)
+	if (d->gt != NULL) {
 		dev_sgi_gt_token(d->gt, op, fmt, w, n);
+		d->gfx_on = 1;
+	}
 
 	switch (op) {
 	case GMOP_GMCMD:
@@ -935,6 +952,7 @@ static void gm_command(struct sgi_gm_data *d)
 		debugmsg(d->subsys, "", VERBOSITY_INFO,
 		    "textport on (monitor 0x%08x)",
 		    gm_rd32(d, comm + GMCOMM_ARG));
+		d->gfx_on = 0;
 		tx_init(d);
 		gm_wr32(d, comm + GMCOMM_TXOK, 1);
 		break;

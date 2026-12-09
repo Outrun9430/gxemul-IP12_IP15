@@ -638,6 +638,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	const uint32_t *w, int n);
 void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_flush(struct sgi_gt *g);
+void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value);
+void dev_sgi_gt_loadwid(struct sgi_gt *g, int wid);
 void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n);
 void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1);
 uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
