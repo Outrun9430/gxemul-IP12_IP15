@@ -68,6 +68,30 @@
  *
  *  The textport is an 80 by 40 character window in the middle of the
  *  1280 by 1024 screen, with an ANSI terminal's control sequences.
+ *
+ *  IRIX adds (gt_gm_cmd(), gt_intr(), gt_switch_cx(), and grcond and
+ *  initvideo in user space):
+ *
+ *	47	print a string (the kernel's own messages)
+ *	48	a chunk of gm.u: [1, GM address, code]; 49 runs it, and
+ *		the GM then writes 0xbeef at 0x1400 and sends message 56
+ *	51, 55	requests of grcond's and initvideo's diagnostic layer,
+ *		answered with data (see gm_diag())
+ *
+ *  The GM's messages go into a mailbox at 0x800 of the communication
+ *  area (0x800 busy, 0x804 code, 0x808 length, 0x80c data), with a sync
+ *  bus interrupt from ID 0xC; the host clears the busy word.  The status
+ *  block at 0x1400 has, at +88, the physical addresses of 16 context
+ *  buffers (12 KB each) that the GM answers GL readbacks in.
+ *
+ *  The board's DRAM is visible at 0x17300000 (GM_DRAM_OFFSET below): the GL
+ *  and the kernel write requests there and the GM answers with message
+ *  55 for the context that waits.  A context switch is a write of 8 to
+ *  0x17200000, answered with message 54.
+ *
+ *  Not done: drawing.  The GL's requests are taken and answered with
+ *  zeros (no RV video board, readbacks of 0), so IRIX's graphics start
+ *  up, but nothing they draw is shown yet.
  */
 
 #include <stdio.h>
@@ -94,17 +118,59 @@
 #define	GMCOMM_CMD		0x004
 #define	GMCOMM_LEN		0x008
 #define	GMCOMM_ARG		0x00c
+#define	GMCOMM_MSG		0x800	/*  the GM's messages to the host  */
 #define	GMCOMM_ALIVE		0x1400
 #define	GMCOMM_TXOK		0x140c
-#define	GM_ALIVE_MAGIC		0xbaad
 
+#define	GM_ALIVE_MAGIC		0xbaad	/*  the GM's PROM runs  */
+#define	GM_UCODE_MAGIC		0xbeef	/*  the loaded microcode (gm.u) runs  */
+
+#define	GMCMD_PRINT		47
 #define	GMCMD_TXINIT		52
 #define	GMCMD_TXPRINT		53
 #define	GMCMD_START		54
 
 #define	GM_REG_RESET		0x000
 #define	GM_REG_TYPE		0x008
+#define	GM_REG_CXSWITCH		0x200000	/*  8 = switch context  */
+
+/*
+ *  The GM's DRAM, which the host sees at 0x17300000 (IRIX maps it into
+ *  graphics processes too).  The kernel and the GL put requests at
+ *  +0x20 (command, two arguments), more at +0xdac, and ring at +0xde0;
+ *  the GM answers with message 55 for the context (see gt_swapbuffers()
+ *  in IRIX).  The context the GM runs is at +0x3120.
+ */
+#define	GM_DRAM_OFFSET		0x300000
+#define	GM_DRAM_SIZE		0x100000
+#define	GMDRAM_CMD		0x020
+#define	GMDRAM_ARG3		0xdac
+#define	GMDRAM_DOORBELL		0xde0
+#define	GMDRAM_CX		0x3120
+#define	GMDRAM_READBACK		0x3	/*  ring: answer in the context buffer  */
+#define	GMSTAT_CXBUF		88	/*  16 context buffers (physical)  */
 #define	GM_TYPE_GT		0xa0
+
+/*  Messages from the GM to the host (IRIX's gt_intr()):  */
+#define	GMMSG_CXDONE		54	/*  a context switch is done  */
+#define	GMMSG_CXWAKE		55	/*  data: a mask of contexts to wake  */
+#define	GMMSG_UCODEUP		56	/*  the microcode runs: graphics usable  */
+#define	GMMSG_CMDDONE		59	/*  a command that the host waits for  */
+#define	GMMSG_CMDDATA		60	/*  the same, with data for the host  */
+
+/*
+ *  Command 51 carries a request from grcond's diagnostic layer: words
+ *  [type, length, ...].  The reply goes back with message 60: word 0
+ *  repeats the type, word 1 is a status (-1 is an error), and data
+ *  that is read starts at word 3.
+ */
+#define	GMDIAG_WRDATA		4	/*  addr, ?, size, count, data  */
+#define	GMDIAG_RDDATA		5	/*  addr, ?, size, count  */
+#define	GMDIAG_WAITDATA		6	/*  addr, size, timeout, ...: 0 = ok  */
+#define	GM_REPLY_MAX		2064
+#define	GM_DIAGMEM		16384
+
+#define	GM_MSGQ			16
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	GM_START_TICKS		2
@@ -127,6 +193,7 @@ struct sgi_gm_data {
 
 	int		running;	/*  the reset register's 1  */
 	int		start_ticks;	/*  to 0xbaad  */
+	int		ucode_ticks;	/*  to 0xbeef  */
 	int		doorbell;	/*  a command to look at  */
 
 	void		(*intr)(void *, int);
@@ -146,6 +213,21 @@ struct sgi_gm_data {
 	int		cursor_drawn_x, cursor_drawn_y;
 
 	uint32_t	unknown_regs[16];
+	uint8_t		*dram;		/*  GM_DRAM_SIZE bytes  */
+
+	/*  Messages waiting for the host to take the one before:  */
+	struct gm_msg {
+		uint32_t	code;
+		uint32_t	len;
+		uint8_t		data[GM_REPLY_MAX];
+	} msgq[GM_MSGQ];
+	int		msgq_head, msgq_n;
+
+	/*  What grcond wrote with diagnostic requests, by address:  */
+	struct gm_diag_byte {
+		uint32_t	addr;
+		uint8_t		used, value;
+	} diagmem[GM_DIAGMEM];
 };
 
 
@@ -475,6 +557,221 @@ static void tx_putc(struct sgi_gm_data *d, int ch)
 
 
 /*****************************************************************************/
+/*  Messages to the host  */
+
+
+static void gm_msg(struct sgi_gm_data *d, uint32_t code, const void *data,
+	uint32_t len)
+{
+	struct gm_msg *m;
+	int i;
+
+	/*  Context wakeups not yet taken by the host merge into one.  */
+	if (code == GMMSG_CXWAKE && len == 4) {
+		for (i = 0; i < d->msgq_n; i++) {
+			m = &d->msgq[(d->msgq_head + i) % GM_MSGQ];
+			if (m->code == GMMSG_CXWAKE && m->len == 4) {
+				int j;
+				for (j = 0; j < 4; j++)
+					m->data[j] |= ((const uint8_t *) data)[j];
+				return;
+			}
+		}
+	}
+
+	if (d->msgq_n >= GM_MSGQ) {
+		debugmsg(d->subsys, "", VERBOSITY_ERROR,
+		    "message %i lost", (int) code);
+		return;
+	}
+	m = &d->msgq[(d->msgq_head + d->msgq_n++) % GM_MSGQ];
+	m->code = code;
+	if (len > sizeof(m->data))
+		len = sizeof(m->data);
+	m->len = len;
+	if (len > 0)
+		memcpy(m->data, data, len);
+}
+
+/*  Gives the host the next message, when it has taken the one before.  */
+static void gm_msg_deliver(struct sgi_gm_data *d)
+{
+	uint32_t a = GMCOMM_ADDR + GMCOMM_MSG;
+	struct gm_msg *m;
+
+	if (d->msgq_n == 0 || gm_rd32(d, a) != 0)
+		return;
+
+	m = &d->msgq[d->msgq_head];
+	d->msgq_head = (d->msgq_head + 1) % GM_MSGQ;
+	d->msgq_n--;
+
+	gm_wr32(d, a + 4, m->code);
+	gm_wr32(d, a + 8, m->len);
+	if (m->len > 0)
+		gm_mem(d, a + 12, m->data, m->len, 1);
+	gm_wr32(d, a, 1);
+	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "message %i to the host",
+	    (int) m->code);
+	if (d->intr != NULL)
+		d->intr(d->intr_extra, 2);
+}
+
+
+/*****************************************************************************/
+/*  The GM's DRAM  */
+
+
+static uint32_t dram_rd32(struct sgi_gm_data *d, uint32_t ofs)
+{
+	uint8_t *p = d->dram + (ofs & (GM_DRAM_SIZE - 4));
+	return ((uint32_t) p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+}
+
+static void dram_wr32(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
+{
+	uint8_t *p = d->dram + (ofs & (GM_DRAM_SIZE - 4));
+	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+}
+
+/*  A request at +0x20, rung at +0xde0.  */
+static void gm_dram_request(struct sgi_gm_data *d)
+{
+	uint32_t ring = dram_rd32(d, GMDRAM_DOORBELL);
+	uint32_t cmd = dram_rd32(d, GMDRAM_CMD);
+	uint32_t cx = dram_rd32(d, GMDRAM_CX);
+	uint8_t mask[4];
+
+	debugmsg(d->subsys, "", VERBOSITY_INFO, "DRAM request %i (ring 0x%x):"
+	    " 0x%x 0x%x 0x%x, context %i", (int) cmd, ring,
+	    dram_rd32(d, GMDRAM_CMD + 4), dram_rd32(d, GMDRAM_CMD + 8),
+	    dram_rd32(d, GMDRAM_ARG3), (int) cx);
+
+	dram_wr32(d, GMDRAM_DOORBELL, 0);
+
+	/*
+	 *  A readback: the GL zeroes word 0 of its context buffer, asks,
+	 *  and spins until the word is non-zero; data follows at +8.
+	 *  Nothing is known yet, so the answer is all zeros.
+	 */
+	if (ring == GMDRAM_READBACK && cx < 16) {
+		uint32_t buf = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
+		    GMSTAT_CXBUF + 4 * cx);
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "readback 0x%x "
+		    "into 0x%08x", dram_rd32(d, 0xce0), buf);
+		gm_wr32(d, buf + 8, 0);
+		gm_wr32(d, buf + 12, 0);
+		gm_wr32(d, buf, 1);
+	}
+
+	/*  Done: wake the context that waits for it, if one does.  */
+	mask[0] = mask[1] = 0;
+	mask[2] = cx < 16? (1 << cx) >> 8 : 0xff;
+	mask[3] = cx < 16? (1 << cx) : 0xff;
+	gm_msg(d, GMMSG_CXWAKE, mask, 4);
+	gm_msg_deliver(d);
+}
+
+/*
+ *  dev_sgi_gm_dram():
+ *
+ *  Byte access to the GM's DRAM window; offset is from 0x17000000.
+ *  Returns 0 if the offset is not in the window.
+ */
+int dev_sgi_gm_dram(struct sgi_gm_data *d, uint32_t offset, uint8_t *data,
+	size_t len, int writeflag)
+{
+	uint32_t ofs = offset - GM_DRAM_OFFSET;
+
+	if (offset < GM_DRAM_OFFSET || ofs + len > GM_DRAM_SIZE)
+		return 0;
+
+	if (writeflag == MEM_WRITE) {
+		memcpy(d->dram + ofs, data, len);
+		if (len == 4)
+			debugmsg(d->subsys, "dram", VERBOSITY_DEBUG,
+			    "write +0x%05x: 0x%08x", ofs, dram_rd32(d, ofs));
+		else
+			debugmsg(d->subsys, "dram", VERBOSITY_DEBUG,
+			    "write +0x%05x: %i bytes", ofs, (int) len);
+		if (ofs <= GMDRAM_DOORBELL + 3 && ofs + len > GMDRAM_DOORBELL
+		    && dram_rd32(d, GMDRAM_DOORBELL) != 0)
+			gm_dram_request(d);
+	} else
+		memcpy(data, d->dram + ofs, len);
+	return 1;
+}
+
+
+/*****************************************************************************/
+/*  Diagnostic requests (command 51)  */
+
+
+static struct gm_diag_byte *gm_diag_find(struct sgi_gm_data *d, uint32_t addr,
+	int create)
+{
+	uint32_t h = (addr * 2654435761U) % GM_DIAGMEM, n;
+
+	for (n = 0; n < GM_DIAGMEM; n++, h = (h + 1) % GM_DIAGMEM) {
+		struct gm_diag_byte *b = &d->diagmem[h];
+		if (b->used && b->addr == addr)
+			return b;
+		if (!b->used) {
+			if (!create)
+				return NULL;
+			b->used = 1;
+			b->addr = addr;
+			b->value = 0;
+			return b;
+		}
+	}
+	return NULL;
+}
+
+static void gm_diag(struct sgi_gm_data *d, uint32_t arg, uint32_t len)
+{
+	uint8_t reply[GM_REPLY_MAX];
+	uint32_t type = gm_rd32(d, arg), addr = gm_rd32(d, arg + 8);
+	uint32_t nbytes, i, rlen = 12;	/*  more than asked for is EIO  */
+
+	memset(reply, 0, sizeof(reply));
+	reply[0] = type >> 24; reply[1] = type >> 16;
+	reply[2] = type >> 8; reply[3] = type;
+
+	switch (type) {
+	case GMDIAG_WRDATA:
+	case GMDIAG_RDDATA:
+		nbytes = gm_rd32(d, arg + 16) * gm_rd32(d, arg + 20);
+		if (nbytes > GM_REPLY_MAX - 12)
+			nbytes = GM_REPLY_MAX - 12;
+		for (i = 0; i < nbytes; i++) {
+			struct gm_diag_byte *b = gm_diag_find(d, addr + i,
+			    type == GMDIAG_WRDATA);
+			if (type == GMDIAG_WRDATA) {
+				uint8_t v;
+				gm_mem(d, arg + 24 + i, &v, 1, 0);
+				if (b != NULL)
+					b->value = v;
+			} else
+				reply[12 + i] = b != NULL? b->value : 0;
+		}
+		if (type == GMDIAG_RDDATA && 12 + nbytes > rlen)
+			rlen = 12 + nbytes;
+		break;
+	case GMDIAG_WAITDATA:
+		rlen = 16;	/*  word 3 = 0: the wait succeeded  */
+		break;
+	default:
+		debugmsg(d->subsys, "", VERBOSITY_INFO,
+		    "diagnostic request %i (%i bytes: %08x %08x)", (int) type,
+		    (int) len, gm_rd32(d, arg + 8), gm_rd32(d, arg + 12));
+	}
+
+	gm_msg(d, GMMSG_CMDDATA, reply, rlen);
+}
+
+
+/*****************************************************************************/
 /*  Commands  */
 
 
@@ -504,6 +801,7 @@ static void gm_command(struct sgi_gm_data *d)
 		gm_wr32(d, comm + GMCOMM_TXOK, 1);
 		break;
 
+	case GMCMD_PRINT:
 	case GMCMD_TXPRINT:
 		len = gm_rd32(d, comm + GMCOMM_LEN);
 		if (len > sizeof(buf))
@@ -518,9 +816,32 @@ static void gm_command(struct sgi_gm_data *d)
 		tx_refresh(d);
 		break;
 
+	case 49:
+		/*  Start the microcode loaded with command 48.  */
+		debugmsg(d->subsys, "", VERBOSITY_INFO,
+		    "microcode started at 0x%08x",
+		    gm_rd32(d, comm + GMCOMM_ARG + 4));
+		gm_msg(d, GMMSG_CMDDONE, NULL, 0);
+		d->ucode_ticks = GM_START_TICKS;
+		break;
+
+	case 48:
+		/*  Microcode for the GM: type, address, data.  */
+		gm_msg(d, GMMSG_CMDDONE, NULL, 0);
+		break;
+
+	case 51:
+	case 55:
+		/*  51: grcond's requests; 55: initvideo's (video ucode)  */
+		gm_diag(d, comm + GMCOMM_ARG, gm_rd32(d, comm + GMCOMM_LEN));
+		break;
+
 	default:
+		len = gm_rd32(d, comm + GMCOMM_LEN);
 		debugmsg(d->subsys, "", VERBOSITY_WARNING,
-		    "command %i not done", (int) cmd);
+		    "command %i (%i bytes: %08x %08x) not done", (int) cmd,
+		    (int) len, gm_rd32(d, comm + GMCOMM_ARG),
+		    gm_rd32(d, comm + GMCOMM_ARG + 4));
 	}
 
 	gm_wr32(d, comm + GMCOMM_BUSY, 0);
@@ -556,6 +877,13 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "running (0x%x)",
 		    gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE));
 	}
+	if (d->running && d->ucode_ticks > 0 && --d->ucode_ticks == 0) {
+		gm_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_UCODE_MAGIC);
+		gm_msg(d, GMMSG_UCODEUP, NULL, 0);
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
+	}
+	if (d->running)
+		gm_msg_deliver(d);
 	tx_refresh(d);
 }
 
@@ -575,10 +903,34 @@ uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
 			if ((value & 1) && !d->running) {
 				d->running = 1;
 				d->start_ticks = 0;
-			} else if (!(value & 1))
+			} else if (!(value & 1)) {
 				d->running = 0;
+				d->msgq_n = 0;
+			}
+			break;
+		case GM_REG_CXSWITCH:
+			/*
+			 *  IRIX's gt_switch_cx() puts the new context at
+			 *  comm+0x3120, writes 8 here, and polls for message
+			 *  54 with interrupts allowed between polls.
+			 */
+			if (value == 8) {
+				debugmsg_cpu(cpu, d->subsys, "",
+				    VERBOSITY_DEBUG, "context switch to %i",
+				    (int) dram_rd32(d, GMDRAM_CX));
+				gm_msg(d, GMMSG_CXDONE, NULL, 0);
+				gm_msg_deliver(d);
+			} else
+				debugmsg_cpu(cpu, d->subsys, "",
+				    VERBOSITY_DEBUG, "context register: 0x%x",
+				    value);
 			break;
 		default:
+			if (offset >= GM_REG_CXSWITCH &&
+			    offset < GM_REG_CXSWITCH + 0x100) {
+				/*  per-context window id bits after a switch  */
+				break;
+			}
 			if (offset < sizeof(d->unknown_regs) &&
 			    (offset & 3) == 0)
 				d->unknown_regs[offset / 4] = value;
@@ -621,6 +973,9 @@ struct sgi_gm_data *dev_sgi_gm_init(struct machine *machine,
 	d->dirty_y0 = TX_ROWS;
 	d->dirty_y1 = -1;
 	d->cursor_drawn_y = -1;
+
+	CHECK_ALLOCATION(d->dram = (uint8_t *) malloc(GM_DRAM_SIZE));
+	memset(d->dram, 0, GM_DRAM_SIZE);
 
 	d->fb = dev_fb_init(machine, mem, GM_FAKE_FB_ADDRESS, VFB_GENERIC,
 	    GM_XSIZE, GM_YSIZE, GM_XSIZE, GM_YSIZE, 24, "SGI GT");

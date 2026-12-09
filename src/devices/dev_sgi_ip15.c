@@ -1593,6 +1593,9 @@ DEVICE_ACCESS(sgi_ip15_gfx)
 		return dev_sgi_ip15_empty_access(cpu, mem, relative_addr,
 		    data, len, writeflag, extra);
 
+	if (dev_sgi_gm_dram(d->gm, relative_addr, data, len, writeflag))
+		return 1;
+
 	if (writeflag == MEM_WRITE) {
 		for (i = 0; i < len; i++)
 			v = (v << 8) | data[i];
