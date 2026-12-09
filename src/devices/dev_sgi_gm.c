@@ -84,14 +84,16 @@
  *  block at 0x1400 has, at +88, the physical addresses of 16 context
  *  buffers (12 KB each) that the GM answers GL readbacks in.
  *
- *  The board's DRAM is visible at 0x17300000 (GM_DRAM_OFFSET below): the GL
- *  and the kernel write requests there and the GM answers with message
- *  55 for the context that waits.  A context switch is a write of 8 to
+ *  The GL and the kernel send tokens through the pipe window at
+ *  0x17300000 (see GM_DRAM_OFFSET below for its format); GM commands
+ *  among them are answered with message 55 for the context that waits,
+ *  pixel DMAs with message 63.  A context switch is a write of 8 to
  *  0x17200000, answered with message 54.
  *
- *  Not done: drawing.  The GL's requests are taken and answered with
- *  zeros (no RV video board, readbacks of 0), so IRIX's graphics start
- *  up, but nothing they draw is shown yet.
+ *  Not done: drawing.  Tokens are decoded and the GM's commands are
+ *  answered (readbacks with zeros, no RV video board), so IRIX's
+ *  graphics and 4Sight (news_server, wsh) start up, but nothing they
+ *  draw is shown yet.
  */
 
 #include <stdio.h>
@@ -135,20 +137,38 @@
 #define	GM_REG_CXSWITCH		0x200000	/*  8 = switch context  */
 
 /*
- *  The GM's DRAM, which the host sees at 0x17300000 (IRIX maps it into
- *  graphics processes too).  The kernel and the GL put requests at
- *  +0x20 (command, two arguments), more at +0xdac, and ring at +0xde0;
- *  the GM answers with message 55 for the context (see gt_swapbuffers()
- *  in IRIX).  The context the GM runs is at +0x3120.
+ *  The pipe window at 0x17300000 (see below).  The kernel's current
+ *  context is the token at +0x3120.
  */
 #define	GM_DRAM_OFFSET		0x300000
 #define	GM_DRAM_SIZE		0x100000
-#define	GMDRAM_CMD		0x020
-#define	GMDRAM_ARG3		0xdac
-#define	GMDRAM_DOORBELL		0xde0
 #define	GMDRAM_CX		0x3120
-#define	GMDRAM_READBACK		0x3	/*  ring: answer in the context buffer  */
 #define	GMSTAT_CXBUF		88	/*  16 context buffers (physical)  */
+
+/*
+ *  The pipe.  The 0x17300000 window (mapped into GL processes at user
+ *  address 0x1000) is not memory: every word written there is a part
+ *  of a token, and the address says which.  Offset bits 6 and up are
+ *  the token's opcode; bits 2-5 its format: 4 * type + (n - 1), for a
+ *  token of n words (type 0: floats, 2: integers).  Words 1 to n-1 go
+ *  to the data slots (opcode 0: +0x00, +0x04, +0x08 for floats, +0x20,
+ *  +0x24, +0x28 for integers), and the last word, at the opcode's
+ *  address, ends the token.  So move2i(x, y) is x at +0x20, then y at
+ *  +0x524: opcode 0x14, two integers.
+ *
+ *  Opcodes 0x33 to 0x36 carry halfwords for the GM itself (1, 2, 3 or
+ *  4 of them), and 0x37 is a GM command, with those as its arguments
+ *  (gt_* in IRIX, and libgl's readbacks).
+ */
+#define	GM_TOKMAX		4
+#define	GM_GMARGMAX		256
+#define	GMOP_GMARG1		0x33
+#define	GMOP_GMARG4		0x36
+#define	GMOP_GMCMD		0x37
+#define	GMCMD_READBACK		0x03	/*  GL readback: answer in the cx buffer  */
+#define	GMCMD_PIXDMA_W		0x60	/*  pixel DMA (kernel gt_pixel_dma)  */
+#define	GMCMD_PIXDMA_R		0x61
+#define	GMMSG_DMADONE		63	/*  data: status (>= 0), bytes moved  */
 #define	GM_TYPE_GT		0xa0
 
 /*  Messages from the GM to the host (IRIX's gt_intr()):  */
@@ -214,6 +234,13 @@ struct sgi_gm_data {
 
 	uint32_t	unknown_regs[16];
 	uint8_t		*dram;		/*  GM_DRAM_SIZE bytes  */
+
+	/*  The pipe: the token being written, and the GM's own command
+	    stream (halfwords, see gm_pipe()):  */
+	uint32_t	tok[GM_TOKMAX];
+	int		tok_n;
+	uint16_t	gmarg[GM_GMARGMAX];
+	int		gmarg_n;
 
 	/*  Messages waiting for the host to take the one before:  */
 	struct gm_msg {
@@ -634,35 +661,81 @@ static void dram_wr32(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
 	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
 }
 
-/*  A request at +0x20, rung at +0xde0.  */
-static void gm_dram_request(struct sgi_gm_data *d)
+/*
+ *  A readback: the GL zeroes word 0 of its context buffer, asks, and
+ *  spins until the word is non-zero; data follows at +8.  Nothing is
+ *  known yet, so the answer is all zeros.
+ */
+static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 {
-	uint32_t ring = dram_rd32(d, GMDRAM_DOORBELL);
-	uint32_t cmd = dram_rd32(d, GMDRAM_CMD);
+	uint32_t cx = dram_rd32(d, GMDRAM_CX), buf;
+
+	if (cx >= 16)
+		return;
+	buf = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CXBUF + 4 * cx);
+	debugmsg(d->subsys, "", VERBOSITY_INFO, "readback 0x%x into 0x%08x",
+	    what, buf);
+	gm_wr32(d, buf + 8, 0);
+	gm_wr32(d, buf + 12, 0);
+	gm_wr32(d, buf, 1);
+}
+
+/*
+ *  A pixel DMA (IRIX's gt pixel transfers): the arguments are a list of
+ *  halfwords, a 10-halfword header and then, for each piece of host
+ *  memory, its offset (2), physical address (2) and length (2); 0xffff
+ *  ends the list.  The GM answers with message 63: status, bytes.
+ *  Nothing is moved yet.
+ */
+static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
+{
+	uint32_t bytes = 0, paddr, len;
+	uint8_t reply[8];
+	int i;
+
+	for (i = 10; i + 6 <= d->gmarg_n && d->gmarg[i] != 0xffff; i += 6) {
+		paddr = (d->gmarg[i + 2] << 16) | d->gmarg[i + 3];
+		len = (d->gmarg[i + 4] << 16) | d->gmarg[i + 5];
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "pixel DMA %s: "
+		    "0x%x bytes at 0x%08x", code == GMCMD_PIXDMA_R? "read" :
+		    "write", len, paddr);
+		bytes += len;
+	}
+
+	memset(reply, 0, sizeof(reply));
+	reply[4] = bytes >> 24; reply[5] = bytes >> 16;
+	reply[6] = bytes >> 8; reply[7] = bytes;
+	gm_msg(d, GMMSG_DMADONE, reply, 8);
+	gm_msg_deliver(d);
+}
+
+/*  A GM command (opcode 0x37), with the halfwords sent before it.  */
+static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
+{
 	uint32_t cx = dram_rd32(d, GMDRAM_CX);
 	uint8_t mask[4];
+	char args[80];
+	int i, n = 0;
 
-	debugmsg(d->subsys, "", VERBOSITY_INFO, "DRAM request %i (ring 0x%x):"
-	    " 0x%x 0x%x 0x%x, context %i", (int) cmd, ring,
-	    dram_rd32(d, GMDRAM_CMD + 4), dram_rd32(d, GMDRAM_CMD + 8),
-	    dram_rd32(d, GMDRAM_ARG3), (int) cx);
+	args[0] = '\0';
+	for (i = 0; i < d->gmarg_n && i < 8; i++)
+		n += snprintf(args + n, sizeof(args) - n, " %x", d->gmarg[i]);
+	debugmsg(d->subsys, "", VERBOSITY_INFO, "GM command 0x%x, context %i,"
+	    " %i args:%s%s", code, (int) cx, d->gmarg_n, args,
+	    d->gmarg_n > 8? " ..." : "");
 
-	dram_wr32(d, GMDRAM_DOORBELL, 0);
-
-	/*
-	 *  A readback: the GL zeroes word 0 of its context buffer, asks,
-	 *  and spins until the word is non-zero; data follows at +8.
-	 *  Nothing is known yet, so the answer is all zeros.
-	 */
-	if (ring == GMDRAM_READBACK && cx < 16) {
-		uint32_t buf = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
-		    GMSTAT_CXBUF + 4 * cx);
-		debugmsg(d->subsys, "", VERBOSITY_INFO, "readback 0x%x "
-		    "into 0x%08x", dram_rd32(d, 0xce0), buf);
-		gm_wr32(d, buf + 8, 0);
-		gm_wr32(d, buf + 12, 0);
-		gm_wr32(d, buf, 1);
+	switch (code) {
+	case GMCMD_READBACK:
+		gm_readback(d, d->gmarg_n > 0? d->gmarg[0] : 0);
+		break;
+	case GMCMD_PIXDMA_W:
+	case GMCMD_PIXDMA_R:
+		gm_pixdma(d, code);
+		d->gmarg_n = 0;
+		return;
 	}
+
+	d->gmarg_n = 0;
 
 	/*  Done: wake the context that waits for it, if one does.  */
 	mask[0] = mask[1] = 0;
@@ -670,6 +743,46 @@ static void gm_dram_request(struct sgi_gm_data *d)
 	mask[3] = cx < 16? (1 << cx) : 0xff;
 	gm_msg(d, GMMSG_CXWAKE, mask, 4);
 	gm_msg_deliver(d);
+}
+
+/*  A token (opcode, format, its words) from the pipe.  */
+static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
+	uint32_t *w, int n)
+{
+	int i;
+
+	debugmsg(d->subsys, "token", VERBOSITY_DEBUG, "0x%03x/%x: %08x%s",
+	    op, fmt, w[n - 1], n > 1? " ..." : "");
+
+	if (op >= GMOP_GMARG1 && op <= GMOP_GMARG4) {
+		for (i = 0; i < n && d->gmarg_n < GM_GMARGMAX; i++)
+			d->gmarg[d->gmarg_n++] = w[i];
+		return;
+	}
+
+	switch (op) {
+	case GMOP_GMCMD:
+		gm_gmcommand(d, w[n - 1]);
+		break;
+	case 0x10:	/*  getmatrix  */
+	case 0x22:	/*  getcolor, getwritemask, gl_dm_save  */
+	case 0x4d:	/*  getgpos  */
+		gm_readback(d, op);
+		break;
+	}
+}
+
+/*  A word written to the pipe at offset ofs.  */
+static void gm_pipe(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
+{
+	uint32_t op = ofs >> 6, fmt = (ofs >> 2) & 15;
+
+	if (d->tok_n < GM_TOKMAX)
+		d->tok[d->tok_n++] = v;
+	if (op != 0) {
+		gm_token(d, op, fmt, d->tok, d->tok_n);
+		d->tok_n = 0;
+	}
 }
 
 /*
@@ -694,9 +807,8 @@ int dev_sgi_gm_dram(struct sgi_gm_data *d, uint32_t offset, uint8_t *data,
 		else
 			debugmsg(d->subsys, "dram", VERBOSITY_DEBUG,
 			    "write +0x%05x: %i bytes", ofs, (int) len);
-		if (ofs <= GMDRAM_DOORBELL + 3 && ofs + len > GMDRAM_DOORBELL
-		    && dram_rd32(d, GMDRAM_DOORBELL) != 0)
-			gm_dram_request(d);
+		if (len == 4)
+			gm_pipe(d, ofs, dram_rd32(d, ofs));
 	} else
 		memcpy(data, d->dram + ofs, len);
 	return 1;
