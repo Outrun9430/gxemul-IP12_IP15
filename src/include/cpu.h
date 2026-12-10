@@ -462,6 +462,11 @@ struct cpu {
 	/*  Instructions to run in a dyntrans call: N_SAFE_DYNTRANS_LIMIT,
 	    or fewer to stop at a device event (see machine_add_event).  */
 	int		dyntrans_chunk;
+
+	/*  Until ninstrs reaches this, run one instruction at a time, so
+	    that ninstrs + n_translated_instrs is exact at any device access
+	    (a device's timer that counts instructions can ask for it).  */
+	int64_t		exact_count_until;
 	unsigned char	*translation_cache;
 	size_t		translation_cache_cur_ofs;
 

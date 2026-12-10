@@ -201,6 +201,22 @@ struct r3000_stale {
 
 	int		flush_line;	/*  finds flushes of the whole cache  */
 	int		flush_run;
+
+	/*  Where the board also sees RAM (from address 0) at another
+	    physical address (IP15: 0x10000000); 0 = nowhere:  */
+	uint64_t	mirror_base, mirror_end;
+
+	/*  Uncached (kseg1) loads and stores reach memory while the cache
+	    is isolated, as on the R3000 (the IP15 PROM keeps its stack in
+	    kseg1 during its cache tests).  0: they go to the cache, which
+	    the Personal IRIS PROMs need (see memory_rw).  */
+	int		uncached_bypass;
+
+	/*  Lines that an isolated store of a whole word has given a tag
+	    and data (which memory does not have), see memory_r3000_stale():  */
+	uint8_t		*iso;
+	int		n_iso;
+	int64_t		iso_when;
 };
 
 /*  What memory_r3000_stale() tells memory_rw about the page:  */
@@ -300,7 +316,9 @@ struct mips_cpu {
 
 	unsigned char	*cache[2];
 	void		*cache_tags[2];
-	struct r3000_stale *r3000_stale;
+	struct r3000_stale *r3000_stale;	/*  the data cache's  */
+	struct r3000_stale *r3000_stale_other;	/*  and the other one  */
+	int		r3000_stale_swapped;	/*  SwC: they are swapped  */
 	uint64_t	cache_last_paddr[2];
 	int		cache_size[2];
 	int		cache_linesize[2];
@@ -331,6 +349,7 @@ int mips_cpu_disassemble_instr(struct cpu *cpu, unsigned char *instr,
 void mips_cpu_reset(struct cpu *cpu);
 void mips_cpu_set_r3000_cache_sizes(struct cpu *cpu, int icache_size,
 	int dcache_size);
+int mips_cpu_stop_after_instr(struct cpu *cpu);
 void mips_cpu_exception(struct cpu *cpu, int exccode, int tlb, uint64_t vaddr,
         /*  uint64_t pagemask,  */  int coproc_nr, uint64_t vaddr_vpn2,
         int vaddr_asid, int x_64);
@@ -360,6 +379,7 @@ void coproc_function(struct cpu *cpu, struct mips_coproc *cp, int cpnr,
 
 
 /*  memory_mips.c:  */
+void mips_r3000_swap_stale(struct cpu *cpu);
 int memory_r3000_stale(struct cpu *cpu, uint64_t vaddr, uint64_t paddr,
 	int writeflag, size_t len, unsigned char *data, int *mapflags);
 int memory_cache_R3000(struct cpu *cpu, int cache, uint64_t paddr,

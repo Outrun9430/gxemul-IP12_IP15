@@ -100,7 +100,7 @@ int memory_cache_R3000(struct cpu *cpu, int cache, uint64_t paddr,
 		lines[line].tag_paddr = tag;
 		lines[line].tag_valid = len == 4;
 
-		if (which == CACHE_DATA && cpu->cd.mips.r3000_stale != NULL)
+		if (cpu->cd.mips.r3000_stale != NULL)
 			r3000_stale_isolated_store(cpu, line, len);
 	}
 
@@ -152,11 +152,24 @@ static void r3000_stale_remove(struct cpu *cpu, int line)
 	st->page_stale[st->paddr[line] >> 12] --;
 }
 
+static void r3000_iso_set(struct r3000_stale *st, int line, int on)
+{
+	if (st->iso[line] == on)
+		return;
+	st->iso[line] = on;
+	st->n_iso += on? 1 : -1;
+}
+
 static void r3000_stale_isolated_store(struct cpu *cpu, int line, size_t len)
 {
 	struct r3000_stale *st = cpu->cd.mips.r3000_stale;
 
 	r3000_stale_remove(cpu, line);
+
+	/*  A whole word: the line now has a tag and data of its own  */
+	r3000_iso_set(st, line, len == 4);
+	if (len == 4)
+		st->iso_when = cpu->ninstrs;
 
 	if (len == 4) {
 		st->flush_run = 0;
@@ -184,8 +197,10 @@ int memory_r3000_stale(struct cpu *cpu, uint64_t vaddr, uint64_t paddr,
 	int writeflag, size_t len, unsigned char *data, int *mapflags)
 {
 	struct r3000_stale *st = cpu->cd.mips.r3000_stale;
+	int which = cpu->cd.mips.r3000_stale_swapped? CACHE_INSTRUCTION :
+	    CACHE_DATA;
 	uint32_t page = paddr >> 12, word = paddr & ~3;
-	int line = (paddr & cpu->cd.mips.cache_mask[CACHE_DATA]) >> 2;
+	int line = (paddr & cpu->cd.mips.cache_mask[which]) >> 2;
 	int64_t now = cpu->ninstrs;
 	int expired;
 
@@ -236,6 +251,61 @@ int memory_r3000_stale(struct cpu *cpu, uint64_t vaddr, uint64_t paddr,
 			    paddr & ~0xfffULL, INVALIDATE_PADDR);
 
 		return 0;
+	}
+
+	/*
+	 *  Through the cache, while some lines have what isolated stores
+	 *  of whole words put there (a cache test): no direct loads and
+	 *  stores (the cache was isolated, so nothing is mapped now), and
+	 *  a load of such a line hits (the cache's data) or misses (it
+	 *  now has memory's word), which the status register's CM bit
+	 *  tells, as the PROMs' cache tests check.  The lines are
+	 *  forgotten after R3000_STALE_LIFETIME instructions.
+	 */
+	if (st->n_iso > 0 && len <= 4) {
+		uint64_t *status = &cpu->cd.mips.coproc[0]->reg[COP0_STATUS];
+		struct r3000_cache_line *lines = (struct r3000_cache_line *)
+		    cpu->cd.mips.cache_tags[which];
+		uint32_t mask = cpu->cd.mips.cache_mask[which];
+		uint32_t tag = paddr & ~(uint64_t) mask;
+
+		if (now - st->iso_when > R3000_STALE_LIFETIME) {
+			memset(st->iso, 0, st->n_lines);
+			st->n_iso = 0;
+		} else {
+			*mapflags |= R3000_STALE_NO_MAP;
+			if (writeflag == MEM_READ)
+				*status &= ~MIPS1_CACHE_MISS;
+		}
+
+		if (st->iso[line] && writeflag == MEM_READ) {
+			if (lines[line].tag_valid &&
+			    lines[line].tag_paddr == tag) {
+				unsigned int i;
+				for (i = 0; i < len; i++)
+					data[i] = cpu->cd.mips.cache[
+					    which][(paddr + i) & mask];
+				return 1;
+			}
+			*status |= MIPS1_CACHE_MISS;
+		}
+
+		if (st->iso[line]) {
+			/*  The line now has memory's word (or the stored one;
+			    a store of part of a word makes it invalid):  */
+			unsigned char *p = memory_paddr_to_hostaddr(cpu->mem,
+			    word, MEM_READ);
+			r3000_iso_set(st, line, 0);
+			if (p != NULL)
+				memcpy(cpu->cd.mips.cache[which] +
+				    (word & mask), p, 4);
+			if (writeflag == MEM_WRITE && len == 4)
+				memcpy(cpu->cd.mips.cache[which] +
+				    (word & mask), data, 4);
+			lines[line].tag_paddr = tag;
+			lines[line].tag_valid = writeflag == MEM_READ ||
+			    len == 4;
+		}
 	}
 
 	/*  Through the cache:  */
