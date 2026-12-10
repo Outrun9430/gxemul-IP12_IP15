@@ -951,6 +951,13 @@ void coproc_register_write(struct cpu *cpu,
 					    cpu, 0, INVALIDATE_ALL);
 				}
 			}
+
+			/*  Swapping the caches makes the instruction cache the
+			    data cache (the model of its stale words too):  */
+			if (cpu->cd.mips.r3000_stale != NULL &&
+			    !(tmp & MIPS1_SWAP_CACHES) !=
+			    !cpu->cd.mips.r3000_stale_swapped)
+				mips_r3000_swap_stale(cpu);
 			unimpl = 0;
 			break;
 		case COP0_CAUSE:

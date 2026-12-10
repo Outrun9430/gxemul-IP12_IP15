@@ -205,6 +205,20 @@ MACHINE_SETUP(sgi)
 		for (int i = 0; i < machine->ncpus; i++) {
 			struct cpu *c = machine->cpus[i];
 			mips_cpu_set_r3000_cache_sizes(c, 65536, 65536);
+			/*  The board sees the first 32 MB of memory at
+			    0x10000000 too (dev_sgi_ip15.c), and uncached
+			    accesses reach memory while the cache is
+			    isolated (both caches' models):  */
+			for (int k = 0; k < 2; k++) {
+				struct r3000_stale *st = k?
+				    c->cd.mips.r3000_stale_other :
+				    c->cd.mips.r3000_stale;
+				st->mirror_base = 0x10000000;
+				st->mirror_end = 0x10000000 + ((uint64_t)
+				    (machine->physical_ram_in_mb < 32?
+				    machine->physical_ram_in_mb : 32) << 20);
+				st->uncached_bypass = 1;
+			}
 			interrupt_disconnect(&c->cd.mips.irq_fpu, 0);
 			snprintf(tmpstr, sizeof(tmpstr), "%s.cpu[%i].5",
 			    machine->path, i);

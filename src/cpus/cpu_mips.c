@@ -1717,6 +1717,33 @@ void mips_cpu_interrupt_deassert(struct interrupt *interrupt)
 
 
 /*
+ *  r3000_stale_new():
+ *
+ *  The model of a cache's lines that differ from memory (see
+ *  memory_r3000_stale()), for a cache of the given size in bytes.
+ */
+static struct r3000_stale *r3000_stale_new(struct cpu *cpu, int size)
+{
+	struct r3000_stale *st;
+	int n = size / 4;
+
+	CHECK_ALLOCATION(st = (struct r3000_stale *) malloc(sizeof(*st)));
+	memset(st, 0, sizeof(*st));
+	st->n_lines = n;
+	st->n_pages = cpu->machine->physical_ram_in_mb << 8;
+	CHECK_ALLOCATION(st->valid = (uint8_t *) calloc(n, 1));
+	CHECK_ALLOCATION(st->iso = (uint8_t *) calloc(n, 1));
+	CHECK_ALLOCATION(st->paddr = (uint32_t *) calloc(n, sizeof(uint32_t)));
+	CHECK_ALLOCATION(st->value = (uint32_t *) calloc(n, sizeof(uint32_t)));
+	CHECK_ALLOCATION(st->when = (int64_t *) calloc(n, sizeof(int64_t)));
+	CHECK_ALLOCATION(st->page_cached = (uint8_t *) calloc(st->n_pages, 1));
+	CHECK_ALLOCATION(st->page_stale = (uint16_t *)
+	    calloc(st->n_pages, sizeof(uint16_t)));
+	return st;
+}
+
+
+/*
  *  mips_cpu_set_r3000_cache_sizes():
  *
  *  Gives an R2000/R3000 the primary caches of its board (they are chips
@@ -1759,29 +1786,32 @@ void mips_cpu_set_r3000_cache_sizes(struct cpu *cpu, int icache_size,
 	}
 
 	/*  A board with real cache sizes also gets the model of stale
-	    words in the data cache (see memory_r3000_stale()):  */
+	    words in the data cache (see memory_r3000_stale()), and the
+	    same for the instruction cache, which is the data cache while
+	    the caches are swapped (SwC):  */
 	if (cpu->cd.mips.r3000_stale == NULL) {
-		struct r3000_stale *st;
-		int n = dcache_size / 4;
-
-		CHECK_ALLOCATION(st = (struct r3000_stale *)
-		    malloc(sizeof(*st)));
-		memset(st, 0, sizeof(*st));
-		st->n_lines = n;
-		st->n_pages = cpu->machine->physical_ram_in_mb << 8;
-		CHECK_ALLOCATION(st->valid = (uint8_t *) calloc(n, 1));
-		CHECK_ALLOCATION(st->paddr = (uint32_t *)
-		    calloc(n, sizeof(uint32_t)));
-		CHECK_ALLOCATION(st->value = (uint32_t *)
-		    calloc(n, sizeof(uint32_t)));
-		CHECK_ALLOCATION(st->when = (int64_t *)
-		    calloc(n, sizeof(int64_t)));
-		CHECK_ALLOCATION(st->page_cached = (uint8_t *)
-		    calloc(st->n_pages, 1));
-		CHECK_ALLOCATION(st->page_stale = (uint16_t *)
-		    calloc(st->n_pages, sizeof(uint16_t)));
-		cpu->cd.mips.r3000_stale = st;
+		cpu->cd.mips.r3000_stale = r3000_stale_new(cpu, dcache_size);
+		cpu->cd.mips.r3000_stale_other =
+		    r3000_stale_new(cpu, icache_size);
+		cpu->cd.mips.r3000_stale_swapped = 0;
 	}
+}
+
+
+/*
+ *  mips_r3000_swap_stale():
+ *
+ *  The status register's SwC bit has changed: the instruction cache is
+ *  the data cache now, or the data cache again.
+ */
+void mips_r3000_swap_stale(struct cpu *cpu)
+{
+	struct r3000_stale *st = cpu->cd.mips.r3000_stale;
+
+	cpu->cd.mips.r3000_stale = cpu->cd.mips.r3000_stale_other;
+	cpu->cd.mips.r3000_stale_other = st;
+	cpu->cd.mips.r3000_stale_swapped ^= 1;
+	cpu->invalidate_translation_caches(cpu, 0, INVALIDATE_ALL);
 }
 
 
@@ -1800,6 +1830,8 @@ void mips_cpu_reset(struct cpu *cpu)
 	reg[COP0_STATUS] = (int32_t)
 	    (((uint32_t)0x3 << STATUS_CU_SHIFT) | STATUS_BEV);
 	reg[COP0_CAUSE] &= CAUSE_IP_MASK;
+	if (cpu->cd.mips.r3000_stale_swapped)
+		mips_r3000_swap_stale(cpu);
 	cpu->delay_slot = NOT_DELAYED;
 	cpu->pc = (int32_t)0xbfc00000;
 

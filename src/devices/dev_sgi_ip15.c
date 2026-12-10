@@ -281,9 +281,10 @@
 
 /*
  *  The board's switches: 0x84 has the PROM run no diagnostics after the
- *  first cache test.  Its full memory test needs the data cache to hold
- *  the PROM's stack (which GXemul does not emulate): when the cache test
- *  fails, it falls back to a test of all memory that overwrites the stack.
+ *  first cache test.  Without it, the data cache tests pass, but the
+ *  instruction cache test needs instruction fetches to fill the I-cache
+ *  (not emulated, see IP15.md); when the cache test fails, the PROM falls
+ *  back to a test of all memory that overwrites its stack.
  */
 #define	NODIAG_SWITCH_PATTERN	0x84
 #define	PIT_CLOCK		3686400.0
