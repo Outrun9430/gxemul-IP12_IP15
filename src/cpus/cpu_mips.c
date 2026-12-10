@@ -2137,6 +2137,42 @@ void mips_cpu_exception(struct cpu *cpu, int exccode, int tlb, uint64_t vaddr,
 }
 
 
+/*
+ *  mips_cpu_stop_after_instr():
+ *
+ *  For a device, during a load or store: the CPU's run (see
+ *  machine_run()) ends right after the instruction that makes the access,
+ *  and the next run starts at the following instruction.  (A device that
+ *  interrupts another CPU can so have it run first; one whose time counts
+ *  instructions can have the next run count them exactly.)
+ *
+ *  Returns 1 if so, 0 if the instruction is in a delay slot (then the run
+ *  goes on).
+ */
+int mips_cpu_stop_after_instr(struct cpu *cpu)
+{
+	int low_pc;
+
+	if (cpu->delay_slot)
+		return 0;
+
+	low_pc = ((size_t)cpu->cd.mips.next_ic - (size_t)
+	    cpu->cd.mips.cur_ic_page) / sizeof(struct mips_instr_call);
+	if (low_pc < 0 || low_pc > MIPS_IC_ENTRIES_PER_PAGE)
+		return 0;
+
+	cpu->pc &= ~((MIPS_IC_ENTRIES_PER_PAGE-1) <<
+	    MIPS_INSTR_ALIGNMENT_SHIFT);
+	cpu->pc += (low_pc << MIPS_INSTR_ALIGNMENT_SHIFT);
+
+	/*  The rest of the run does nothing, and ends at the end of its
+	    block (or right away, one instruction at a time):  */
+	cpu->cd.mips.next_ic = &nothing_call;
+	cpu->dyntrans_chunk = cpu->n_translated_instrs + 1;
+	return 1;
+}
+
+
 #include "memory_mips.c"
 
 

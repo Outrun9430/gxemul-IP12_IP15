@@ -366,10 +366,11 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 			struct DYNTRANS_IC *ic;
 
 			/*  Close to a device event: one instruction at a
-			    time, to stop right at it.  */
-			if (cpu->dyntrans_chunk < N_SAFE_DYNTRANS_LIMIT &&
+			    time, to stop right at it.  (Or when a device
+			    wants exact instruction counts.)  */
+			if ((cpu->dyntrans_chunk < N_SAFE_DYNTRANS_LIMIT &&
 			    cpu->dyntrans_chunk - cpu->n_translated_instrs
-			    < 120) {
+			    < 120) || cpu->ninstrs < cpu->exact_count_until) {
 				while (cpu->n_translated_instrs <
 				    cpu->dyntrans_chunk &&
 				    !about_to_enter_single_step) {

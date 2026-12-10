@@ -331,6 +331,7 @@ int mips_cpu_disassemble_instr(struct cpu *cpu, unsigned char *instr,
 void mips_cpu_reset(struct cpu *cpu);
 void mips_cpu_set_r3000_cache_sizes(struct cpu *cpu, int icache_size,
 	int dcache_size);
+int mips_cpu_stop_after_instr(struct cpu *cpu);
 void mips_cpu_exception(struct cpu *cpu, int exccode, int tlb, uint64_t vaddr,
         /*  uint64_t pagemask,  */  int coproc_nr, uint64_t vaddr_vpn2,
         int vaddr_asid, int x_64);
