@@ -310,6 +310,7 @@ struct ip12_data {
 
 	/*  Input: the SSI receives on its own clock (asynchronous mode).  */
 	int		audio_in_rate;
+	int		aes_rate;	/*  the emulated AES source's rate  */
 	int64_t		rx_next;	/*  cycle of the next received word  */
 	double		rx_frac;
 	int		rx_slot;	/*  0 = left, 1 = right  */
@@ -751,8 +752,8 @@ static void dsp_audio_rate_update(struct ip12_data *d);
 /*
  *  The chip's serial clocks: register $02 bit 0 runs both, and bit 0 of
  *  the rate registers ($0a output, $09 input) runs each one.  With the
- *  digital input ($02 bit 4) the input clock would come from the AES
- *  input; that is emulated as an AES source sending silence at 48 kHz.
+ *  digital input ($02 bit 4) the input clock comes from the AES
+ *  receiver instead, at the rate of the AES source (see dsp_ssi_rx_word).
  */
 #define	ACHIP_TX_ON(d)	(((d)->achip[0x02] & (d)->achip[0x0a]) & 1)
 #define	ACHIP_RX_ON(d)	(((d)->achip[0x02] & 1) && \
@@ -822,7 +823,9 @@ static void dsp_audio_rate_update(struct ip12_data *d)
 	 *  48000 01, 44100 05, 32000 03, 22050 15, 16000 21, 11025 35, 8000 51.
 	 */
 	int rate = achip_rate(d->achip[0x0a]);
-	int in_rate = achip_rate(d->achip[0x09]);	/*  AL_INPUT_RATE  */
+	/*  AL_INPUT_RATE, or with the digital input the AES source's rate  */
+	int in_rate = (d->achip[0x02] & 0x10)? d->aes_rate :
+	    achip_rate(d->achip[0x09]);
 
 	if (rate != d->audio_rate) {
 		dsp_flush_audio(d);
@@ -873,8 +876,15 @@ static void dsp_ssi_word(struct ip12_data *d)
  *  AL_LEFT/RIGHT_INPUT_ATTEN / 4), and $00 bits 1-0 the source (1 line,
  *  2 microphone); $02 bit 4 selects the digital input.  Line and
  *  microphone both come from the host's input (with the microphone, the
- *  microcode itself uses the left channel for both and adds 24 dB); the
- *  digital input is silent.
+ *  microcode itself uses the left channel for both and adds 24 dB).
+ *
+ *  The digital input: the AES receiver needs no setting up and has no
+ *  status the microcode reads (switching to it only stops the codec's
+ *  input clock and sets $02 bit 4; the receiver then clocks the SSI).
+ *  It is emulated as a locked receiver whose source is the same host
+ *  input (GXEMUL_AUDIO_IN), at GXEMUL_AES_RATE (default 48000), passed
+ *  through bit for bit: no attenuation and no resampling beyond the
+ *  host input's own conversion to that rate.
  */
 static void dsp_ssi_rx_word(struct ip12_data *d)
 {
@@ -889,7 +899,7 @@ static void dsp_ssi_rx_word(struct ip12_data *d)
 	d->rx_slot ^= 1;
 
 	if (d->achip[0x02] & 0x10)
-		v = 0;
+		v = d->in_buf[d->in_i * 2 + c];
 	else
 		v = (int)(((int64_t) d->in_buf[d->in_i * 2 + c] *
 		    d->in_gain[d->achip[c] >> 2]) >> 16);	/*  $00 L, $01 R  */
@@ -1012,6 +1022,10 @@ static void dsp_init(struct ip12_data *d)
 	d->dsp_dma_done = -1;
 	d->audio = audio_out_new();
 	d->audio_in = audio_in_new();
+	s = getenv("GXEMUL_AES_RATE");
+	d->aes_rate = s != NULL? atoi(s) : 48000;
+	if (d->aes_rate < 8000 || d->aes_rate > 48000)
+		d->aes_rate = 48000;
 
 	/*  Input attenuation: 1.5 dB per step (the codec is not identified;
 	    this is the usual step of 6-bit codec gain registers).  */
