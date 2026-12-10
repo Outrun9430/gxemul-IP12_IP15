@@ -283,9 +283,10 @@
 
 /*
  *  The board's switches: 0x84 has the PROM run no diagnostics after the
- *  first cache test.  Its full memory test needs the data cache to hold
- *  the PROM's stack (which GXemul does not emulate): when the cache test
- *  fails, it falls back to a test of all memory that overwrites the stack.
+ *  first cache test.  Without it, the data cache tests pass, but the
+ *  instruction cache test needs instruction fetches to fill the I-cache
+ *  (not emulated, see IP15.md); when the cache test fails, the PROM falls
+ *  back to a test of all memory that overwrites its stack.
  */
 #define	NODIAG_SWITCH_PATTERN	0x84
 #define	PIT_CLOCK		3686400.0
@@ -336,6 +337,7 @@ struct ip15_board {
 	struct timeval	pit_epoch;
 	double		pit_now;	/*  the timer's time, in seconds  */
 	uint64_t	pit_instrs;	/*  instructions at pit_now  */
+	double		pit_io_time;	/*  of register accesses since  */
 	int		timer_asserted[2];
 
 	/*  The sync bus controller:  */
@@ -484,14 +486,31 @@ static void board_lines(struct ip15_board *d)
  *  instructions, they get what they get on the real machine.  (Their delay
  *  loops are then shorter in host time, as all code is.)
  *
- *  The instruction count is exact to about 120 instructions only (see
- *  n_translated_instrs), and an access to the timer takes
- *  PIT_ACCESS_TIME at least, so that none of the results is zero: with N
- *  counts, the PROM's delay factor is 2 * floor(0.208 * N), and the
- *  factor of IRIX 4.0.5's sash is floor(0.0527 * N).  6 microseconds are
- *  22 counts.
+ *  An access to the timer takes PIT_ACCESS_TIME at least, so that none of
+ *  the results is zero: with N counts, the PROM's delay factor is
+ *  2 * floor(0.208 * N), and the factor of IRIX 4.0.5's sash is
+ *  floor(0.0527 * N).  6 microseconds are 22 counts.
+ *
+ *  The instruction count of a CPU is exact to about 120 instructions only
+ *  (see n_translated_instrs), which is 11 counts in the 1024 instructions
+ *  that IRIX 3.3's _ticksper1024inst() times.  Its findcpufreq() takes 100
+ *  to 1000 counts only, and says 33 MHz for 106 counts or more, so that
+ *  such a CPU was sometimes "33 MHZ IP7" in hinv (mostly after a reboot,
+ *  when a CPU's turn ended in the middle).  So when counter 2 gets a new
+ *  mode or count, its CPU ends its run, and runs one instruction at a
+ *  time, with exact counts, for the next PIT_EXACT_INSTRS instructions
+ *  (see cpu->exact_count_until).
+ *
+ *  Each access to the CPU board's own registers (the MP status register,
+ *  the timer, the DUARTs, ...) takes PIT_REG_ACCESS_TIME, as an uncached
+ *  access there takes about a microsecond on the real board: what
+ *  _ticksper1024inst() times includes one such read and the access to the
+ *  timer that ends it, which makes the 94 counts of its loop at 40 MHz the
+ *  100 or more that findcpufreq() expects (103 counts: 40 MHz).
  */
 #define	PIT_ACCESS_TIME		0.000006
+#define	PIT_REG_ACCESS_TIME	0.000001
+#define	PIT_EXACT_INSTRS	100000
 
 /*  The time of an instruction of the IP15's 40 MHz R3000A:  */
 #define	PIT_INSTR_TIME		(1.0 / 40000000.0)
@@ -532,9 +551,10 @@ static void pit_advance(struct cpu *cpu, struct ip15_board *d)
 {
 	uint64_t now = pit_instrs(cpu);
 	int64_t n = (int64_t) (now - d->pit_instrs);
-	double t = n > 0? n * pit_instr_time(cpu) : 0.0;
+	double t = (n > 0? n * pit_instr_time(cpu) : 0.0) + d->pit_io_time;
 
 	d->pit_instrs = now;
+	d->pit_io_time = 0.0;
 	d->pit_now += t < PIT_ACCESS_TIME? PIT_ACCESS_TIME : t;
 }
 
@@ -547,6 +567,8 @@ static void pit_run(struct cpu *cpu, struct ip15_board *d)
 	d->pit_instrs = now;
 	if (n > 0)
 		d->pit_now += n * pit_instr_time(cpu);
+	d->pit_now += d->pit_io_time;
+	d->pit_io_time = 0.0;
 }
 
 static double pit_elapsed(struct ip15_board *d, struct pit_counter *c)
@@ -605,6 +627,16 @@ static void pit_restart(struct ip15_board *d, int nr)
 	}
 }
 
+/*  Counter 2 gets a new mode or count: the CPU is about to time its own
+    code with it, so its instructions are counted exactly for a while.  */
+static void pit_exact(struct cpu *cpu)
+{
+	if (cpu->ninstrs >= cpu->exact_count_until &&
+	    !mips_cpu_stop_after_instr(cpu))
+		return;
+	cpu->exact_count_until = pit_instrs(cpu) + PIT_EXACT_INSTRS;
+}
+
 static void pit_write(struct cpu *cpu, struct ip15_board *d, int reg,
 	uint8_t idata)
 {
@@ -612,6 +644,8 @@ static void pit_write(struct cpu *cpu, struct ip15_board *d, int reg,
 	int nr;
 
 	pit_advance(cpu, d);
+	if (reg == 2 || (reg == 3 && (idata >> 6) == 2))
+		pit_exact(cpu);
 
 	if (reg == 3) {
 		nr = idata >> 6;
@@ -1563,6 +1597,11 @@ DEVICE_ACCESS(sgi_ip15)
 
 DEVICE_ACCESS(sgi_ip15_cpu)
 {
+	/*  The board's own registers take about a microsecond:  */
+	if (relative_addr + IP15_CPU_BASE >= MPSR_ADDR)
+		ip15_board((struct ip15_data *) extra, cpu)->pit_io_time +=
+		    PIT_REG_ACCESS_TIME;
+
 	return dev_sgi_ip15_access(cpu, mem, relative_addr + IP15_CPU_BASE,
 	    data, len, writeflag, extra);
 }

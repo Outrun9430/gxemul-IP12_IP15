@@ -236,6 +236,15 @@ int MEMORY_RW(struct cpu *cpu, struct memory *mem, uint64_t vaddr,
 
 #ifdef MEM_MIPS
 	/*
+	 *  RAM that the board also sees at another physical address (a
+	 *  mirror) is the same RAM for the cache models below.
+	 */
+	if (cpu->cd.mips.r3000_stale != NULL && !(misc_flags & PHYSICAL) &&
+	    paddr >= cpu->cd.mips.r3000_stale->mirror_base &&
+	    paddr < cpu->cd.mips.r3000_stale->mirror_end)
+		paddr -= cpu->cd.mips.r3000_stale->mirror_base;
+
+	/*
 	 *  While an R2000/R3000's caches are isolated, no load or store
 	 *  reaches memory or a device.  (The SGI Personal IRIS PROM flushes
 	 *  the caches by storing through kseg0 at 0x9f000000, which is where
@@ -244,6 +253,9 @@ int MEMORY_RW(struct cpu *cpu, struct memory *mem, uint64_t vaddr,
 	if (cpu->cd.mips.cpu_type.mmu_model == MMU3K &&
 	    !(misc_flags & PHYSICAL) && cache == CACHE_DATA &&
 	    cpu->cd.mips.coproc[0]->reg[COP0_STATUS] & MIPS1_ISOL_CACHES &&
+	    !(cpu->cd.mips.r3000_stale != NULL &&
+	      cpu->cd.mips.r3000_stale->uncached_bypass &&
+	      (vaddr & 0xe0000000ULL) == 0xa0000000ULL) &&
 	    memory_cache_R3000(cpu, cache, paddr, writeflag, len, data))
 		goto do_return_ok;
 #endif
@@ -433,8 +445,9 @@ not just the device in question.
 		if (!(misc_flags & PHYSICAL) && cache != CACHE_NONE &&
 		    (!((vaddr & 0xffffffffULL) >= 0xa0000000ULL &&
 		      (vaddr & 0xffffffffULL) <= 0xbfffffffULL) ||
-		     cpu->cd.mips.coproc[0]->reg[COP0_STATUS] &
-		     MIPS1_ISOL_CACHES)) {
+		     (cpu->cd.mips.coproc[0]->reg[COP0_STATUS] &
+		     MIPS1_ISOL_CACHES && !(cpu->cd.mips.r3000_stale != NULL
+		     && cpu->cd.mips.r3000_stale->uncached_bypass)))) {
 			if (memory_cache_R3000(cpu, cache, paddr,
 			    writeflag, len, data))
 				goto do_return_ok;
