@@ -96,6 +96,7 @@ struct gt_cx {
 	int		zbuffer;	/*  zbuffer(): GM variable 0xfa2  */
 	uint32_t	reg_5;		/*  GM register 5: the raster mode  */
 	int		dbl;		/*  has drawn to the back buffer  */
+	uint16_t	ls;		/*  the line style (GM variable 0xfaa)  */
 	int		zon;		/*  the primitive has a z plane:  */
 	float		za, zb, zc;	/*  z = za x + zb y + zc  */
 	uint16_t	pat[16];	/*  rows from the bottom, MSB left  */
@@ -151,6 +152,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->vp[2] = GT_YSIZE / 2.0; c->vp[3] = GT_YSIZE / 2.0;
 	c->mask[0] = c->mask[1] = c->mask[2] = 0xff;
 	c->reg_a = 0x841;
+	c->ls = 0xffff;
 	c->wid = -1;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
 	c->my0 = 0; c->my1 = GT_YSIZE - 1;
@@ -194,10 +196,20 @@ static void gt_dirty(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 }
 
 /*  A horizontal span, GL coordinates (y from the bottom), x1 included.  */
+/*  logicop(): register 5 bit 0x8000 turns it on, bits 20-23 hold the GL
+    operation with its bits reversed, so the result's bit for source
+    bit s and destination bit d is bit 2s + d of the field.  */
+#define	GT_LOGIC_ON	0x8000
+static inline unsigned gt_logic(unsigned op, unsigned s, unsigned d)
+{
+	return ((op & 1)? ~s & ~d : 0) | ((op & 2)? ~s & d : 0) |
+	    ((op & 4)? s & ~d : 0) | ((op & 8)? s & d : 0);
+}
+
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
 	unsigned char *p, *q;
-	int x, fy, i;
+	int x, fy, i, lop = (c->reg_5 & GT_LOGIC_ON)? (c->reg_5 >> 20) & 15 : 3 << 2;
 
 	if (y < c->my0 || y > c->my1)
 		return;
@@ -212,7 +224,8 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	if ((c->reg_f & 0x1a0) == 0x1a0 && (c->reg_a & 0xf) != 0) {
 		for (x = x0; x <= x1; x++)
 			if (!c->pat_on || (c->pat[y & 15] & (0x8000 >> (x & 15))))
-				g->ovl[fy][x] = c->ci & 0xf;
+				g->ovl[fy][x] = gt_logic(lop, c->ci,
+				    g->ovl[fy][x]) & 0xf;
 		gt_dirty(g, x0, fy, x1, fy);
 		return;
 	}
@@ -241,11 +254,11 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		}
 		for (i = 0; i < 3; i++) {
 			if (c->reg_a & 1)
-				p[i] = (p[i] & ~c->mask[i]) |
-				    (c->rgb[i] & c->mask[i]);
+				p[i] = (p[i] & ~c->mask[i]) | (c->mask[i] &
+				    gt_logic(lop, c->rgb[i], p[i]));
 			if (c->reg_a & 2)
-				q[i] = (q[i] & ~c->mask[i]) |
-				    (c->rgb[i] & c->mask[i]);
+				q[i] = (q[i] & ~c->mask[i]) | (c->mask[i] &
+				    gt_logic(lop, c->rgb[i], q[i]));
 		}
 	}
 	gt_dirty(g, x0, fy, x1, fy);
@@ -257,15 +270,17 @@ static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 	int x0 = (int) (fx0 + 0.5), y0 = (int) (fy0 + 0.5);
 	int x1 = (int) (fx1 + 0.5), y1 = (int) (fy1 + 0.5);
 	int dx = abs(x1 - x0), dy = -abs(y1 - y0);
-	int sx = x0 < x1? 1 : -1, sy = y0 < y1? 1 : -1, err = dx + dy, n = 0;
-
+	int sx = x0 < x1? 1 : -1, sy = y0 < y1? 1 : -1, err = dx + dy, n = 0, e2;
 
 	for (;;) {
-		gt_span(g, c, x0, x0, y0);
+		/*  The line style: bit 15 first, a pixel a bit.  */
+		if (c->ls & (0x8000 >> (n & 15)))
+			gt_span(g, c, x0, x0, y0);
 		if ((x0 == x1 && y0 == y1) || ++n > 4 * (GT_XSIZE + GT_YSIZE))
 			break;
-		if (2 * err >= dy) { err += dy; x0 += sx; }
-		if (2 * err <= dx) { err += dx; y0 += sy; }
+		e2 = 2 * err;		/*  both tests on the same error  */
+		if (e2 >= dy) { err += dy; x0 += sx; }
+		if (e2 <= dx) { err += dx; y0 += sy; }
 	}
 }
 
@@ -273,7 +288,7 @@ static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
 	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY];
-	int n = c->npoly, i, j, y, k = 0, spans = 0, flat;
+	int n = c->npoly, i, j, y, k = 0, spans = 0, flat, thin;
 
 	if (n < 3)
 		return;
@@ -298,6 +313,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 		if (c->py[i] < ymin) ymin = c->py[i];
 		if (c->py[i] > ymax) ymax = c->py[i];
 	}
+	thin = ymax - ymin < 1.0;
 	if (ymin < 0) ymin = 0;
 	if (ymax > GT_YSIZE - 1) ymax = GT_YSIZE - 1;
 
@@ -330,7 +346,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	for (i = 0; i < c->nh; i++)
 		if (c->hw[i] != 1.0 || c->hz[i] != 0.0)
 			flat = 0;
-	if (spans == 0 || (flat && k == 0))
+	if ((spans == 0 && (thin || flat)) || (flat && k == 0))
 		for (i = 0, j = n - 1; i < n; j = i++)
 			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i]);
 	c->zon = 0;
@@ -354,34 +370,89 @@ static void gt_project(struct gt_cx *c, float x, float y, float w,
 /*  In front of the near plane (z >= -w), with w > 0: d >= 0.  */
 #define	GT_NEAR(z, w)	(((z) + (w) < (w)? (z) + (w) : (w)) - GT_WMIN)
 
-/*  Clips the polygon's vertices to the near plane and puts them on the
+/*  The clip planes, as distances that are >= 0 inside: the near plane
+    (z >= -w), w > 0, and a guard band at twice the viewport in x and y
+    (the screen mask does the rest), so that what lies just in front of
+    the eye does not reach the rasterizer as huge coordinates.  */
+#define	GT_NPLANES	6
+static float gt_plane(int p, const float *v)
+{
+	switch (p) {
+	case 0: return v[2] + v[3] - GT_WMIN;
+	case 1: return v[3] - GT_WMIN;
+	case 2: return 2 * v[3] - v[0];
+	case 3: return 2 * v[3] + v[0];
+	case 4: return 2 * v[3] - v[1];
+	default: return 2 * v[3] + v[1];
+	}
+}
+
+/*  Clips the polygon's vertices to the view volume and puts them on the
     screen, in px, py, pz and npoly.  */
 static void gt_poly_project(struct gt_cx *c)
 {
-	int i, j, n = 0;
+	float a[GT_MAXPOLY][4], b[GT_MAXPOLY][4];
+	float (*in)[4] = a, (*out)[4] = b, (*t)[4];
+	int i, j, k, p, n = c->nh, m;
 
-	for (i = 0; i < c->nh; i++) {
-		float di, dj;
-		j = (i + 1) % c->nh;
-		di = GT_NEAR(c->hz[i], c->hw[i]);
-		dj = GT_NEAR(c->hz[j], c->hw[j]);
-		if (di >= 0 && n < GT_MAXPOLY) {
-			gt_project(c, c->hx[i], c->hy[i], c->hw[i],
-			    &c->px[n], &c->py[n]);
-			c->pz[n] = c->hz[i] / c->hw[i];
-			n ++;
+	for (i = 0; i < n; i++) {
+		a[i][0] = c->hx[i]; a[i][1] = c->hy[i];
+		a[i][2] = c->hz[i]; a[i][3] = c->hw[i];
+	}
+	for (p = 0; p < GT_NPLANES && n > 0; p++) {
+		m = 0;
+		for (i = 0; i < n; i++) {
+			float di, dj;
+			j = (i + 1) % n;
+			di = gt_plane(p, in[i]);
+			dj = gt_plane(p, in[j]);
+			if (di >= 0 && m < GT_MAXPOLY)
+				memcpy(out[m++], in[i], sizeof(in[i]));
+			if ((di >= 0) != (dj >= 0) && m < GT_MAXPOLY) {
+				float f = di / (di - dj);
+				for (k = 0; k < 4; k++)
+					out[m][k] = in[i][k] + f * (in[j][k] - in[i][k]);
+				m ++;
+			}
 		}
-		if ((di >= 0) != (dj >= 0) && n < GT_MAXPOLY) {
-			float t = di / (di - dj);
-			float w = c->hw[i] + t * (c->hw[j] - c->hw[i]);
-			gt_project(c, c->hx[i] + t * (c->hx[j] - c->hx[i]),
-			    c->hy[i] + t * (c->hy[j] - c->hy[i]), w,
-			    &c->px[n], &c->py[n]);
-			c->pz[n] = (c->hz[i] + t * (c->hz[j] - c->hz[i])) / w;
-			n ++;
-		}
+		t = in; in = out; out = t;
+		n = m;
+	}
+	for (i = 0; i < n; i++) {
+		gt_project(c, in[i][0], in[i][1], in[i][3], &c->px[i], &c->py[i]);
+		c->pz[i] = in[i][2] / in[i][3];
 	}
 	c->npoly = n;
+}
+
+/*  Clips the line a-b (x, y, z, w) to the view volume; 0 if nothing is
+    left.  */
+static int gt_line_clip(float *a, float *b)
+{
+	float t0 = 0, t1 = 1, d[4];
+	int p, k;
+
+	for (p = 0; p < GT_NPLANES; p++) {
+		float da = gt_plane(p, a), db = gt_plane(p, b);
+		if (da < 0 && db < 0)
+			return 0;
+		if (da < 0) {
+			float t = da / (da - db);
+			if (t > t0) t0 = t;
+		} else if (db < 0) {
+			float t = da / (da - db);
+			if (t < t1) t1 = t;
+		}
+	}
+	if (t0 > t1)
+		return 0;
+	for (k = 0; k < 4; k++)
+		d[k] = b[k] - a[k];
+	for (k = 0; k < 4; k++) {
+		b[k] = a[k] + t1 * d[k];
+		a[k] = a[k] + t0 * d[k];
+	}
+	return 1;
 }
 
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
@@ -396,23 +467,17 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 
 	switch (c->mode) {
 	case V_DRAW:
-		/*  The part of the line in front of the eye.  */
-		ax = c->lhx; ay = c->lhy; bx = tx; by = ty;
-		if (GT_NEAR(c->lhz, c->lhw) >= 0 || GT_NEAR(tz, tw) >= 0) {
-			float aw = c->lhw, bw = tw;
-			float da = GT_NEAR(c->lhz, c->lhw), db = GT_NEAR(tz, tw);
-			if (da < 0) {
-				float t = da / (da - db);
-				ax += t * (bx - ax); ay += t * (by - ay);
-				aw += t * (bw - aw);
-			} else if (db < 0) {
-				float t = db / (db - da);
-				bx += t * (ax - bx); by += t * (ay - by);
-				bw += t * (aw - bw);
+		/*  The part of the line in the view volume.  */
+		{
+			float la[4], lb[4];
+			la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
+			la[3] = c->lhw;
+			lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
+			if (gt_line_clip(la, lb)) {
+				gt_project(c, la[0], la[1], la[3], &ax, &ay);
+				gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
+				gt_line(g, c, ax, ay, bx, by);
 			}
-			gt_project(c, ax, ay, aw, &ax, &ay);
-			gt_project(c, bx, by, bw, &bx, &by);
-			gt_line(g, c, ax, ay, bx, by);
 		}
 		c->mode = V_MOVE;
 		break;
@@ -747,8 +812,14 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 {
 	struct gt_cx *c = &g->c[g->cx];
 
-	if (var == 0xfa2)
+	switch (var) {
+	case 0xfa2:		/*  zbuffer()  */
 		c->zbuffer = value != 0;
+		break;
+	case 0xfaa:		/*  setlinestyle(): the pattern  */
+		c->ls = value & 0xffff;
+		break;
+	}
 }
 
 /*  gmloadwid(): the current context draws only where the WID is wid.  */
