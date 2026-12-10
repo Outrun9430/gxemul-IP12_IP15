@@ -280,13 +280,11 @@
 #define	RTC_BYTE		(NVRAM_SIZE - 1)
 
 /*
- *  The board's switches: 0x84 has the PROM run no diagnostics after the
- *  first cache test.  Without it, the data cache tests pass, but the
- *  instruction cache test needs instruction fetches to fill the I-cache
- *  (not emulated, see IP15.md); when the cache test fails, the PROM falls
- *  back to a test of all memory that overwrites its stack.
+ *  The board's switches: 0 by default, so that the PROM runs all of its
+ *  power-on diagnostics (local, caches, full memory, MP caches), which
+ *  pass.  0x84 (NODIAG) has it run none after the first cache test.
  */
-#define	NODIAG_SWITCH_PATTERN	0x84
+#define	DEFAULT_SWITCHES	0x00
 #define	PIT_CLOCK		3686400.0
 #define	PIT_ADDR		0x1f600000
 #define	TIM0_ACK_ADDR		0x1f100000
@@ -1816,7 +1814,7 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	d->nvram_file = machine->nvram_filename;
 	nvram_load(d);
 
-	d->switches = NODIAG_SWITCH_PATTERN;
+	d->switches = DEFAULT_SWITCHES;
 	if (getenv("GXEMUL_IP15_SWITCHES") != NULL)
 		d->switches = strtoul(getenv("GXEMUL_IP15_SWITCHES"), NULL, 0);
 

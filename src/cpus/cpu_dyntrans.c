@@ -694,6 +694,9 @@ void DYNTRANS_PC_TO_POINTERS_GENERIC(struct cpu *cpu)
 	int ok, pagenr, table_index;
 	uint32_t *physpage_entryp;
 	struct DYNTRANS_TC_PHYSPAGE *ppp;
+#ifdef DYNTRANS_MIPS
+	int r3000_icache_fake = 0;
+#endif
 
 #ifdef MODE32
 	int index = DYNTRANS_ADDR_TO_PAGENR(cached_pc);
@@ -803,6 +806,16 @@ void DYNTRANS_PC_TO_POINTERS_GENERIC(struct cpu *cpu)
 
 	physaddr &= ~(DYNTRANS_PAGESIZE - 1);
 
+#ifdef DYNTRANS_MIPS
+	/*  While an R3000's instruction cache is emulated (cpu_mips.c),
+	    code at cached addresses has translation pages of its own:  */
+	if (cpu->cd.mips.r3000_stale != NULL &&
+	    mips_r3000_icache_fake(cpu, cached_pc)) {
+		r3000_icache_fake = 1;
+		physaddr |= R3000_ICACHE_FAKE;
+		mips_r3000_icache_add_fake(cpu, physaddr);
+	} else
+#endif
 #ifdef MODE32
 #ifdef DYNTRANS_M88K
 	if (cpu->cd.m88k.cr[M88K_CR_PSR] & M88K_PSR_MODE)
@@ -883,6 +896,11 @@ void DYNTRANS_PC_TO_POINTERS_GENERIC(struct cpu *cpu)
 
 	/*  Here, ppp points to a valid physical page struct.  */
 
+#ifdef DYNTRANS_MIPS
+	if (r3000_icache_fake)
+		;
+	else
+#endif
 #ifdef MODE32
 #ifdef DYNTRANS_M88K
 	if (cpu->cd.m88k.cr[M88K_CR_PSR] & M88K_PSR_MODE)

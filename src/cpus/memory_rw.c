@@ -244,6 +244,12 @@ int MEMORY_RW(struct cpu *cpu, struct memory *mem, uint64_t vaddr,
 	    paddr < cpu->cd.mips.r3000_stale->mirror_end)
 		paddr -= cpu->cd.mips.r3000_stale->mirror_base;
 
+	/*  The instruction cache, while a guest tests it (see cpu_mips.c):  */
+	if (cpu->cd.mips.r3000_stale != NULL && cache == CACHE_INSTRUCTION &&
+	    writeflag == MEM_READ && !(misc_flags & PHYSICAL) &&
+	    mips_r3000_icache_fake(cpu, vaddr))
+		return mips_r3000_icache_fetch(cpu, paddr, data, len);
+
 	/*
 	 *  While an R2000/R3000's caches are isolated, no load or store
 	 *  reaches memory or a device.  (The SGI Personal IRIS PROM flushes

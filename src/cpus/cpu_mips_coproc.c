@@ -949,7 +949,8 @@ void coproc_register_write(struct cpu *cpu,
 				if (tmp & MIPS1_ISOL_CACHES) {
 					cpu->invalidate_translation_caches(
 					    cpu, 0, INVALIDATE_ALL);
-				}
+				} else if (cpu->cd.mips.icache_dirty)
+					mips_r3000_icache_flush_fake(cpu);
 			}
 
 			/*  Swapping the caches makes the instruction cache the
