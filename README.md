@@ -43,8 +43,8 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | GR1 graphics with DMA: 4Sight, window manager, Alias 3.1 | Works |
 | SEEQ 8003 Ethernet: ping, telnet, SMTP, file transfer | Works |
 | DSP56001 audio: playback and recording, 8 to 48 kHz, through SDL2 | Works |
-| Digital (AES) audio input | Not emulated (records silence) |
-| Data cache contents | Not emulated (PROM cache test fails; IRIX does not mind) |
+| Digital (AES) audio input: always locked, fed from `GXEMUL_AUDIO_IN` (opt-in) | Works |
+| Data cache contents (the PROM cache test passes) | Works |
 
 ### IP15: POWER Series 4D/420, 4D/440 (`"model": "ip15"`)
 
@@ -60,9 +60,10 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | GT textport (80×40 on 1280×1024) for the PROM, sash and IRIX | Works |
 | 4Sight and the GL, drawn at a high level | Partial: desktop, shells, menus, Cube, Insect, Jello; Flip Logo, ButtonFly, Curve and Arena draw little or nothing |
 | GL lighting, most readbacks, rectcopy, `mapcolor` recolouring | Not yet |
-| CPU speed timing | Partial: after a reboot from IRIX, `hinv` can list a CPU as 33 MHz |
+| 8254 CPU speed timing: 40 MHz on every CPU, also after a reboot from IRIX | Works |
 | VME boards (bus is empty), VGX graphics, the GT's own GM/GE/RE processors | Not emulated |
-| Data cache contents | Not emulated (hence NODIAG) |
+| Data cache contents (the PROM data cache tests pass) | Works |
+| Instruction cache contents | Not emulated (the PROM I-cache test fails, hence NODIAG) |
 
 ## Download
 
@@ -72,7 +73,7 @@ unpack `gxemul-rp-<version>-windows-x86_64.zip` and run `gxemul.exe` (it comes w
 
 Release tags are `v<upstream GXemul version>-sgi.N`: `1.0.36` is the GXemul release
 the fork is based on and `N` counts the fork's releases, which cover the IP6, IP12 and
-IP15 together. The latest is `v1.0.36-sgi.8`; it follows the older `v1.0.36-ip12…` and
+IP15 together. The latest is `v1.0.36-sgi.9`; it follows the older `v1.0.36-ip12…` and
 `v1.0.36-ip15…` tags. `gxemul` reports the tag without the `v` as its version.
 
 ## Get IRIX running
@@ -80,7 +81,7 @@ IP15 together. The latest is `v1.0.36-sgi.8`; it follows the older `v1.0.36-ip12
 GXemul does not include SGI's PROMs or IRIX. Ready-to-boot IRIX 3.3.2 disk images,
 PROM images and machine configurations are collected in
 [Outrun9430/alias31-irix-rescue](https://github.com/Outrun9430/alias31-irix-rescue)
-(the 4D/20 and the 4D/35 with Alias 3.1; POWER Series material is being added).
+(the 4D/20 and the 4D/35 with Alias 3.1, and a POWER Series 4D/420 and 4D/440 package).
 
 Then run `gxemul machine.json`. Example configurations, and how the disks were
 installed, are in [IP12.md](IP12.md) and [IP15.md](IP15.md).
@@ -92,7 +93,7 @@ shell with gcc, make and SDL2 for UCRT64:
 
 ```
 pacman -S make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sdl2-compat
-SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION=1.0.36-sgi.8 \
+SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION=1.0.36-sgi.9 \
   CC=gcc CC_FOR_BUILD=gcc ./configure
 make
 ```
