@@ -50,7 +50,7 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 
 | Part | Status |
 |---|---|
-| Real CPU board PROM (Version 4.0 IP7 OPT): diagnostics (with NODIAG), MP debugger | Works |
+| Real CPU board PROM (Version 4.0 IP7 OPT): all power-on diagnostics (no NODIAG needed), MP debugger | Works |
 | IO3 boot monitor PROMs | Replaced by a sash image from `experiments/sgi_ip15_mkioprom.py` (real dumps untried) |
 | IRIX 3.3.2, multi-user, serial console | Works |
 | Multiprocessing: 2 CPUs (4D/420) and 4 CPUs (4D/440), `mpadmin`, `runon` | Works |
@@ -63,7 +63,7 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | 8254 CPU speed timing: 40 MHz on every CPU, also after a reboot from IRIX | Works |
 | VME boards (bus is empty), VGX graphics, the GT's own GM/GE/RE processors | Not emulated |
 | Data cache contents (the PROM data cache tests pass) | Works |
-| Instruction cache contents | Not emulated (the PROM I-cache test fails, hence NODIAG) |
+| Instruction cache contents (the PROM I-cache test passes) | Works |
 
 ## Download
 

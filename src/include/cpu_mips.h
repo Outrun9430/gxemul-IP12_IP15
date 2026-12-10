@@ -219,6 +219,10 @@ struct r3000_stale {
 	int64_t		iso_when;
 };
 
+#define	R3000_ICACHE_FAKE	0x80000000
+#define	R3000_ICACHE_MAX_FAKE	256
+#define	R3000_ICACHE_LIFETIME	2000000
+
 /*  What memory_r3000_stale() tells memory_rw about the page:  */
 #define	R3000_STALE_NO_MAP	1	/*  no direct loads and stores  */
 #define	R3000_STALE_READONLY	2	/*  no direct stores  */
@@ -274,6 +278,19 @@ struct mips_cpu {
 
 	/*  The pc of the last read of the R2000/R3000 Random register:  */
 	uint64_t	random_read_pc;
+
+	/*
+	 *  The R2000/R3000 instruction cache, while a guest tests it (see
+	 *  mips_r3000_icache_fetch()): until icache_until (instructions),
+	 *  code at cached addresses is translated on pages of their own
+	 *  (physical address | R3000_ICACHE_FAKE), from what the cache
+	 *  has.  icache_dirty: the cache was written while isolated, so
+	 *  those translations go when the isolation ends.
+	 */
+	int64_t		icache_until;
+	int		icache_dirty;
+	int		icache_n_fake;
+	uint32_t	icache_fake[R3000_ICACHE_MAX_FAKE];
 
 	/*  An rfe in the delay slot of a jr enabled a pending interrupt:  */
 	int		rfe_interrupt;
@@ -380,6 +397,11 @@ void coproc_function(struct cpu *cpu, struct mips_coproc *cp, int cpnr,
 
 /*  memory_mips.c:  */
 void mips_r3000_swap_stale(struct cpu *cpu);
+int mips_r3000_icache_fake(struct cpu *cpu, uint64_t pc);
+void mips_r3000_icache_add_fake(struct cpu *cpu, uint64_t physpage);
+void mips_r3000_icache_flush_fake(struct cpu *cpu);
+int mips_r3000_icache_fetch(struct cpu *cpu, uint64_t paddr,
+	unsigned char *data, size_t len);
 int memory_r3000_stale(struct cpu *cpu, uint64_t vaddr, uint64_t paddr,
 	int writeflag, size_t len, unsigned char *data, int *mapflags);
 int memory_cache_R3000(struct cpu *cpu, int cache, uint64_t paddr,

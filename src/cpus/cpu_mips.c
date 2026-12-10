@@ -1816,6 +1816,95 @@ void mips_r3000_swap_stale(struct cpu *cpu)
 
 
 /*
+ *  The R2000/R3000 instruction cache.
+ *
+ *  Code normally runs from memory: guests flush the instruction cache
+ *  (with stores of part of a word while it is isolated and swapped) when
+ *  code changes.  The SGI POWER Series PROM's cache test goes further: it
+ *  fills the whole cache with words of its own (stores of whole words),
+ *  runs code through kseg0 and reads back what that put in the cache,
+ *  and runs instructions that it stored into the cache, which memory does
+ *  not have.  So for R3000_ICACHE_LIFETIME instructions after such a
+ *  store, code at cached addresses (not kseg1) is translated on pages of
+ *  its own (physical address | R3000_ICACHE_FAKE, never mapped for the
+ *  quick lookup), one instruction at a time as it runs (no read-ahead),
+ *  through mips_r3000_icache_fetch(): a hit runs the cache's word, a miss
+ *  fills the line from memory.  When the isolation ends after stores to
+ *  the instruction cache, those translations are dropped.
+ */
+int mips_r3000_icache_fake(struct cpu *cpu, uint64_t pc)
+{
+	return cpu->cd.mips.icache_until > cpu->ninstrs &&
+	    cpu->cd.mips.icache_n_fake < R3000_ICACHE_MAX_FAKE &&
+	    (pc & 0xe0000000ULL) != 0xa0000000ULL &&
+	    !(cpu->cd.mips.coproc[0]->reg[COP0_STATUS] &
+	    (MIPS1_ISOL_CACHES | MIPS1_SWAP_CACHES));
+}
+
+void mips_r3000_icache_add_fake(struct cpu *cpu, uint64_t physpage)
+{
+	int i;
+
+	for (i = 0; i < cpu->cd.mips.icache_n_fake; i++)
+		if (cpu->cd.mips.icache_fake[i] == (uint32_t) physpage)
+			return;
+	if (i < R3000_ICACHE_MAX_FAKE)
+		cpu->cd.mips.icache_fake[cpu->cd.mips.icache_n_fake ++] =
+		    (uint32_t) physpage;
+}
+
+void mips_r3000_icache_flush_fake(struct cpu *cpu)
+{
+	int i;
+
+	cpu->cd.mips.icache_dirty = 0;
+	for (i = 0; i < cpu->cd.mips.icache_n_fake; i++)
+		cpu->invalidate_code_translation(cpu,
+		    cpu->cd.mips.icache_fake[i], INVALIDATE_PADDR);
+	cpu->cd.mips.icache_n_fake = 0;
+}
+
+/*
+ *  mips_r3000_icache_fetch():
+ *
+ *  An instruction fetch at a cached address while the instruction cache
+ *  is emulated (see above).  Returns what memory_rw returns.
+ */
+int mips_r3000_icache_fetch(struct cpu *cpu, uint64_t paddr,
+	unsigned char *data, size_t len)
+{
+	struct r3000_cache_line *lines = (struct r3000_cache_line *)
+	    cpu->cd.mips.cache_tags[CACHE_INSTRUCTION];
+	unsigned char *cache = cpu->cd.mips.cache[CACHE_INSTRUCTION];
+	uint32_t mask = cpu->cd.mips.cache_mask[CACHE_INSTRUCTION];
+	uint32_t addr = paddr & mask & ~3;
+	uint32_t tag = paddr & ~(uint64_t) mask;
+	int line = addr / cpu->cd.mips.cache_linesize[CACHE_INSTRUCTION];
+	int res;
+
+	/*  Read-ahead would fill lines of code that does not run:  */
+	if (cpu->translation_readahead)
+		return 0;
+
+	if (len != 4 || (paddr & 3))
+		return cpu->memory_rw(cpu, cpu->mem, paddr, data, len,
+		    MEM_READ, PHYSICAL);
+
+	if (lines[line].tag_valid && lines[line].tag_paddr == tag) {
+		memcpy(data, cache + addr, 4);
+		return 1;
+	}
+
+	res = cpu->memory_rw(cpu, cpu->mem, paddr, data, len, MEM_READ,
+	    PHYSICAL);
+	memcpy(cache + addr, data, 4);
+	lines[line].tag_paddr = tag;
+	lines[line].tag_valid = 1;
+	return res;
+}
+
+
+/*
  *  mips_cpu_reset():
  *
  *  A hardware reset: the CPU starts at the reset vector in kernel mode,

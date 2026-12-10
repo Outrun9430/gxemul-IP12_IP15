@@ -100,6 +100,16 @@ int memory_cache_R3000(struct cpu *cpu, int cache, uint64_t paddr,
 		lines[line].tag_paddr = tag;
 		lines[line].tag_valid = len == 4;
 
+		/*  The instruction cache: translations made from it are
+		    out of date, and a whole word may differ from memory,
+		    which code at cached addresses must then run:  */
+		if (which == CACHE_INSTRUCTION) {
+			cpu->cd.mips.icache_dirty = 1;
+			if (len == 4)
+				cpu->cd.mips.icache_until = cpu->ninstrs +
+				    R3000_ICACHE_LIFETIME;
+		}
+
 		if (cpu->cd.mips.r3000_stale != NULL)
 			r3000_stale_isolated_store(cpu, line, len);
 	}
