@@ -192,6 +192,14 @@
 #define	GMMSG_UCODEUP		56	/*  the microcode runs: graphics usable  */
 #define	GMMSG_CMDDONE		59	/*  a command that the host waits for  */
 #define	GMMSG_CMDDATA		60	/*  the same, with data for the host  */
+#define	GMMSG_FBDATA		61	/*  data: context, last; the kernel copies
+					    buf[4] bytes from buf + 8 of the
+					    context's readback buffer to the
+					    feedback or select buffer  */
+#define	GMMSG_CXDATA		62	/*  data: context, bytes; the kernel
+					    copies that many bytes from host
+					    memory at GM_CXDATA_ADDR  */
+#define	GM_CXDATA_ADDR		0x00103ba8
 
 /*
  *  Command 51 carries a request from grcond's diagnostic layer: words
@@ -885,6 +893,22 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 	case 0x22:	/*  getcolor, getwritemask, gl_dm_save  */
 	case 0x4d:	/*  getgpos  */
 		gm_readback(d, op);
+		break;
+	case 0xc7:
+		/*  The window manager reads another context's state (IRIX
+		    sets flag 8 on that context, puts its number here and
+		    sleeps until message 62).  What the state holds is not
+		    known yet: answer with none.  */
+		if (n == 1 && (fmt >> 2) == 2) {
+			uint8_t reply[8];
+			memset(reply, 0, sizeof(reply));
+			reply[0] = w[0] >> 24; reply[1] = w[0] >> 16;
+			reply[2] = w[0] >> 8; reply[3] = w[0];
+			debugmsg(d->subsys, "", VERBOSITY_INFO,
+			    "context %i's state asked for", (int) w[0]);
+			gm_msg(d, GMMSG_CXDATA, reply, 8);
+			gm_msg_deliver(d);
+		}
 		break;
 	}
 }
