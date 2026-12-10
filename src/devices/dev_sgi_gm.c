@@ -175,6 +175,8 @@
 #define	GMFN_AUXCOLOR		0x14	/*  gl_auxmapcolor (overlay)  */
 #define	GMFN_LOADCURSOR		0x27	/*  gl_loadcursor: 0x400, glyph  */
 #define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
+#define	GMCMD_MODE		0x07	/*  value (hi, lo): zbuffer() and more  */
+#define	GMCMD_CZCLEAR		0x10	/*  czclear(): r, g, b, a  */
 #define	GMCMD_BITMAP		0x65	/*  a character's bitmap (charstr)  */
 #define	GMCMD_VARIABLE		0x08	/*  a GM variable: number, value  */
 #define	GMCMD_CLEAR		0x0d	/*  x0, y0+0x400, x1, y1+0x400, 0, 0  */
@@ -819,6 +821,19 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 			dev_sgi_gt_register(d->gt, d->gmarg[0],
 			    (d->gmarg[2] << 16) | d->gmarg[3]);
 		break;
+	case GMCMD_MODE:
+		if (d->gmarg_n >= 2 && d->gt != NULL)
+			dev_sgi_gt_register(d->gt, 7,
+			    (d->gmarg[0] << 16) | d->gmarg[1]);
+		break;
+	case GMCMD_CZCLEAR:
+		if (d->gmarg_n >= 3 && d->gt != NULL) {
+			uint8_t rgb[3];
+			rgb[0] = d->gmarg[0]; rgb[1] = d->gmarg[1];
+			rgb[2] = d->gmarg[2];
+			dev_sgi_gt_czclear(d->gt, rgb);
+		}
+		break;
 	case GMCMD_BITMAP:
 	case GMCMD_CHARMAP:
 		if (d->gt != NULL)
@@ -931,6 +946,129 @@ static void gm_pipe(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
 		d->tok_n = 0;
 		d->tok_int = 0;
 	}
+}
+
+/*
+ *  The GT's vertex DMA.
+ *
+ *  In immediate mode, IRIX 3.3.2's libgl_s sends v3f(), n3f(), c3f(),
+ *  bgntmesh() and the like through small routines that store to user
+ *  address 0x5000 (physical 0x18000000, which arms the GT) and then store
+ *  a halfword, (GE operation << 8) | count, at the address of the data;
+ *  the GT takes the data from there.  The bus snooping is not emulated:
+ *  the store to 0x18000000 is recognized by its routine in libgl_s, and
+ *  the data is read from the caller's arguments.  (The halfword stores
+ *  still reach memory, so the low halves of two of the caller's words get
+ *  the command codes; libgl's callers do not seem to mind.)
+ */
+enum { DMA_VERT, DMA_NORMAL, DMA_COLOR, DMA_OP };
+enum { T_F, T_I, T_D, T_S };
+static const struct gm_dmafn {
+	uint32_t	start;		/*  the routine in libgl_s  */
+	uint8_t		kind, type, n;	/*  n: coordinates, or the GE op  */
+} gm_dmafns[] = {
+	{ 0x0f0442f8, DMA_COLOR, T_F, 3 },	/*  c3f  */
+	{ 0x0f044310, DMA_COLOR, T_I, 3 },	/*  c3i  */
+	{ 0x0f044328, DMA_COLOR, T_F, 4 },	/*  c4f  */
+	{ 0x0f044340, DMA_COLOR, T_I, 4 },	/*  c4i  */
+	{ 0x0f044358, DMA_NORMAL, T_F, 3 },	/*  n3f  */
+	{ 0x0f044370, DMA_VERT, T_D, 2 },	/*  v2d  */
+	{ 0x0f0443b4, DMA_VERT, T_F, 2 },	/*  v2f  */
+	{ 0x0f0443f8, DMA_VERT, T_I, 2 },	/*  v2i  */
+	{ 0x0f04443c, DMA_VERT, T_D, 3 },	/*  v3d  */
+	{ 0x0f044490, DMA_VERT, T_F, 3 },	/*  v3f  */
+	{ 0x0f0444d4, DMA_VERT, T_I, 3 },	/*  v3i  */
+	{ 0x0f044518, DMA_VERT, T_D, 4 },	/*  v4d  */
+	{ 0x0f04456c, DMA_VERT, T_F, 4 },	/*  v4f  */
+	{ 0x0f0445b0, DMA_VERT, T_I, 4 },	/*  v4i  */
+	{ 0x0f0445f4, DMA_OP, 0, 0x1c },	/*  endpolygon  */
+	{ 0x0f04460c, DMA_OP, 0, 0x1a },	/*  bgnclosedline  */
+	{ 0x0f044624, DMA_OP, 0, 0x1d },	/*  endclosedline  */
+	{ 0x0f04463c, DMA_OP, 0, 0x1b },	/*  bgnline  */
+	{ 0x0f044654, DMA_OP, 0, 0x1e },	/*  endline  */
+	{ 0x0f04466c, DMA_OP, 0, 0x43 },	/*  bgnpoint  */
+	{ 0x0f044684, DMA_OP, 0, 0x3f },	/*  endpoint  */
+	{ 0x0f04469c, DMA_OP, 0, 0x40 },	/*  bgntmesh  */
+	{ 0x0f0446b4, DMA_OP, 0, 0x3e },	/*  endtmesh  */
+	{ 0x0f0446cc, DMA_OP, 0, 0x48 },	/*  swaptmesh  */
+	{ 0x0f0446e4, DMA_OP, 0, 0x40 },	/*  bgnqstrip  */
+	{ 0x0f0446fc, DMA_OP, 0, 0x3e },	/*  endqstrip  */
+	{ 0x0f044714, 0xff, 0, 0 },		/*  v2s ... v4s: the pipe  */
+	{ 0x0f0447b0, DMA_COLOR, T_S, 3 },	/*  c3s  */
+	{ 0x0f0447f4, DMA_COLOR, T_S, 4 },	/*  c4s  */
+	{ 0x0f044838, 0xff, 0, 0 }
+};
+#define	GM_DMA_FIRSTFLAG	0x0f40f48c	/*  set by bgnpolygon()  */
+#define	GM_DMA_ARM		0xac005000	/*  sw zero,0x5000(zero)  */
+
+static int gm_vread(struct cpu *cpu, uint64_t a, unsigned char *b, int len)
+{
+	return cpu->memory_rw(cpu, cpu->mem, a, b, len, MEM_READ,
+	    CACHE_DATA | NO_EXCEPTIONS);
+}
+
+void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d)
+{
+	const struct gm_dmafn *f = NULL;
+	uint64_t pc = cpu->pc, a0 = cpu->cd.mips.gpr[MIPS_GPR_A0];
+	unsigned char b[32];
+	float v[4];
+	size_t i;
+	int what;
+
+	if (d->gt == NULL)
+		return;
+	for (i = 0; i + 1 < sizeof(gm_dmafns) / sizeof(gm_dmafns[0]); i++)
+		if (pc >= gm_dmafns[i].start && pc < gm_dmafns[i + 1].start)
+			f = &gm_dmafns[i];
+	if (f == NULL || f->kind == 0xff || !gm_vread(cpu, pc, b, 4) ||
+	    (uint32_t) ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3])
+	    != GM_DMA_ARM) {
+		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+		    "vertex DMA from an unknown place, pc 0x%08x",
+		    (uint32_t) pc);
+		return;
+	}
+
+	if (f->kind == DMA_OP) {
+		dev_sgi_gt_dma(d->gt, f->n, NULL, 0);
+		return;
+	}
+
+	for (i = 0; i < f->n; i++) {
+		int sz = f->type == T_D? 8 : f->type == T_S? 2 : 4;
+		uint64_t u = 0;
+		int k;
+		if (!gm_vread(cpu, a0 + i * sz, b, sz))
+			return;
+		for (k = 0; k < sz; k++)
+			u = (u << 8) | b[k];
+		switch (f->type) {
+		case T_F: { uint32_t x = u; float y;
+			memcpy(&y, &x, 4); v[i] = y; break; }
+		case T_D: { double y; memcpy(&y, &u, 8); v[i] = y; break; }
+		case T_I: v[i] = (int32_t) u; break;
+		case T_S: v[i] = (int16_t) u; break;
+		}
+	}
+
+	switch (f->kind) {
+	case DMA_COLOR:
+		if (f->type == T_F)
+			for (i = 0; i < 3; i++)
+				v[i] *= 255.0;
+		what = GT_DMA_COLOR;
+		break;
+	case DMA_NORMAL:
+		what = GT_DMA_NORMAL;
+		break;
+	default:
+		what = GT_DMA_VERTEX;
+		if (gm_vread(cpu, GM_DMA_FIRSTFLAG, b, 4) &&
+		    (b[0] | b[1] | b[2] | b[3]) != 0)
+			what = GT_DMA_POLYVERTEX;
+	}
+	dev_sgi_gt_dma(d->gt, what, v, f->n);
 }
 
 /*

@@ -53,6 +53,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 #include "devices.h"
@@ -65,14 +66,26 @@
 #define	GT_MAXPOLY	256
 #define	GT_CMAPSIZE	4096
 
-enum { V_MOVE, V_DRAW, V_POLY, V_CMOV, V_OUTLINE };
+enum { V_MOVE, V_DRAW, V_POLY, V_CMOV, V_OUTLINE, V_TMESH, V_LINE, V_POINT };
 
 #define	GT_MSTACK	32
+#define	GT_NLIGHTS	8
 
 struct gt_cx {
 	float		m[4][4];
 	float		r[4][4];	/*  rows of a matrix to multiply by  */
 	float		stack[GT_MSTACK][4][4];
+	float		nm[3][3];	/*  the normal matrix  */
+	float		nr[3][3];	/*  rows of one to multiply by  */
+	float		nstack[GT_MSTACK][3][3];
+	/*  Lighting, roughly: the light directions, and the material's
+	    diffuse colour and its constant part (emission plus ambient,
+	    which the host has already multiplied out).  */
+	float		ldir[GT_NLIGHTS][3];
+	int		nlights;
+	float		mdiff[3], memis[3], mamb[3];
+	float		laddr[GT_NLIGHTS];	/*  where each light is  */
+	float		addr28;		/*  the last token 0x28's address  */
 	int		sp;
 	float		vp[4];		/*  x half, x centre, y half, y centre  */
 	uint8_t		rgb[3];
@@ -88,6 +101,11 @@ struct gt_cx {
 	int		nh;		/*  vertices, homogeneous (before clipping)  */
 	float		lhx, lhy, lhw, lhz;	/*  the last vertex, homogeneous  */
 	float		lcol[4];	/*  and its colour  */
+	float		tm[2][8];	/*  a triangle mesh's two vertices
+					    (x, y, z, w, colour), older first  */
+	int		tm_n;		/*  how many of them there are  */
+	int		line_first;	/*  bgnline(): no vertex yet  */
+	float		nrm[3];		/*  the current normal (n3f)  */
 	int		gouraud;	/*  shademodel(GOURAUD): token 0x50 -2  */
 	int		cimode;		/*  the colour was last set as an index  */
 	int		sh_on;		/*  the primitive's colour varies:  */
@@ -102,6 +120,8 @@ struct gt_cx {
 	int		pat_on;		/*  a 16 x 16 pattern (GM command 0xc)  */
 	int		zbuffer;	/*  zbuffer(): GM variable 0xfa2  */
 	uint32_t	reg_5;		/*  GM register 5: the raster mode  */
+	uint32_t	reg_7;		/*  GM command 7's value: 0x20000 is
+					    zbuffer() in RGB programs  */
 	int		dbl;		/*  has drawn to the back buffer  */
 	uint16_t	ls;		/*  the line style (GM variable 0xfaa)  */
 	int		zon;		/*  the primitive has a z plane:  */
@@ -155,6 +175,8 @@ static void gt_reset_cx(struct gt_cx *c)
 	memset(c, 0, sizeof(*c));
 	for (i = 0; i < 4; i++)
 		c->m[i][i] = 1.0;
+	for (i = 0; i < 3; i++)
+		c->nm[i][i] = 1.0;
 	c->vp[0] = GT_XSIZE / 2.0; c->vp[1] = GT_XSIZE / 2.0;
 	c->vp[2] = GT_YSIZE / 2.0; c->vp[3] = GT_YSIZE / 2.0;
 	c->mask[0] = c->mask[1] = c->mask[2] = 0xff;
@@ -200,6 +222,28 @@ static void gt_dirty(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	if (y0 < g->dy0) g->dy0 = y0;
 	if (x1 > g->dx1) g->dx1 = x1;
 	if (y1 > g->dy1) g->dy1 = y1;
+}
+
+/*
+ *  The z test: z and the z buffer's value are -1 (near) .. 1 (far).
+ *  With the z buffer of RGB programs (GM command 7), register 5's low
+ *  bits are zfunction()'s: 0 never, 1 <, 2 =, 3 <=, 4 >, 5 !=, 6 >=,
+ *  7 always.  Those compare the GT's own z, which lsetdepth() maps from
+ *  ours; > and >= come with a reversed lsetdepth() (czclear() to the
+ *  smallest z, as in flip), so they are taken as < and <= here.
+ */
+static int gt_ztest(struct gt_cx *c, float z, float zb)
+{
+	if (!(c->reg_7 & 0x20000))
+		return z <= zb;
+	switch (c->reg_5 & 7) {
+	case 0: return 0;
+	case 1: case 4: return z < zb;
+	case 2: return z == zb;
+	case 5: return z != zb;
+	case 7: return 1;
+	default: return z <= zb;
+	}
 }
 
 /*  A horizontal span, GL coordinates (y from the bottom), x1 included.  */
@@ -253,11 +297,13 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			continue;
 		if (c->pat_on && !(c->pat[y & 15] & (0x8000 >> (x & 15))))
 			continue;
-		if (c->zbuffer && c->zon) {
+		if ((c->zbuffer || (c->reg_7 & 0x20000)) && c->zon) {
 			float z = c->za * x + c->zb * y + c->zc;
-			if (z > g->zbuf[fy][x])
+			if (!gt_ztest(c, z, g->zbuf[fy][x]))
 				continue;
-			if (c->reg_a & 0x1000)
+			/*  0x40 is zwritemask()'s bit.  */
+			if ((c->reg_a & 0x1000) ||
+			    ((c->reg_7 & 0x20000) && (c->reg_a & 0x40)))
 				g->zbuf[fy][x] = z;
 		}
 		if (c->sh_on) {
@@ -520,6 +566,27 @@ static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
 	c->sh_on = 1;
 }
 
+/*  A line from the last vertex to (tx, ty, tz, tw), clipped to the view
+    volume.  */
+static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
+	float tz, float tw)
+{
+	float ax, ay, bx, by;
+	float la[8], lb[8];
+	la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
+	la[3] = c->lhw;
+	lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
+	memcpy(&la[4], c->lcol, sizeof(c->lcol));
+	gt_curcol(c, &lb[4]);
+	if (gt_line_clip(la, lb)) {
+		gt_project(c, la[0], la[1], la[3], &ax, &ay);
+		gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
+		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
+		gt_line(g, c, ax, ay, bx, by);
+		c->sh_on = 0;
+	}
+}
+
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	float z, float w)
 {
@@ -532,22 +599,7 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 
 	switch (c->mode) {
 	case V_DRAW:
-		/*  The part of the line in the view volume.  */
-		{
-			float la[8], lb[8];
-			la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
-			la[3] = c->lhw;
-			lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
-			memcpy(&la[4], c->lcol, sizeof(c->lcol));
-			gt_curcol(c, &lb[4]);
-			if (gt_line_clip(la, lb)) {
-				gt_project(c, la[0], la[1], la[3], &ax, &ay);
-				gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
-				gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
-				gt_line(g, c, ax, ay, bx, by);
-				c->sh_on = 0;
-			}
-		}
+		gt_draw_to(g, c, tx, ty, tz, tw);
 		c->mode = V_MOVE;
 		break;
 	case V_POLY:
@@ -557,6 +609,47 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 			c->hw[c->nh] = tw; c->hz[c->nh] = tz;
 			gt_curcol(c, c->hcol[c->nh]);
 			c->nh ++;
+		}
+		break;
+	case V_LINE:
+		if (!c->line_first)
+			gt_draw_to(g, c, tx, ty, tz, tw);
+		c->line_first = 0;
+		break;
+	case V_POINT:
+		if (GT_NEAR(tz, tw) >= 0) {
+			gt_project(c, tx, ty, tw, &ax, &ay);
+			gt_span(g, c, (int) (ax + 0.5), (int) (ax + 0.5),
+			    (int) (ay + 0.5));
+		}
+		break;
+	case V_TMESH:
+		/*  Each vertex after the first two makes a triangle with
+		    them, and replaces the older one.  */
+		{
+			float *v = c->tm[c->tm_n < 2? c->tm_n : 1];
+			int i;
+			if (c->tm_n == 2) {
+				for (i = 0; i < 2; i++) {
+					c->hx[i] = c->tm[i][0];
+					c->hy[i] = c->tm[i][1];
+					c->hz[i] = c->tm[i][2];
+					c->hw[i] = c->tm[i][3];
+					memcpy(c->hcol[i], &c->tm[i][4],
+					    sizeof(c->hcol[i]));
+				}
+				c->hx[2] = tx; c->hy[2] = ty; c->hz[2] = tz;
+				c->hw[2] = tw;
+				gt_curcol(c, c->hcol[2]);
+				c->nh = 3;
+				gt_poly_project(c);
+				gt_fill(g, c);
+				c->npoly = 0;
+				memcpy(c->tm[0], c->tm[1], sizeof(c->tm[0]));
+			} else
+				c->tm_n ++;
+			v[0] = tx; v[1] = ty; v[2] = tz; v[3] = tw;
+			gt_curcol(c, &v[4]);
 		}
 		break;
 	case V_CMOV:
@@ -602,13 +695,82 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			}
 		memcpy(c->m, t, sizeof(t));
 		break;
+	case 0x09: case 0x0a: case 0x0b:	/*  the normal matrix  */
+		/*  All zero with a projection matrix (mmode(MPROJECTION)
+		    and the like), which leaves the normals alone.  */
+		if (n != 3)
+			break;
+		for (i = 0; i < 3; i++)
+			c->nr[op - 0x09][i] = NUM(i);
+		if (op != 0x0b)
+			break;
+		for (i = 0, k = 0; i < 3; i++)
+			for (j = 0; j < 3; j++)
+				k |= c->nr[i][j] != 0.0;
+		if (k)
+			memcpy(c->nm, c->nr, sizeof(c->nm));
+		break;
+	case 0x0c: case 0x0d: case 0x0e:	/*  multiplied  */
+		if (n != 3)
+			break;
+		for (i = 0; i < 3; i++)
+			c->nr[op - 0x0c][i] = NUM(i);
+		if (op != 0x0e)
+			break;
+		for (i = 0; i < 3; i++)
+			for (j = 0; j < 3; j++) {
+				t[i][j] = 0.0;
+				for (k = 0; k < 3; k++)
+					t[i][j] += c->nr[i][k] * c->nm[k][j];
+			}
+		for (i = 0; i < 3; i++)
+			for (j = 0; j < 3; j++)
+				c->nm[i][j] = t[i][j];
+		break;
+	case 0x28:		/*  an address in the GE's lighting tables  */
+		if (n >= 1)
+			c->addr28 = NUM(0);
+		break;
+	case 0x38:		/*  a light's direction, at that address  */
+		if (n < 3)
+			break;
+		for (j = 0; j < c->nlights; j++)
+			if (c->laddr[j] == c->addr28)
+				break;
+		if (j == GT_NLIGHTS)
+			break;
+		if (j == c->nlights)
+			c->nlights ++;
+		c->laddr[j] = c->addr28;
+		for (i = 0; i < 3; i++)
+			c->ldir[j][i] = NUM(i);
+		break;
+	case 0x96:		/*  the material's diffuse colour  */
+		if (n >= 3)
+			for (i = 0; i < 3; i++)
+				c->mdiff[i] = NUM(i);
+		break;
+	case 0x98:		/*  emission  */
+		if (n >= 3)
+			for (i = 0; i < 3; i++)
+				c->memis[i] = NUM(i);
+		break;
+	case 0x99:		/*  ambient, times the scene's  */
+		if (n >= 3)
+			for (i = 0; i < 3; i++)
+				c->mamb[i] = NUM(i);
+		break;
 	case 0x11:					/*  pushmatrix  */
-		if (c->sp < GT_MSTACK)
+		if (c->sp < GT_MSTACK) {
+			memcpy(c->nstack[c->sp], c->nm, sizeof(c->nm));
 			memcpy(c->stack[c->sp++], c->m, sizeof(c->m));
+		}
 		break;
 	case 0x12:					/*  popmatrix  */
-		if (c->sp > 0)
+		if (c->sp > 0) {
 			memcpy(c->m, c->stack[--c->sp], sizeof(c->m));
+			memcpy(c->nm, c->nstack[c->sp], sizeof(c->nm));
+		}
 		break;
 	case 0x15:		/*  a vertex of poly() and polf(), 3D  */
 		if (n >= 2)
@@ -704,6 +866,96 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	case 0xc4:
 		if (n == 1 && w[0] < GT_NCX)
 			g->cx = w[0];
+		break;
+	}
+}
+
+/*
+ *  The GT's vertex DMA (dev_sgi_gm.c decodes it): what is one of
+ *  GT_DMA_VERTEX (n coordinates), GT_DMA_POLYVERTEX (a polygon's first
+ *  vertex), GT_DMA_NORMAL, GT_DMA_COLOR (r, g, b in 0..255) or the GE
+ *  operation of a begin or end (bgntmesh 0x40, swaptmesh 0x48, endtmesh
+ *  0x3e, bgnline 0x1b, endline 0x1e, bgnpoint 0x43, endpoint 0x3f,
+ *  bgnclosedline 0x1a, endclosedline 0x1d, endpolygon 0x1c).
+ */
+void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	float t[8];
+	int i;
+
+	switch (what) {
+	case GT_DMA_POLYVERTEX:
+		c->mode = V_POLY;
+		c->nh = 0;
+		/*  FALLTHROUGH  */
+	case GT_DMA_VERTEX:
+		gt_vertex(g, c, v[0], v[1], n > 2? v[2] : 0.0,
+		    n > 3? v[3] : 1.0);
+		break;
+	case GT_DMA_NORMAL:
+		/*  The vertices that follow get the lit colour: the
+		    material's constant part, plus its diffuse colour for
+		    each light the normal faces.  No specular highlights.  */
+		for (i = 0; i < 3; i++)
+			c->nrm[i] = v[0] * c->nm[0][i] + v[1] * c->nm[1][i] +
+			    v[2] * c->nm[2][i];
+		{
+			float len = sqrtf(c->nrm[0] * c->nrm[0] +
+			    c->nrm[1] * c->nrm[1] + c->nrm[2] * c->nrm[2]);
+			float sum = 0.0, col;
+			int l;
+			if (len > 0.0)
+				for (i = 0; i < 3; i++)
+					c->nrm[i] /= len;
+			for (l = 0; l < c->nlights; l++) {
+				float d = c->nrm[0] * c->ldir[l][0] +
+				    c->nrm[1] * c->ldir[l][1] +
+				    c->nrm[2] * c->ldir[l][2];
+				if (d > 0.0)
+					sum += d;
+			}
+			for (i = 0; i < 3; i++) {
+				col = c->memis[i] + c->mamb[i] +
+				    c->mdiff[i] * sum;
+				c->rgb[i] = col <= 0.0? 0 : col >= 1.0? 255 :
+				    (int) (col * 255.0 + 0.5);
+			}
+			c->cimode = 0;
+		}
+		break;
+	case GT_DMA_COLOR:
+		for (i = 0; i < 3; i++)
+			c->rgb[i] = v[i] < 0? 0 : v[i] > 255? 255 : v[i];
+		c->cimode = 0;
+		break;
+	case 0x40:
+		c->mode = V_TMESH;
+		c->tm_n = 0;
+		break;
+	case 0x48:
+		memcpy(t, c->tm[0], sizeof(t));
+		memcpy(c->tm[0], c->tm[1], sizeof(t));
+		memcpy(c->tm[1], t, sizeof(t));
+		break;
+	case 0x1b:
+		c->mode = V_LINE;
+		c->line_first = 1;
+		break;
+	case 0x43:
+		c->mode = V_POINT;
+		break;
+	case 0x3e:
+	case 0x1e:
+	case 0x3f:
+		c->mode = V_MOVE;
+		break;
+	case 0x1a:
+	case 0x1d:
+		dev_sgi_gt_token(g, what, 8, NULL, 0, 0);
+		break;
+	case 0x1c:
+		dev_sgi_gt_token(g, 0x4c, 8, NULL, 0, 0);
 		break;
 	}
 }
@@ -845,6 +1097,28 @@ void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode)
 /*  clear(), zclear(), czclear() (GM command 0xd): a rectangle, screen
     coordinates from the bottom, in the colour, to far z, or both, as
     register 0xa says.  */
+/*  czclear(): the viewport, in a colour, and z to the far end.  */
+void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	uint32_t reg_a = c->reg_a;
+	uint8_t col[3];
+	int cimode = c->cimode, sh_on = c->sh_on;
+
+	memcpy(col, c->rgb, 3);
+	memcpy(c->rgb, rgb, 3);
+	c->cimode = c->sh_on = 0;
+	c->reg_a |= 4;
+	dev_sgi_gt_clear(g,
+	    (int) (c->vp[1] - c->vp[0] + 0.5),
+	    (int) (c->vp[3] - c->vp[2] + 0.5),
+	    (int) (c->vp[1] + c->vp[0] - 0.5),
+	    (int) (c->vp[3] + c->vp[2] - 0.5));
+	c->reg_a = reg_a;
+	memcpy(c->rgb, col, 3);
+	c->cimode = cimode; c->sh_on = sh_on;
+}
+
 void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 {
 	struct gt_cx *c = &g->c[g->cx];
@@ -885,6 +1159,7 @@ void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value)
 		break;
 	case 0xf: c->reg_f = value; break;
 	case 5: c->reg_5 = value; break;
+	case 7: c->reg_7 = value; break;
 	}
 }
 

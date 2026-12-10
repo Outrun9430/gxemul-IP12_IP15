@@ -143,6 +143,8 @@
 #define	IP15_GFX_BASE		0x17000000ULL
 #define	IP15_GFX_LENGTH		0x00c00000
 #define	IP15_GM_LENGTH		0x00400000	/*  the GT's part  */
+#define	IP15_GTDMA_BASE		0x18000000ULL	/*  arms the GT's vertex DMA  */
+#define	IP15_GTDMA_LENGTH	0x00001000
 #define	IP15_VME32_BASE		0x20000000ULL
 #define	IP15_VME32_LENGTH	0x20000000
 
@@ -1594,6 +1596,20 @@ DEVICE_ACCESS(sgi_ip15_empty)
 }
 
 /*
+ *  A store here arms the GT's vertex DMA (dev_sgi_gm.c, dev_sgi_gm_gtdma).
+ */
+DEVICE_ACCESS(sgi_ip15_gtdma)
+{
+	struct ip15_data *d = (struct ip15_data *) extra;
+
+	if (writeflag == MEM_WRITE)
+		dev_sgi_gm_gtdma(cpu, d->gm);
+	else
+		memset(data, 0, len);
+	return 1;
+}
+
+/*
  *  The graphics (dev_sgi_gm.c): the GM's registers at 0x17000000.  The
  *  rest of the area reads all ones, as without graphics.
  */
@@ -1816,6 +1832,10 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 		memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
 		    IP15_GFX_LENGTH, dev_sgi_ip15_empty_access, d, DM_DEFAULT,
 		    NULL);
+	if (machine->display_md.in_use)
+		memory_device_register(mem, "sgi_ip15_gtdma", IP15_GTDMA_BASE,
+		    IP15_GTDMA_LENGTH, dev_sgi_ip15_gtdma_access, d,
+		    DM_DEFAULT, NULL);
 	memory_device_register(mem, "sgi_ip15_vme32", IP15_VME32_BASE,
 	    IP15_VME32_LENGTH, dev_sgi_ip15_buserr_access, d, DM_DEFAULT,
 	    NULL);
