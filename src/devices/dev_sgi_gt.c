@@ -83,8 +83,15 @@ struct gt_cx {
 	float		px[GT_MAXPOLY], py[GT_MAXPOLY];	/*  on the screen  */
 	float		hx[GT_MAXPOLY], hy[GT_MAXPOLY], hw[GT_MAXPOLY];
 	float		hz[GT_MAXPOLY], pz[GT_MAXPOLY];
+	float		hcol[GT_MAXPOLY][4], pcol[GT_MAXPOLY][4];
+					/*  each vertex's r, g, b, index  */
 	int		nh;		/*  vertices, homogeneous (before clipping)  */
 	float		lhx, lhy, lhw, lhz;	/*  the last vertex, homogeneous  */
+	float		lcol[4];	/*  and its colour  */
+	int		gouraud;	/*  shademodel(GOURAUD): token 0x50 -2  */
+	int		cimode;		/*  the colour was last set as an index  */
+	int		sh_on;		/*  the primitive's colour varies:  */
+	float		sa[4], sb[4], sc[4];	/*  colour = sa x + sb y + sc  */
 	float		cmovx, cmovy;
 	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
 	uint32_t	ci;		/*  colour index  */
@@ -208,7 +215,7 @@ static inline unsigned gt_logic(unsigned op, unsigned s, unsigned d)
 
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
-	unsigned char *p, *q;
+	unsigned char *p, *q, col[3];
 	int x, fy, i, lop = (c->reg_5 & GT_LOGIC_ON)? (c->reg_5 >> 20) & 15 : 3 << 2;
 
 	if (y < c->my0 || y > c->my1)
@@ -238,6 +245,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		return;
 	}
 
+	memcpy(col, c->rgb, 3);
 	p = g->img[fy][x0];
 	q = g->imgb[fy][x0];
 	for (x = x0; x <= x1; x++, p += 3, q += 3) {
@@ -252,13 +260,26 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			if (c->reg_a & 0x1000)
 				g->zbuf[fy][x] = z;
 		}
+		if (c->sh_on) {
+			if (c->cimode) {
+				int ix = (int) (c->sa[3] * x + c->sb[3] * y +
+				    c->sc[3] + 0.5);
+				if (ix < 0) ix = 0;
+				memcpy(col, g->cmap[ix % GT_CMAPSIZE], 3);
+			} else
+				for (i = 0; i < 3; i++) {
+					int v = (int) (c->sa[i] * x +
+					    c->sb[i] * y + c->sc[i] + 0.5);
+					col[i] = v < 0? 0 : v > 255? 255 : v;
+				}
+		}
 		for (i = 0; i < 3; i++) {
 			if (c->reg_a & 1)
 				p[i] = (p[i] & ~c->mask[i]) | (c->mask[i] &
-				    gt_logic(lop, c->rgb[i], p[i]));
+				    gt_logic(lop, col[i], p[i]));
 			if (c->reg_a & 2)
 				q[i] = (q[i] & ~c->mask[i]) | (c->mask[i] &
-				    gt_logic(lop, c->rgb[i], q[i]));
+				    gt_logic(lop, col[i], q[i]));
 		}
 	}
 	gt_dirty(g, x0, fy, x1, fy);
@@ -285,6 +306,27 @@ static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 }
 
 /*  Fills the polygon (even-odd), sampling pixel centres.  */
+/*  Fits v = a x + b y + c over the polygon's screen vertices (Newell's
+    normal), as for z.  0 if the polygon has no area.  */
+static int gt_planefit(struct gt_cx *c, const float *v, int stride,
+	float *pa, float *pb, float *pc)
+{
+	float nx = 0, ny = 0, nz = 0;
+	int i, j, n = c->npoly;
+
+	for (i = 0, j = n - 1; i < n; j = i++) {
+		float vi = v[i * stride], vj = v[j * stride];
+		nx += (c->py[j] - c->py[i]) * (vj + vi);
+		ny += (vj - vi) * (c->px[j] + c->px[i]);
+		nz += (c->px[j] - c->px[i]) * (c->py[j] + c->py[i]);
+	}
+	if (nz < 1e-6 && nz > -1e-6)
+		return 0;
+	*pa = -nx / nz; *pb = -ny / nz;
+	*pc = v[0] - *pa * c->px[0] - *pb * c->py[0];
+	return 1;
+}
+
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
 	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY];
@@ -293,20 +335,15 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	if (n < 3)
 		return;
 
-	/*  The polygon's z plane, from its first vertex and the two
-	    farthest from it (Newell's normal).  */
-	{
-		float nx = 0, ny = 0, nz = 0;
-		for (i = 0, j = n - 1; i < n; j = i++) {
-			nx += (c->py[j] - c->py[i]) * (c->pz[j] + c->pz[i]);
-			ny += (c->pz[j] - c->pz[i]) * (c->px[j] + c->px[i]);
-			nz += (c->px[j] - c->px[i]) * (c->py[j] + c->py[i]);
-		}
-		c->zon = nz > 1e-6 || nz < -1e-6;
-		if (c->zon) {
-			c->za = -nx / nz; c->zb = -ny / nz;
-			c->zc = c->pz[0] - c->za * c->px[0] - c->zb * c->py[0];
-		}
+	/*  The polygon's z plane, and with Gouraud shading its colours'.  */
+	c->zon = gt_planefit(c, c->pz, 1, &c->za, &c->zb, &c->zc);
+	c->sh_on = 0;
+	if (c->gouraud) {
+		c->sh_on = 1;
+		for (i = 0; i < 4; i++)
+			if (!gt_planefit(c, &c->pcol[0][i], 4, &c->sa[i],
+			    &c->sb[i], &c->sc[i]))
+				c->sh_on = 0;
 	}
 
 	for (i = 0; i < n; i++) {
@@ -350,6 +387,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 		for (i = 0, j = n - 1; i < n; j = i++)
 			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i]);
 	c->zon = 0;
+	c->sh_on = 0;
 }
 
 
@@ -391,13 +429,14 @@ static float gt_plane(int p, const float *v)
     screen, in px, py, pz and npoly.  */
 static void gt_poly_project(struct gt_cx *c)
 {
-	float a[GT_MAXPOLY][4], b[GT_MAXPOLY][4];
-	float (*in)[4] = a, (*out)[4] = b, (*t)[4];
+	float a[GT_MAXPOLY][8], b[GT_MAXPOLY][8];
+	float (*in)[8] = a, (*out)[8] = b, (*t)[8];
 	int i, j, k, p, n = c->nh, m;
 
 	for (i = 0; i < n; i++) {
 		a[i][0] = c->hx[i]; a[i][1] = c->hy[i];
 		a[i][2] = c->hz[i]; a[i][3] = c->hw[i];
+		memcpy(&a[i][4], c->hcol[i], sizeof(c->hcol[i]));
 	}
 	for (p = 0; p < GT_NPLANES && n > 0; p++) {
 		m = 0;
@@ -410,7 +449,7 @@ static void gt_poly_project(struct gt_cx *c)
 				memcpy(out[m++], in[i], sizeof(in[i]));
 			if ((di >= 0) != (dj >= 0) && m < GT_MAXPOLY) {
 				float f = di / (di - dj);
-				for (k = 0; k < 4; k++)
+				for (k = 0; k < 8; k++)
 					out[m][k] = in[i][k] + f * (in[j][k] - in[i][k]);
 				m ++;
 			}
@@ -421,6 +460,7 @@ static void gt_poly_project(struct gt_cx *c)
 	for (i = 0; i < n; i++) {
 		gt_project(c, in[i][0], in[i][1], in[i][3], &c->px[i], &c->py[i]);
 		c->pz[i] = in[i][2] / in[i][3];
+		memcpy(c->pcol[i], &in[i][4], sizeof(c->pcol[i]));
 	}
 	c->npoly = n;
 }
@@ -429,7 +469,7 @@ static void gt_poly_project(struct gt_cx *c)
     left.  */
 static int gt_line_clip(float *a, float *b)
 {
-	float t0 = 0, t1 = 1, d[4];
+	float t0 = 0, t1 = 1, d[8];
 	int p, k;
 
 	for (p = 0; p < GT_NPLANES; p++) {
@@ -446,13 +486,38 @@ static int gt_line_clip(float *a, float *b)
 	}
 	if (t0 > t1)
 		return 0;
-	for (k = 0; k < 4; k++)
+	for (k = 0; k < 8; k++)
 		d[k] = b[k] - a[k];
-	for (k = 0; k < 4; k++) {
+	for (k = 0; k < 8; k++) {
 		b[k] = a[k] + t1 * d[k];
 		a[k] = a[k] + t0 * d[k];
 	}
 	return 1;
+}
+
+/*  The current colour, for a vertex: r, g, b, index.  */
+static void gt_curcol(struct gt_cx *c, float *col)
+{
+	col[0] = c->rgb[0]; col[1] = c->rgb[1]; col[2] = c->rgb[2];
+	col[3] = c->ci;
+}
+
+/*  With Gouraud shading, a line's colour goes from ca at a to cb at b.  */
+static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
+	float bx, float by, const float *cb)
+{
+	float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+	int i;
+
+	c->sh_on = 0;
+	if (!c->gouraud || l2 < 1e-6)
+		return;
+	for (i = 0; i < 4; i++) {
+		float d = cb[i] - ca[i];
+		c->sa[i] = d * dx / l2; c->sb[i] = d * dy / l2;
+		c->sc[i] = ca[i] - c->sa[i] * ax - c->sb[i] * ay;
+	}
+	c->sh_on = 1;
 }
 
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
@@ -469,14 +534,18 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	case V_DRAW:
 		/*  The part of the line in the view volume.  */
 		{
-			float la[4], lb[4];
+			float la[8], lb[8];
 			la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
 			la[3] = c->lhw;
 			lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
+			memcpy(&la[4], c->lcol, sizeof(c->lcol));
+			gt_curcol(c, &lb[4]);
 			if (gt_line_clip(la, lb)) {
 				gt_project(c, la[0], la[1], la[3], &ax, &ay);
 				gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
+				gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
 				gt_line(g, c, ax, ay, bx, by);
+				c->sh_on = 0;
 			}
 		}
 		c->mode = V_MOVE;
@@ -486,6 +555,7 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 		if (c->nh < GT_MAXPOLY) {
 			c->hx[c->nh] = tx; c->hy[c->nh] = ty;
 			c->hw[c->nh] = tw; c->hz[c->nh] = tz;
+			gt_curcol(c, c->hcol[c->nh]);
 			c->nh ++;
 		}
 		break;
@@ -496,6 +566,7 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 		break;
 	}
 	c->lhx = tx; c->lhy = ty; c->lhw = tw; c->lhz = tz;
+	gt_curcol(c, c->lcol);
 	if (GT_NEAR(tz, tw) >= 0)
 		gt_project(c, tx, ty, tw, &c->lx, &c->ly);
 }
@@ -552,9 +623,13 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (c->mode == V_OUTLINE)
 			gt_poly_project(c);
 		if (c->mode == V_OUTLINE && c->npoly > 1)
-			for (i = 0, j = c->npoly - 1; i < c->npoly; j = i++)
+			for (i = 0, j = c->npoly - 1; i < c->npoly; j = i++) {
+				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
+				    c->px[i], c->py[i], c->pcol[i]);
 				gt_line(g, c, c->px[j], c->py[j], c->px[i],
 				    c->py[i]);
+				c->sh_on = 0;
+			}
 		c->mode = V_MOVE;
 		c->npoly = 0;
 		break;
@@ -589,8 +664,13 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		c->mode = V_MOVE;
 		c->npoly = 0;
 		break;
+	case 0x50:		/*  shademodel(): 2 flat, -2 Gouraud  */
+		if (n == 1)
+			c->gouraud = (int32_t) w[0] < 0;
+		break;
 	case 0x1f:
 		if (n == 1) {
+			c->cimode = 1;
 			c->ci = w[0];
 			const uint8_t *e = g->cmap[w[0] % GT_CMAPSIZE];
 			c->rgb[0] = e[0]; c->rgb[1] = e[1]; c->rgb[2] = e[2];
@@ -600,6 +680,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (fmt == 0xb && n == 4)
 			for (i = 0; i < 3; i++)
 				c->rgb[i] = w[i];
+		c->cimode = 0;
 		break;
 	case 0x7b:
 		if (fmt == 0xb && n == 4)
