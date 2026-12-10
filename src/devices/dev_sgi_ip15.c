@@ -128,6 +128,7 @@
 #define	IP15_VME24_BASE		0x12000000ULL
 #define	IP15_VME24_LENGTH	0x02000000
 #define	IP15_DIRECT_MEM		0x10000000ULL
+#define	IP15_HIGH_MEM		0xf0000000ULL
 
 /*
  *  Where there is nothing on the VME bus, reads are bus errors (as the
@@ -1833,6 +1834,12 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	if (direct > 32 << 20)
 		direct = 32 << 20;
 	dev_ram_init(machine, IP15_DIRECT_MEM, direct, DEV_RAM_MIRROR, 0, NULL);
+
+	/*  All of memory is also at 0xf0000000, where the PROM sizes it
+	    (8 MB at a time, through TLB entries at 0xc0000000):  */
+	dev_ram_init(machine, IP15_HIGH_MEM,
+	    (uint64_t) machine->physical_ram_in_mb << 20, DEV_RAM_MIRROR, 0,
+	    NULL);
 
 	memory_device_register(mem, "sgi_ip15_cpu", IP15_CPU_BASE,
 	    IP15_CPU_LENGTH, dev_sgi_ip15_cpu_access, d, DM_DEFAULT, NULL);
