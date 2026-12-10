@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Builds a Windows release zip of the IP12/IP15 fork from a git tag, the way
-# v1.0.36-ip15.2 to ip15.4 were made by hand:
+# Builds a Windows release zip of the SGI (IP6/IP12/IP15) fork from a git tag:
 #
-#   packaging/release-ip15.sh TAG PREV_ZIP [OUTDIR]
-#   packaging/release-ip15.sh v1.0.36-ip15.5 dist/gxemul-rp-1.0.36-ip15.4-windows-x86_64.zip
+#   packaging/release.sh TAG PREV_ZIP [OUTDIR]
+#   packaging/release.sh v1.0.36-sgi.9 dist/gxemul-rp-1.0.36-sgi.8-windows-x86_64.zip
+#
+# Tags are v<upstream GXemul version>-sgi.<N>: 1.0.36 is the GXemul release the
+# fork is based on, N counts the fork's releases (sgi.8 followed ip15.4; a
+# rebase on a newer GXemul starts again at sgi.1). The build reports the tag
+# without the v as its version (GXEMUL_VERSION).
 #
 # 1. git worktree add (detached) a clean checkout of TAG, in OUTDIR;
 # 2. ./configure and make -j8 there in MSYS2 UCRT64 (C:/msys64, or $MSYS2_ROOT);
@@ -21,7 +25,7 @@
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 fi
 tag=$1
@@ -59,7 +63,7 @@ echo "== build (MSYS2 UCRT64)"
 MSYSTEM=UCRT64 CHERE_INVOKING=1 "$msys/usr/bin/bash.exe" -l -c "
   set -e
   cd '$wt'
-  SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION='1.0.36-ip12' \
+  SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION='$version' \
     CC=gcc CC_FOR_BUILD=gcc ./configure > configure.log 2>&1 ||
     { tail -20 configure.log; exit 1; }
   make -j8 > make.log 2>&1 || { tail -30 make.log; exit 1; }
