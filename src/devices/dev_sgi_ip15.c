@@ -987,12 +987,25 @@ static void sbcc_update(struct ip15_board *d)
  *  register of the sender's ID, and the sender's ID is pending.  IRIX sends
  *  0xab (DOACTION) to have another CPU run its action queue.
  */
-static void sbcc_send(struct ip15_board *from, struct ip15_board *to,
-	int status)
+static void sbcc_send(struct cpu *cpu, struct ip15_board *from,
+	struct ip15_board *to, int status)
 {
 	to->sbcc[SBCC_STATUS / 4 + from->nr] = status;
 	to->sbcc[SBCC_IDINTPENDING / 4] |= sbcc_idbit(from->nr);
 	sbcc_update(to);
+
+	/*
+	 *  On the real machine the other CPU takes the interrupt within
+	 *  microseconds, and IRIX counts on that: a CPU without the console
+	 *  hands each write to the console's CPU with cpuaction(ducons_write,
+	 *  buf, n) and goes on, and soon puts the next characters in the same
+	 *  buffer.  Here the CPUs run in turn, thousands of instructions
+	 *  each, so the sender ends its turn (within one block of
+	 *  translated instructions), and the other CPU runs before it goes
+	 *  on.  (Otherwise, with more than 2 CPUs, the console shows some
+	 *  characters twice and loses others.)
+	 */
+	cpu->dyntrans_chunk = cpu->n_translated_instrs + 1;
 }
 
 static void sbcc_xmit(struct cpu *cpu, struct ip15_board *b, uint32_t word)
@@ -1012,12 +1025,13 @@ static void sbcc_xmit(struct cpu *cpu, struct ip15_board *b, uint32_t word)
 		/*  Groups of IDs: all the other CPUs.  */
 		for (i = 0; i < d->nboards; i++)
 			if (i != b->nr)
-				sbcc_send(b, &d->board[i], word & XMIT_STATUS);
+				sbcc_send(cpu, b, &d->board[i],
+				    word & XMIT_STATUS);
 		return;
 	}
 
 	if (dest < d->nboards)
-		sbcc_send(b, &d->board[dest], word & XMIT_STATUS);
+		sbcc_send(cpu, b, &d->board[dest], word & XMIT_STATUS);
 	else if (dest == SBCC_ID_GM && d->gm != NULL)
 		dev_sgi_gm_doorbell(d->gm, word & XMIT_STATUS);
 	else
