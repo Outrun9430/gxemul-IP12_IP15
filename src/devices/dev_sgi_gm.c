@@ -107,6 +107,9 @@
 #include "memory.h"
 #include "misc.h"
 
+void mips_pc_to_pointers(struct cpu *);
+void mips32_pc_to_pointers(struct cpu *);
+
 
 #define	GM_XSIZE		1280
 #define	GM_YSIZE		1024
@@ -164,6 +167,11 @@
  */
 #define	GM_TOKMAX		4
 #define	GM_GMARGMAX		2048
+#define	GM_NCX			16	/*  contexts with their own pipe state  */
+#define	GMOP_NEWCX		0xc2	/*  pipe token: context n created  */
+#define	GMOP_CX			0xc4	/*  pipe token: the current context  */
+#define	GMOP_SAVECX		0xc5	/*  pipe token: before a context switch  */
+#define	GM_NDMAFNS		30	/*  gm_dmafns[], with its end  */
 #define	GMOP_GMARG1		0x33
 #define	GMOP_GMARG4		0x36
 #define	GMOP_GMCMD		0x37
@@ -269,11 +277,17 @@ struct sgi_gm_data {
 
 	/*  The pipe: the token being written, and the GM's own command
 	    stream (halfwords, see gm_pipe()):  */
-	uint32_t	tok[GM_TOKMAX];
-	int		tok_n;
-	int		tok_int;	/*  bit i: word i went to an int slot  */
-	uint16_t	gmarg[GM_GMARGMAX];
-	int		gmarg_n;
+	struct gm_pipestate {
+		uint32_t	tok[GM_TOKMAX];
+		int		tok_n;
+		int		tok_int;	/*  bit i: word i went to an
+						    int slot  */
+		uint16_t	gmarg[GM_GMARGMAX];
+		int		gmarg_n;
+	} pipe[GM_NCX], *p;	/*  per context, like the real GM: IRIX
+				    can switch contexts between a GM
+				    command's argument tokens and the
+				    command itself  */
 
 	struct sgi_gt	*gt;		/*  the drawing (dev_sgi_gt.c)  */
 	int		gfx_on;		/*  the GL owns the screen: no textport  */
@@ -291,7 +305,13 @@ struct sgi_gm_data {
 		uint32_t	addr;
 		uint8_t		used, value;
 	} diagmem[GM_DIAGMEM];
+
+	/*  Per vertex DMA routine in gm_dmafns[]: 1 if its code after the
+	    arm can be skipped (see gm_dma_skip()), -1 if not, 0 not known
+	    yet.  */
+	int8_t		dmafn_ok[GM_NDMAFNS];
 };
+
 
 
 /*****************************************************************************/
@@ -702,13 +722,35 @@ static void dram_wr32(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
  *  spins until the word is non-zero; data follows at +8.  Nothing is
  *  known yet, so the answer is all zeros.
  */
-static void gm_readback(struct sgi_gm_data *d, uint32_t what)
+/*
+ *  The readback buffer of the current context, from the table in the GM
+ *  status block, or 0 if it is not one: 0 for a context that IRIX has not
+ *  set up yet, where the writes would land on the exception vectors and
+ *  crash the kernel.
+ */
+static uint32_t gm_cxbuf(struct sgi_gm_data *d)
 {
 	uint32_t cx = dram_rd32(d, GMDRAM_CX), buf;
+	uint64_t ram = (uint64_t) d->machine->physical_ram_in_mb << 20;
 
 	if (cx >= 16)
-		return;
+		return 0;
 	buf = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CXBUF + 4 * cx);
+	if (buf < 0x1000 || (uint64_t) buf + 8 + 4 * 16 > ram) {
+		debugmsg(d->subsys, "", VERBOSITY_WARNING, "context %i's "
+		    "readback buffer is at 0x%08x: nothing written", (int) cx,
+		    buf);
+		return 0;
+	}
+	return buf;
+}
+
+static void gm_readback(struct sgi_gm_data *d, uint32_t what)
+{
+	uint32_t buf = gm_cxbuf(d);
+
+	if (buf == 0)
+		return;
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "readback 0x%x into 0x%08x",
 	    what, buf);
 	gm_wr32(d, buf + 8, 0);
@@ -743,8 +785,8 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 {
 	uint32_t bytes = 0, paddr, len, n = 0;
 	uint8_t reply[8], px[4];
-	int i, x0 = d->gmarg[0], y0 = (int) d->gmarg[1] - 0x400;
-	int h = d->gmarg[2], w = d->gmarg[3];
+	int i, x0 = d->p->gmarg[0], y0 = (int) d->p->gmarg[1] - 0x400;
+	int h = d->p->gmarg[2], w = d->p->gmarg[3];
 
 	/*  The header: x, y + 0x400 (from the bottom), rows, pixels a row,
 	    1, 1, 1, a row's halfwords, y, y.  Pixels are 32 bits,
@@ -752,11 +794,25 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "pixel DMA %s: %i x %i at "
 	    "%i, %i", code == GMCMD_PIXDMA_R? "read" : "write", w, h, x0, y0);
 
-	for (i = 10; i + 6 <= d->gmarg_n && d->gmarg[i] != 0xffff; i += 6) {
+	/*  w and h are guest halfwords: no more than the screen, so that a
+	    bad header cannot run the loop below for minutes.  The pieces are
+	    still counted in the reply.  */
+	if (w > GM_XSIZE || h > GM_YSIZE) {
+		debugmsg(d->subsys, "", VERBOSITY_WARNING, "pixel DMA of "
+		    "%i x %i: larger than the screen, nothing moved", w, h);
+		w = h = 0;
+	}
+
+	for (i = 10; i + 6 <= d->p->gmarg_n && d->p->gmarg[i] != 0xffff; i += 6) {
 		uint32_t k;
-		paddr = (d->gmarg[i + 2] << 16) | d->gmarg[i + 3];
-		len = (d->gmarg[i + 4] << 16) | d->gmarg[i + 5];
-		for (k = 0; k + 4 <= len && d->gt != NULL && w > 0; k += 4, n++) {
+		paddr = (d->p->gmarg[i + 2] << 16) | d->p->gmarg[i + 3];
+		len = (d->p->gmarg[i + 4] << 16) | d->p->gmarg[i + 5];
+		/*  Pixels: not past the rectangle (len is a guest value).  */
+		uint64_t px_n = (uint64_t) w * (uint64_t) h;
+		uint64_t todo = px_n > n? (px_n - n) * 4 : 0;
+		if (todo > len)
+			todo = len;
+		for (k = 0; k + 4 <= todo && d->gt != NULL && w > 0; k += 4, n++) {
 			int x = x0 + n % w, y = y0 - (int) (n / w);
 			if (code == GMCMD_PIXDMA_R) {
 				dev_sgi_gt_readpixel(d->gt, x, y, px);
@@ -785,12 +841,11 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
  */
 static void gm_endpick(struct sgi_gm_data *d)
 {
-	uint32_t cx = dram_rd32(d, GMDRAM_CX), buf;
+	uint32_t cx = dram_rd32(d, GMDRAM_CX), buf = gm_cxbuf(d);
 	uint8_t reply[8];
 
-	if (cx >= 16)
+	if (buf == 0)
 		return;
-	buf = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CXBUF + 4 * cx);
 	gm_wr32(d, buf + 4, 0);
 	gm_wr32(d, buf, 1);
 	memset(reply, 0, sizeof(reply));
@@ -810,8 +865,8 @@ static void gm_clearvalue(struct sgi_gm_data *d, uint32_t code)
 {
 	uint32_t v;
 
-	if (code == GMCMD_REGISTER && d->gmarg_n >= 4 && d->gmarg[0] == 0) {
-		v = (d->gmarg[2] << 16) | d->gmarg[3];
+	if (code == GMCMD_REGISTER && d->p->gmarg_n >= 4 && d->p->gmarg[0] == 0) {
+		v = (d->p->gmarg[2] << 16) | d->p->gmarg[3];
 		if (d->clr_state == 1 && v == 0x00ffffff) {
 			d->clr_state = 2;
 			return;
@@ -834,11 +889,11 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	int i, n = 0;
 
 	args[0] = '\0';
-	for (i = 0; i < d->gmarg_n && i < 8; i++)
-		n += snprintf(args + n, sizeof(args) - n, " %x", d->gmarg[i]);
+	for (i = 0; i < d->p->gmarg_n && i < 8; i++)
+		n += snprintf(args + n, sizeof(args) - n, " %x", d->p->gmarg[i]);
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "GM command 0x%x, context %i,"
-	    " %i args:%s%s", code, (int) cx, d->gmarg_n, args,
-	    d->gmarg_n > 8? " ..." : "");
+	    " %i args:%s%s", code, (int) cx, d->p->gmarg_n, args,
+	    d->p->gmarg_n > 8? " ..." : "");
 
 	if (d->clr_state != 0)
 		gm_clearvalue(d, code);
@@ -846,98 +901,98 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	switch (code) {
 	case GMCMD_READBACK:
 		/*  A GM function: the first argument says which.  */
-		if (d->gmarg_n >= 2 + 512 && d->gmarg[0] == GMFN_LOADCURSOR) {
+		if (d->p->gmarg_n >= 2 + 512 && d->p->gmarg[0] == GMFN_LOADCURSOR) {
 			if (d->gt != NULL)
-				dev_sgi_gt_loadcursor(d->gt, d->gmarg + 2,
-				    d->gmarg_n - 2);
+				dev_sgi_gt_loadcursor(d->gt, d->p->gmarg + 2,
+				    d->p->gmarg_n - 2);
 			break;
 		}
-		if (d->gmarg_n >= 3 && d->gmarg[0] == GMFN_SWAP) {
+		if (d->p->gmarg_n >= 3 && d->p->gmarg[0] == GMFN_SWAP) {
 			if (d->gt != NULL)
-				dev_sgi_gt_swap(d->gt, d->gmarg[2]);
+				dev_sgi_gt_swap(d->gt, d->p->gmarg[2]);
 			gm_readback(d, GMFN_SWAP);
 			break;
 		}
-		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_AUXCOLOR) {
+		if (d->p->gmarg_n >= 4 && d->p->gmarg[0] == GMFN_AUXCOLOR) {
 			if (d->gt != NULL)
-				dev_sgi_gt_auxcolor(d->gt, d->gmarg[1],
-				    (d->gmarg[2] << 16) | d->gmarg[3]);
+				dev_sgi_gt_auxcolor(d->gt, d->p->gmarg[1],
+				    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
 			break;
 		}
-		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_CURSORCOLOR) {
+		if (d->p->gmarg_n >= 4 && d->p->gmarg[0] == GMFN_CURSORCOLOR) {
 			if (d->gt != NULL)
-				dev_sgi_gt_cursorcolor(d->gt, d->gmarg[1],
-				    (d->gmarg[2] << 16) | d->gmarg[3]);
+				dev_sgi_gt_cursorcolor(d->gt, d->p->gmarg[1],
+				    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
 			break;
 		}
-		if (d->gmarg_n >= 2 && d->gmarg[0] == GMFN_LOADWID) {
+		if (d->p->gmarg_n >= 2 && d->p->gmarg[0] == GMFN_LOADWID) {
 			if (d->gt != NULL)
-				dev_sgi_gt_loadwid(d->gt, d->gmarg[1]);
+				dev_sgi_gt_loadwid(d->gt, d->p->gmarg[1]);
 			break;
 		}
-		if (d->gmarg_n >= 4 && d->gmarg[0] == GMFN_MAPCOLOR) {
+		if (d->p->gmarg_n >= 4 && d->p->gmarg[0] == GMFN_MAPCOLOR) {
 			if (d->gt != NULL)
-				dev_sgi_gt_mapcolor(d->gt, d->gmarg[1],
-				    (d->gmarg[2] << 16) | d->gmarg[3]);
+				dev_sgi_gt_mapcolor(d->gt, d->p->gmarg[1],
+				    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
 			break;
 		}
-		if (d->gmarg_n > 0 && d->gmarg[0] == GMRB_ENDPICK) {
+		if (d->p->gmarg_n > 0 && d->p->gmarg[0] == GMRB_ENDPICK) {
 			gm_endpick(d);
-			d->gmarg_n = 0;
+			d->p->gmarg_n = 0;
 			return;
 		}
-		gm_readback(d, d->gmarg_n > 0? d->gmarg[0] : 0);
+		gm_readback(d, d->p->gmarg_n > 0? d->p->gmarg[0] : 0);
 		break;
 	case GMCMD_REGISTER:
-		if (d->gmarg_n >= 4 && d->gt != NULL)
-			dev_sgi_gt_register(d->gt, d->gmarg[0],
-			    (d->gmarg[2] << 16) | d->gmarg[3]);
+		if (d->p->gmarg_n >= 4 && d->gt != NULL)
+			dev_sgi_gt_register(d->gt, d->p->gmarg[0],
+			    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
 		break;
 	case GMCMD_MODE:
-		if (d->gmarg_n >= 2 && d->gt != NULL)
-			dev_sgi_gt_register(d->gt, 7,
-			    (d->gmarg[0] << 16) | d->gmarg[1]);
+		if (d->p->gmarg_n >= 2 && d->gt != NULL)
+			dev_sgi_gt_mode(d->gt,
+			    (d->p->gmarg[0] << 16) | d->p->gmarg[1]);
 		break;
 	case GMCMD_CZCLEAR:
-		if (d->gmarg_n >= 3 && d->gt != NULL) {
-			d->clr_rgb[0] = d->gmarg[0];
-			d->clr_rgb[1] = d->gmarg[1];
-			d->clr_rgb[2] = d->gmarg[2];
+		if (d->p->gmarg_n >= 3 && d->gt != NULL) {
+			d->clr_rgb[0] = d->p->gmarg[0];
+			d->clr_rgb[1] = d->p->gmarg[1];
+			d->clr_rgb[2] = d->p->gmarg[2];
 			d->clr_state = 1;
 		}
 		break;
 	case GMCMD_BITMAP:
 	case GMCMD_CHARMAP:
 		if (d->gt != NULL)
-			dev_sgi_gt_bitmap(d->gt, d->gmarg, d->gmarg_n);
+			dev_sgi_gt_bitmap(d->gt, d->p->gmarg, d->p->gmarg_n);
 		break;
 	case GMCMD_CLEAR:
-		if (d->gmarg_n >= 4 && d->gt != NULL)
-			dev_sgi_gt_clear(d->gt, (int16_t) d->gmarg[0],
-			    (int16_t) d->gmarg[1] - 0x400, (int16_t) d->gmarg[2],
-			    (int16_t) d->gmarg[3] - 0x400);
+		if (d->p->gmarg_n >= 4 && d->gt != NULL)
+			dev_sgi_gt_clear(d->gt, (int16_t) d->p->gmarg[0],
+			    (int16_t) d->p->gmarg[1] - 0x400, (int16_t) d->p->gmarg[2],
+			    (int16_t) d->p->gmarg[3] - 0x400);
 		break;
 	case GMCMD_VARIABLE:
-		if (d->gmarg_n >= 2 && d->gt != NULL)
-			dev_sgi_gt_variable(d->gt, d->gmarg[0], d->gmarg[1]);
+		if (d->p->gmarg_n >= 2 && d->gt != NULL)
+			dev_sgi_gt_variable(d->gt, d->p->gmarg[0], d->p->gmarg[1]);
 		break;
 	case GMCMD_PATTERN:
 		if (d->gt != NULL)
-			dev_sgi_gt_pattern(d->gt, d->gmarg, d->gmarg_n);
+			dev_sgi_gt_pattern(d->gt, d->p->gmarg, d->p->gmarg_n);
 		break;
 	case GMCMD_SCRMASK:
-		if (d->gmarg_n >= 4 && d->gt != NULL)
-			dev_sgi_gt_scrmask(d->gt, d->gmarg[0], d->gmarg[1],
-			    d->gmarg[2], d->gmarg[3]);
+		if (d->p->gmarg_n >= 4 && d->gt != NULL)
+			dev_sgi_gt_scrmask(d->gt, d->p->gmarg[0], d->p->gmarg[1],
+			    d->p->gmarg[2], d->p->gmarg[3]);
 		break;
 	case GMCMD_PIXDMA_W:
 	case GMCMD_PIXDMA_R:
 		gm_pixdma(d, code);
-		d->gmarg_n = 0;
+		d->p->gmarg_n = 0;
 		return;
 	}
 
-	d->gmarg_n = 0;
+	d->p->gmarg_n = 0;
 
 	/*  Done: wake the context that waits for it, if one does.  */
 	mask[0] = mask[1] = 0;
@@ -959,16 +1014,16 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 
 	if (op >= GMOP_GMARG1 && op <= GMOP_GMARG4) {
 		/*  Format 0xc (type 3) is a 32-bit word: two halfwords.  */
-		for (i = 0; i < n && d->gmarg_n < GM_GMARGMAX - 1; i++) {
+		for (i = 0; i < n && d->p->gmarg_n < GM_GMARGMAX - 1; i++) {
 			if ((fmt >> 2) == 3)
-				d->gmarg[d->gmarg_n++] = w[i] >> 16;
-			d->gmarg[d->gmarg_n++] = w[i];
+				d->p->gmarg[d->p->gmarg_n++] = w[i] >> 16;
+			d->p->gmarg[d->p->gmarg_n++] = w[i];
 		}
 		return;
 	}
 
 	if (d->gt != NULL) {
-		dev_sgi_gt_token(d->gt, op, fmt, w, n, d->tok_int);
+		dev_sgi_gt_token(d->gt, op, fmt, w, n, d->p->tok_int);
 		d->gfx_on = 1;
 	}
 
@@ -1004,19 +1059,58 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 static void gm_pipe(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
 {
 	uint32_t op = ofs >> 6, fmt = (ofs >> 2) & 15;
+	struct gm_pipestate *ps = d->p;
+
+	/*
+	 *  Token 0xc2/8 n (from IRIX, once when context n is created), 0xc5/b
+	 *  (before each context switch) and 0xc4/8 n (after it: the context
+	 *  the tokens that follow are for; its slot is GMDRAM_CX) stand
+	 *  alone: IRIX can write them while a process is half way through a
+	 *  token or a GM command, whose words then belong to that process's
+	 *  context, and it gets them back when it runs again.
+	 */
+	if ((op == GMOP_NEWCX || op == GMOP_CX || op == GMOP_SAVECX) &&
+	    fmt != (op == GMOP_SAVECX? 0xb : 8) && fmt != 0) {
+		/*  (Format 0 is the GM test at boot, which sends every op.)
+		    Not the one-word form that IRIX 3.3.2 sends: treated as
+		    an ordinary token.  */
+		static int warned = 0;
+		if (warned < 20) {
+			warned ++;
+			debugmsg(d->subsys, "", VERBOSITY_WARNING, "context "
+			    "token %03x/%x: not the usual form%s", op, fmt,
+			    warned == 20? " (no more of these)" : "");
+		}
+	}
+	if (((op == GMOP_NEWCX || op == GMOP_CX) && fmt == 8) ||
+	    (op == GMOP_SAVECX && fmt == 0xb)) {
+		uint32_t w[1];
+		w[0] = v;
+		if (v < GM_NCX && op == GMOP_NEWCX) {
+			d->pipe[v].tok_n = d->pipe[v].tok_int = 0;
+			d->pipe[v].gmarg_n = 0;
+		}
+		if (d->gt != NULL)
+			dev_sgi_gt_token(d->gt, op, fmt, w, 1, 1);
+		debugmsg(d->subsys, "token", VERBOSITY_DEBUG, "%03x/%x %08x",
+		    op, fmt, v);
+		if (op == GMOP_CX)
+			d->p = &d->pipe[v < GM_NCX? v : 0];
+		return;
+	}
 
 	/*  A token's leading words go to float slots (+0x00..) or integer
 	    slots (+0x20..), one by one; its last word is an integer if
 	    the format's type is 2.  */
-	if (d->tok_n < GM_TOKMAX) {
+	if (ps->tok_n < GM_TOKMAX) {
 		if (op != 0? (fmt >> 2) == 2 : (ofs & 0x20) != 0)
-			d->tok_int |= 1 << d->tok_n;
-		d->tok[d->tok_n++] = v;
+			ps->tok_int |= 1 << ps->tok_n;
+		ps->tok[ps->tok_n++] = v;
 	}
 	if (op != 0) {
-		gm_token(d, op, fmt, d->tok, d->tok_n);
-		d->tok_n = 0;
-		d->tok_int = 0;
+		gm_token(d, op, fmt, ps->tok, ps->tok_n);
+		ps->tok_n = 0;
+		ps->tok_int = 0;
 	}
 }
 
@@ -1030,8 +1124,7 @@ static void gm_pipe(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
  *  the GT takes the data from there.  The bus snooping is not emulated:
  *  the store to 0x18000000 is recognized by its routine in libgl_s, and
  *  the data is read from the caller's arguments.  (The halfword stores
- *  still reach memory, so the low halves of two of the caller's words get
- *  the command codes; libgl's callers do not seem to mind.)
+ *  after the arm are skipped: see gm_dma_skip().)
  */
 enum { DMA_VERT, DMA_NORMAL, DMA_COLOR, DMA_OP };
 enum { T_F, T_I, T_D, T_S };
@@ -1070,6 +1163,8 @@ static const struct gm_dmafn {
 	{ 0x0f0447f4, DMA_COLOR, T_S, 4 },	/*  c4s  */
 	{ 0x0f044838, 0xff, 0, 0 }
 };
+typedef char gm_dmafns_count[sizeof(gm_dmafns) / sizeof(gm_dmafns[0])
+    == GM_NDMAFNS? 1 : -1];
 #define	GM_DMA_FIRSTFLAG	0x0f40f48c	/*  set by bgnpolygon()  */
 #define	GM_DMA_ARM		0xac005000	/*  sw zero,0x5000(zero)  */
 
@@ -1077,6 +1172,188 @@ static int gm_vread(struct cpu *cpu, uint64_t a, unsigned char *b, int len)
 {
 	return cpu->memory_rw(cpu, cpu->mem, a, b, len, MEM_READ,
 	    CACHE_DATA | NO_EXCEPTIONS);
+}
+
+/*
+ *  The halfword stores after the arm would change the caller's own data:
+ *  the low half of a word gets (GE op << 8) | count, which for integer
+ *  arrays (v3i(), c3i() ...) changes the coordinates for good.  On the GT
+ *  the snooping takes them; here they would be plain RAM writes.  So once
+ *  the arm is handled, the routine is left at once, as by its "jr ra":
+ *  what else it does after the arm (the stores, a second arm in v3d() and
+ *  v4d(), clearing bgnpolygon()'s flag) is done here or not needed.
+ *
+ *  That holds for IRIX 3.3.2's libgl_s.  So that another one is not
+ *  skipped wrongly, a routine is skipped only if everything it can run
+ *  after an arm (both ways at each branch, up to its "jr ra" and that
+ *  one's delay slot) is of the kinds below; this is checked once, the
+ *  first time the routine is used.  Otherwise it runs on as before.
+ */
+#define	GM_DMAFN_OK		1	/*  can be skipped  */
+#define	GM_DMAFN_FLAG		2	/*  ... and it clears the flag  */
+#define	GM_DMAFN_MAXI		64	/*  instructions in a routine  */
+
+static int gm_dma_insn(struct cpu *cpu, uint64_t pc, uint32_t *iw)
+{
+	unsigned char b[4];
+
+	if (!gm_vread(cpu, pc, b, 4))
+		return 0;
+	*iw = ((uint32_t) b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+	return 1;
+}
+
+/*  A beq/bne with a zero operand: its target, else 0.  */
+static uint64_t gm_dma_branch(uint64_t pc, uint32_t iw)
+{
+	uint32_t op = iw >> 26, rs = (iw >> 21) & 31, rt = (iw >> 16) & 31;
+
+	if ((op != 0x04 && op != 0x05) || (rs != 0 && rt != 0))
+		return 0;
+	return pc + 4 + (int64_t) (int16_t) (iw & 0xffff) * 4;
+}
+
+static int gm_dma_checkfn(struct cpu *cpu, const struct gm_dmafn *f)
+{
+	uint64_t todo[GM_DMAFN_MAXI * 2], pc;
+	uint8_t seen[GM_DMAFN_MAXI];	/*  1: on the way, 2: as the last  */
+	int ntodo = 0, narm = 0, res = GM_DMAFN_OK, n, i;
+	uint32_t iw;
+
+	n = (f[1].start - f->start) / 4;
+	if (n <= 0 || n > GM_DMAFN_MAXI)
+		return -1;
+	memset(seen, 0, sizeof(seen));
+
+	/*  Where the code goes after each arm: the next instruction, and
+	    if the arm is a branch's delay slot, that branch's target.  */
+	for (i = 0; i < n; i++) {
+		uint64_t t;
+		pc = f->start + i * 4;
+		if (!gm_dma_insn(cpu, pc, &iw))
+			return 0;
+		if (iw != GM_DMA_ARM)
+			continue;
+		narm ++;
+		todo[ntodo++] = pc + 4;
+		if (i > 0) {
+			if (!gm_dma_insn(cpu, pc - 4, &iw))
+				return 0;
+			if ((t = gm_dma_branch(pc - 4, iw)) != 0)
+				todo[ntodo++] = t;
+		}
+	}
+	if (narm == 0)
+		return -1;
+
+	while (ntodo > 0) {
+		uint32_t op, rs, rt;
+		uint64_t t;
+		int stop;
+		pc = todo[--ntodo];
+		stop = 0;
+		if (pc & 1) {			/*  a "jr ra"'s delay slot  */
+			pc &= ~(uint64_t) 1;
+			stop = 1;
+		}
+		if (pc < f->start || pc >= f[1].start)
+			return -1;		/*  out of the routine  */
+		i = (pc - f->start) / 4;
+		if (stop? seen[i] != 0 : (seen[i] & 1) != 0)
+			continue;
+		seen[i] |= stop? 2 : 1;
+		if (!gm_dma_insn(cpu, pc, &iw))
+			return 0;
+		op = iw >> 26; rs = (iw >> 21) & 31; rt = (iw >> 16) & 31;
+
+		if (iw == 0 || iw == GM_DMA_ARM)
+			;				/*  nop, a second arm  */
+		else if (iw == 0x03e00008) {		/*  jr ra  */
+			if (stop)
+				return -1;
+			if (ntodo + 1 > GM_DMAFN_MAXI * 2)
+				return -1;
+			todo[ntodo++] = (pc + 4) | 1;
+			continue;
+		} else if ((op == 0x0d || op == 0x09) && rs == 0 &&
+		    ((rt >= MIPS_GPR_T0 && rt <= MIPS_GPR_T7) ||
+		    rt == MIPS_GPR_T8 || rt == MIPS_GPR_T9))
+			;				/*  ori, addiu tN,zero  */
+		else if (op == 0x29 && (rs == MIPS_GPR_A0 || rs == MIPS_GPR_SP))
+			;				/*  sh x,(a0|sp)  */
+		else if (op == 0x21 && rs == MIPS_GPR_A0 &&
+		    ((rt >= MIPS_GPR_T0 && rt <= MIPS_GPR_T7) ||
+		    rt == MIPS_GPR_T8 || rt == MIPS_GPR_T9))
+			;				/*  lh tN,(a0)  */
+		else if (op == 0x0f && (rt == MIPS_GPR_AT || rt == MIPS_GPR_T1)
+		    && (iw & 0xffff) == (GM_DMA_FIRSTFLAG + 0x8000) >> 16)
+			;				/*  lui at|t1  */
+		else if (op == 0x23 && rs == MIPS_GPR_T1 && rt == MIPS_GPR_T1 &&
+		    (iw & 0xffff) == (GM_DMA_FIRSTFLAG & 0xffff))
+			;				/*  lw t1,flag(t1)  */
+		else if (op == 0x2b && rs == MIPS_GPR_AT && rt == 0 &&
+		    (iw & 0xffff) == (GM_DMA_FIRSTFLAG & 0xffff))
+			res |= GM_DMAFN_FLAG;		/*  sw zero,flag(at)  */
+		else if ((t = gm_dma_branch(pc, iw)) != 0) {
+			if (stop || ntodo + 2 > GM_DMAFN_MAXI * 2)
+				return -1;
+			todo[ntodo++] = t;		/*  beq, bne  */
+		} else
+			return -1;
+
+		if (!stop) {
+			if (ntodo + 1 > GM_DMAFN_MAXI * 2)
+				return -1;
+			todo[ntodo++] = pc + 4;
+		}
+	}
+	return res;
+}
+
+static void gm_dma_skip(struct cpu *cpu, struct sgi_gm_data *d,
+	const struct gm_dmafn *f)
+{
+	int i = f - gm_dmafns, ds;
+	unsigned char b[4];
+
+	if (d->dmafn_ok[i] == 0) {
+		d->dmafn_ok[i] = gm_dma_checkfn(cpu, f);
+		if (d->dmafn_ok[i] < 0)
+			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+			    "vertex DMA routine at 0x%08x is not IRIX 3.3.2's:"
+			    " its halfword stores reach memory",
+			    (uint32_t) f->start);
+	}
+	if (d->dmafn_ok[i] <= 0)
+		return;
+
+	/*  The vertex routines clear the flag of a polygon's first vertex;
+	    if that write cannot be done here, the routine runs on.  */
+	if (d->dmafn_ok[i] & GM_DMAFN_FLAG) {
+		if (!gm_vread(cpu, GM_DMA_FIRSTFLAG, b, 4))
+			return;
+		if ((b[0] | b[1] | b[2] | b[3]) != 0) {
+			memset(b, 0, 4);
+			if (!cpu->memory_rw(cpu, cpu->mem, GM_DMA_FIRSTFLAG,
+			    b, 4, MEM_WRITE, CACHE_DATA | NO_EXCEPTIONS))
+				return;
+		}
+	}
+
+	/*  As by "jr ra".  The jump is made as from outside a delay slot,
+	    so that a TLB miss on ra gets EPC = ra (not ra - 4 with BD).
+	    If the arm was a branch's delay slot, that branch must then not
+	    go on to its own target or next instruction (as after an
+	    exception there), also when the jump took an exception.  */
+	ds = cpu->delay_slot;
+	cpu->delay_slot = NOT_DELAYED;
+	cpu->pc = cpu->cd.mips.gpr[MIPS_GPR_RA];
+	if (cpu->is_32bit)
+		mips32_pc_to_pointers(cpu);
+	else
+		mips_pc_to_pointers(cpu);
+	if (ds)
+		cpu->delay_slot = EXCEPTION_IN_DELAY_SLOT;
 }
 
 void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d)
@@ -1096,14 +1373,22 @@ void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d)
 	if (f == NULL || f->kind == 0xff || !gm_vread(cpu, pc, b, 4) ||
 	    (uint32_t) ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3])
 	    != GM_DMA_ARM) {
-		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
-		    "vertex DMA from an unknown place, pc 0x%08x",
-		    (uint32_t) pc);
+		/*  (Another libgl_s than IRIX 3.3.2's: at most 20 of
+		    these, it would come with every vertex.)  */
+		static int warned = 0;
+		if (warned < 20) {
+			warned ++;
+			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
+			    "vertex DMA from an unknown place, pc 0x%08x%s",
+			    (uint32_t) pc, warned == 20? " (no more of "
+			    "these)" : "");
+		}
 		return;
 	}
 
 	if (f->kind == DMA_OP) {
 		dev_sgi_gt_dma(d->gt, f->n, NULL, 0);
+		gm_dma_skip(cpu, d, f);
 		return;
 	}
 
@@ -1141,6 +1426,7 @@ void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d)
 			what = GT_DMA_POLYVERTEX;
 	}
 	dev_sgi_gt_dma(d->gt, what, v, f->n);
+	gm_dma_skip(cpu, d, f);
 }
 
 /*
@@ -1439,6 +1725,7 @@ struct sgi_gm_data *dev_sgi_gm_init(struct machine *machine,
 
 	CHECK_ALLOCATION(d = (struct sgi_gm_data *) malloc(sizeof(*d)));
 	memset(d, 0, sizeof(*d));
+	d->p = &d->pipe[0];
 	d->machine = machine;
 	d->subsys = debugmsg_register_subsystem("sgi_gm");
 	d->intr = intr;

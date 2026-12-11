@@ -657,6 +657,7 @@ void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n);
 void dev_sgi_gt_auxcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_cursorcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value);
+void dev_sgi_gt_mode(struct sgi_gt *g, uint32_t value);
 void dev_sgi_gt_loadwid(struct sgi_gt *g, int wid);
 void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n);
 void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1);

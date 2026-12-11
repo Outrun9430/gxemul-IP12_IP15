@@ -51,6 +51,7 @@
  *  framebuffer that the textport also uses; y is from the bottom.
  */
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -167,6 +168,23 @@ static float f32(uint32_t w)
 	union { uint32_t u; float f; } x;
 	x.u = w;
 	return x.f;
+}
+
+/*  Something the guest sent that cannot be right: to stderr, at most
+    20 times, since a looping program could repeat it every frame.  */
+static void gt_warn(const char *fmt, ...)
+{
+	static int count = 0;
+	va_list ap;
+
+	if (count >= 20)
+		return;
+	count ++;
+	va_start(ap, fmt);
+	fprintf(stderr, "[ sgi_gt: ");
+	vfprintf(stderr, fmt, ap);
+	fprintf(stderr, "%s ]\n", count == 20? " (no more of these)" : "");
+	va_end(ap);
 }
 
 static void gt_reset_cx(struct gt_cx *c)
@@ -703,7 +721,9 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	float t[4][4];
 	int i, j, k;
 
-	if (c->clr_pend) {
+	/*  (0xc2, 0xc4 and 0xc5 come from IRIX between a program's tokens:
+	    they decide nothing about its pending 0x23.)  */
+	if (c->clr_pend && op != 0xc2 && op != 0xc4 && op != 0xc5) {
 		/*  charstr() sends 0x23 too (gl_beginstring), then for
 		    each character a cmov wrapped in tokens 0xd0 / 0xd1 and
 		    its bitmap (GM command 0x65 or 0x13), and GM command
@@ -863,7 +883,9 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		    difference matrix of curveprecision(), whose rows are
 		    the third, second and first differences and the point.
 		    The point is the w row: draw it, step it, n times.  */
-		if (n == 1 && (int32_t) w[0] > 0 && (int32_t) w[0] <= 4096) {
+		if (n == 1 && (int32_t) w[0] > 0 && (int32_t) w[0] <= 4096 &&
+		    (c->mode == V_LINE || c->mode == V_MOVE ||
+		    c->mode == V_DRAW)) {
 			float d[4][4];
 			memcpy(d, c->m, sizeof(d));
 			k = (int32_t) w[0];
@@ -933,6 +955,13 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	case 0xc4:
 		if (n == 1 && w[0] < GT_NCX)
 			g->cx = w[0];
+		break;
+	case 0xc2:
+		/*  IRIX made context w[0] for a new GL program: nothing of
+		    the slot's last program (lights, z mode, matrices ...)
+		    carries over.  */
+		if (fmt == 8 && n == 1 && w[0] < GT_NCX)
+			gt_reset_cx(&g->c[w[0]]);
 		break;
 	}
 }
@@ -1130,8 +1159,14 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 	if (n < 6)
 		return;
 	h = a[2]; wpr = a[3];
-	if (wpr <= 0 || 6 + h * wpr > n)
+	if (h <= 0 || wpr <= 0)
 		return;
+	/*  Both are guest halfwords: bound them before h * wpr.  */
+	if (h > GT_YSIZE || wpr > GT_XSIZE / 16 + 1 || 6 + h * wpr > n) {
+		gt_warn("bitmap of %i rows of %i words, %i halfwords: "
+		    "ignored", h, wpr, n);
+		return;
+	}
 	x0 = (int) (c->cmovx + 0.5) + (int16_t) a[0];
 	y0 = (int) (c->cmovy + 0.5) + (int16_t) a[1];
 	for (row = 0; row < h; row++) {
@@ -1202,6 +1237,13 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	struct gt_cx *c = &g->c[g->cx];
 	int x, y, zon = c->zon;
 
+	/*  The viewport comes from guest floats: keep the loops short.  */
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > GT_XSIZE - 1) x1 = GT_XSIZE - 1;
+	if (y1 > GT_YSIZE - 1) y1 = GT_YSIZE - 1;
+	if (x0 > x1 || y0 > y1)
+		return;
 	if (c->reg_a & 4)
 		for (y = y0; y <= y1; y++) {
 			int fy = GT_YSIZE - 1 - y;
@@ -1236,8 +1278,14 @@ void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value)
 		break;
 	case 0xf: c->reg_f = value; break;
 	case 5: c->reg_5 = value; break;
-	case 7: c->reg_7 = value; break;
 	}
+}
+
+/*  GM command 7, the mode: 0x20000 is zbuffer() in RGB programs.  (Not
+    raster register 7, GM command 0x16, which is something else.)  */
+void dev_sgi_gt_mode(struct sgi_gt *g, uint32_t value)
+{
+	g->c[g->cx].reg_7 = value;
 }
 
 /*  GM command 8: a GM variable for the context.  */
