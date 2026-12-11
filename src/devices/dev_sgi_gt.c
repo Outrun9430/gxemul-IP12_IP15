@@ -123,6 +123,7 @@ struct gt_cx {
 	uint32_t	reg_7;		/*  GM command 7's value: 0x20000 is
 					    zbuffer() in RGB programs  */
 	int		dbl;		/*  has drawn to the back buffer  */
+	int		clr_pend;	/*  token 0x23 seen, see gt_clear23()  */
 	uint16_t	ls;		/*  the line style (GM variable 0xfaa)  */
 	int		zon;		/*  the primitive has a z plane:  */
 	float		za, zb, zc;	/*  z = za x + zb y + zc  */
@@ -587,15 +588,26 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	}
 }
 
+static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
+	float tz, float tw);
+
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	float z, float w)
 {
-	float tx, ty, tz, tw, ax, ay, bx, by;
+	float tx, ty, tz, tw;
 
 	tx = x * c->m[0][0] + y * c->m[1][0] + z * c->m[2][0] + w * c->m[3][0];
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
 	tz = x * c->m[0][2] + y * c->m[1][2] + z * c->m[2][2] + w * c->m[3][2];
 	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
+	gt_vertex_t(g, c, tx, ty, tz, tw);
+}
+
+/*  A vertex already transformed (clip coordinates).  */
+static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
+	float tz, float tw)
+{
+	float ax, ay;
 
 	switch (c->mode) {
 	case V_DRAW:
@@ -664,6 +676,24 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 		gt_project(c, tx, ty, tw, &c->lx, &c->ly);
 }
 
+/*
+ *  clear() in the GE: token 0x23 clears the viewport in the current
+ *  colour.  Only to the colour planes: 4Sight sends it with register 0xf 0
+ *  and for the overlay and WID planes, where it changes nothing that
+ *  shows.  And, for now, only for double-buffered GL programs: wsh's
+ *  clears (white, then black) would wipe its text.
+ */
+static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
+{
+	if ((c->reg_f & 0x1f0) != 0x10 || !c->dbl)
+		return;
+	dev_sgi_gt_clear(g,
+	    (int) (c->vp[1] - c->vp[0] + 0.5),
+	    (int) (c->vp[3] - c->vp[2] + 0.5),
+	    (int) (c->vp[1] + c->vp[0] - 0.5),
+	    (int) (c->vp[3] + c->vp[2] - 0.5));
+}
+
 #define	NUM(i)	((intmask & (1 << (i)))? (float) (int32_t) w[i] : f32(w[i]))
 
 void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
@@ -672,6 +702,15 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	struct gt_cx *c = &g->c[g->cx];
 	float t[4][4];
 	int i, j, k;
+
+	if (c->clr_pend) {
+		c->clr_pend = 0;
+		/*  charstr() sends 0x23 too (gl_beginstring), and then
+		    the characters' bitmaps (GM commands 0x65 and 0x13).  */
+		if (op != 0x37 || n < 1 || (w[n - 1] != 0x65 &&
+		    w[n - 1] != 0x13))
+			gt_clear23(g, c);
+	}
 
 	switch (op) {
 	case 0x01: case 0x02: case 0x03: case 0x04:	/*  loadmatrix  */
@@ -805,6 +844,39 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			gt_vertex(g, c, NUM(0), NUM(1), n > 2? NUM(2) : 0.0,
 			    n > 3? NUM(3) : 1.0);
 		break;
+	case 0x1b:	/*  a curve's line (crv() and the like)  */
+		if (n == 1) {
+			c->mode = V_LINE;
+			c->line_first = 1;
+		}
+		break;
+	case 0x1e:
+		if (n == 1 && c->mode == V_LINE)
+			c->mode = V_MOVE;
+		break;
+	case 0x13:
+		/*  Curve iteration: libgl has multiplied the matrix by the
+		    control points and by the basis and the forward
+		    difference matrix of curveprecision(), whose rows are
+		    the third, second and first differences and the point.
+		    The point is the w row: draw it, step it, n times.  */
+		if (n == 1 && (int32_t) w[0] > 0 && (int32_t) w[0] <= 4096) {
+			float d[4][4];
+			memcpy(d, c->m, sizeof(d));
+			k = (int32_t) w[0];
+			for (i = 0; ; i++) {
+				gt_vertex_t(g, c, d[3][0], d[3][1], d[3][2],
+				    d[3][3]);
+				if (i == k)
+					break;
+				for (j = 0; j < 4; j++) {
+					d[3][j] += d[2][j];
+					d[2][j] += d[1][j];
+					d[1][j] += d[0][j];
+				}
+			}
+		}
+		break;
 	case 0x42:
 		c->mode = V_MOVE;
 		break;
@@ -842,6 +914,9 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (fmt == 0xb && n == 4)
 			for (i = 0; i < 3; i++)
 				c->rgb[i] = w[i];
+		else if (fmt == 0xf && n == 1)	/*  cpack(): 0xAABBGGRR  */
+			for (i = 0; i < 3; i++)
+				c->rgb[i] = (w[0] >> (8 * i)) & 0xff;
 		c->cimode = 0;
 		break;
 	case 0x7b:
@@ -849,19 +924,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			for (i = 0; i < 3; i++)
 				c->mask[i] = w[i];
 		break;
-	case 0x23:	/*  clear(): the viewport, in the colour  */
-		/*  Only to the colour planes: 4Sight sends it with
-		    register 0xf 0 and for the overlay and WID planes,
-		    where it changes nothing that shows.  And, for now,
-		    only for double-buffered GL programs: wsh's clears
-		    (white, then black) would wipe its text.  */
-		if ((c->reg_f & 0x1f0) != 0x10 || !c->dbl)
-			break;
-		dev_sgi_gt_clear(g,
-		    (int) (c->vp[1] - c->vp[0] + 0.5),
-		    (int) (c->vp[3] - c->vp[2] + 0.5),
-		    (int) (c->vp[1] + c->vp[0] - 0.5),
-		    (int) (c->vp[3] + c->vp[2] - 0.5));
+	case 0x23:	/*  clear(), or the start of charstr()  */
+		c->clr_pend = 1;
 		break;
 	case 0xc4:
 		if (n == 1 && w[0] < GT_NCX)
@@ -1015,6 +1079,16 @@ void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
 	}
 }
 
+/*  The current character position, as getcpos() reads it: screen
+    coordinates, y from the bottom.  */
+void dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	*x = (int) (c->cmovx + 0.5);
+	*y = (int) (c->cmovy + 0.5);
+}
+
 /*  A fill pattern (GM command 0xc): 16 rows, or none to stop.  */
 void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n)
 {
@@ -1097,8 +1171,9 @@ void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode)
 /*  clear(), zclear(), czclear() (GM command 0xd): a rectangle, screen
     coordinates from the bottom, in the colour, to far z, or both, as
     register 0xa says.  */
-/*  czclear(): the viewport, in a colour, and z to the far end.  */
-void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb)
+/*  czclear(): the viewport, in a colour, and z to the far end; or, if
+    not colour, zclear(): z only.  */
+void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb, int colour)
 {
 	struct gt_cx *c = &g->c[g->cx];
 	uint32_t reg_a = c->reg_a;
@@ -1108,7 +1183,7 @@ void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb)
 	memcpy(col, c->rgb, 3);
 	memcpy(c->rgb, rgb, 3);
 	c->cimode = c->sh_on = 0;
-	c->reg_a |= 4;
+	c->reg_a = colour? c->reg_a | 4 : 4;
 	dev_sgi_gt_clear(g,
 	    (int) (c->vp[1] - c->vp[0] + 0.5),
 	    (int) (c->vp[3] - c->vp[2] + 0.5),

@@ -643,7 +643,8 @@ void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p);
 void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p);
 void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode);
 void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1);
-void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb);
+void dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y);
+void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb, int colour);
 #define	GT_DMA_VERTEX		0x100
 #define	GT_DMA_POLYVERTEX	0x101
 #define	GT_DMA_NORMAL		0x102

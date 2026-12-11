@@ -202,6 +202,7 @@
 					    copies that many bytes from host
 					    memory at GM_CXDATA_ADDR  */
 #define	GM_CXDATA_ADDR		0x00103ba8
+#define	GMRB_ENDPICK		0x43	/*  readback: endpick()'s hits  */
 
 /*
  *  Command 51 carries a request from grcond's diagnostic layer: words
@@ -258,6 +259,12 @@ struct sgi_gm_data {
 	int		cursor_drawn_x, cursor_drawn_y;
 
 	uint32_t	unknown_regs[16];
+
+	/*  GM command 0x10's value, until it is known what it clears
+	    (see gm_clearvalue()): 1 after it, 2 after register 0 got
+	    0xffffff.  */
+	int		clr_state;
+	uint8_t		clr_rgb[3];
 	uint8_t		*dram;		/*  GM_DRAM_SIZE bytes  */
 
 	/*  The pipe: the token being written, and the GM's own command
@@ -706,6 +713,14 @@ static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 	    what, buf);
 	gm_wr32(d, buf + 8, 0);
 	gm_wr32(d, buf + 12, 0);
+	if (what == 0x1e && d->gt != NULL) {
+		/*  getcpos: the character position, screen x and y +
+		    0x400, halfwords.  */
+		int x, y;
+		dev_sgi_gt_getcpos(d->gt, &x, &y);
+		gm_wr32(d, buf + 8, ((uint32_t) (x & 0xffff) << 16) |
+		    ((y + 0x400) & 0xffff));
+	}
 	if (what == 0x10 && d->gt != NULL) {
 		/*  getmatrix: 16 floats, row by row.  */
 		uint32_t m[16];
@@ -762,6 +777,55 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 }
 
 /*  A GM command (opcode 0x37), with the halfwords sent before it.  */
+/*
+ *  endpick() (readback 0x43): the hits go to the pick buffer in pieces,
+ *  each a message 61 (context, last) with its byte count at +4 of the
+ *  context's readback buffer and the bytes from +8; the last wakes the
+ *  context.  Picking is not emulated: no hits.
+ */
+static void gm_endpick(struct sgi_gm_data *d)
+{
+	uint32_t cx = dram_rd32(d, GMDRAM_CX), buf;
+	uint8_t reply[8];
+
+	if (cx >= 16)
+		return;
+	buf = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CXBUF + 4 * cx);
+	gm_wr32(d, buf + 4, 0);
+	gm_wr32(d, buf, 1);
+	memset(reply, 0, sizeof(reply));
+	reply[3] = cx;
+	reply[7] = 1;
+	gm_msg(d, GMMSG_FBDATA, reply, 8);
+	gm_msg_deliver(d);
+}
+
+/*
+ *  GM command 0x10 is the value to clear to, four bytes: czclear()'s colour
+ *  (r, g, b, a), or zclear()'s z (0xffffff: ff ff ff 0).  libgl then sets
+ *  register 0 to 0xffffff, and for czclear() once more to 0xffffffff; what
+ *  comes next says which it was.  The emulator clears the viewport then.
+ */
+static void gm_clearvalue(struct sgi_gm_data *d, uint32_t code)
+{
+	uint32_t v;
+
+	if (code == GMCMD_REGISTER && d->gmarg_n >= 4 && d->gmarg[0] == 0) {
+		v = (d->gmarg[2] << 16) | d->gmarg[3];
+		if (d->clr_state == 1 && v == 0x00ffffff) {
+			d->clr_state = 2;
+			return;
+		}
+		if (d->clr_state == 2 && v == 0xffffffff) {
+			dev_sgi_gt_czclear(d->gt, d->clr_rgb, 1);
+			d->clr_state = 0;
+			return;
+		}
+	}
+	dev_sgi_gt_czclear(d->gt, d->clr_rgb, d->clr_state == 1);
+	d->clr_state = 0;
+}
+
 static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 {
 	uint32_t cx = dram_rd32(d, GMDRAM_CX);
@@ -775,6 +839,9 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "GM command 0x%x, context %i,"
 	    " %i args:%s%s", code, (int) cx, d->gmarg_n, args,
 	    d->gmarg_n > 8? " ..." : "");
+
+	if (d->clr_state != 0)
+		gm_clearvalue(d, code);
 
 	switch (code) {
 	case GMCMD_READBACK:
@@ -814,6 +881,11 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    (d->gmarg[2] << 16) | d->gmarg[3]);
 			break;
 		}
+		if (d->gmarg_n > 0 && d->gmarg[0] == GMRB_ENDPICK) {
+			gm_endpick(d);
+			d->gmarg_n = 0;
+			return;
+		}
 		gm_readback(d, d->gmarg_n > 0? d->gmarg[0] : 0);
 		break;
 	case GMCMD_REGISTER:
@@ -828,10 +900,10 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 		break;
 	case GMCMD_CZCLEAR:
 		if (d->gmarg_n >= 3 && d->gt != NULL) {
-			uint8_t rgb[3];
-			rgb[0] = d->gmarg[0]; rgb[1] = d->gmarg[1];
-			rgb[2] = d->gmarg[2];
-			dev_sgi_gt_czclear(d->gt, rgb);
+			d->clr_rgb[0] = d->gmarg[0];
+			d->clr_rgb[1] = d->gmarg[1];
+			d->clr_rgb[2] = d->gmarg[2];
+			d->clr_state = 1;
 		}
 		break;
 	case GMCMD_BITMAP:
