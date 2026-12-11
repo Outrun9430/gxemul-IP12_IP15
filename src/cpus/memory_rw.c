@@ -245,9 +245,8 @@ int MEMORY_RW(struct cpu *cpu, struct memory *mem, uint64_t vaddr,
 		paddr -= cpu->cd.mips.r3000_stale->mirror_base;
 
 	/*  The instruction cache, while a guest tests it (see cpu_mips.c):  */
-	if (cpu->cd.mips.r3000_stale != NULL && cache == CACHE_INSTRUCTION &&
-	    writeflag == MEM_READ && !(misc_flags & PHYSICAL) &&
-	    mips_r3000_icache_fake(cpu, vaddr))
+	if (cpu->cd.mips.icache_on_fake && cache == CACHE_INSTRUCTION &&
+	    writeflag == MEM_READ && !(misc_flags & PHYSICAL))
 		return mips_r3000_icache_fetch(cpu, paddr, data, len);
 
 	/*

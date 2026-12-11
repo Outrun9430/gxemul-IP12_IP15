@@ -1829,8 +1829,13 @@ void mips_r3000_swap_stale(struct cpu *cpu)
  *  its own (physical address | R3000_ICACHE_FAKE, never mapped for the
  *  quick lookup), one instruction at a time as it runs (no read-ahead),
  *  through mips_r3000_icache_fetch(): a hit runs the cache's word, a miss
- *  fills the line from memory.  When the isolation ends after stores to
- *  the instruction cache, those translations are dropped.
+ *  fills the line from memory.  Whether the current page is such a page
+ *  is decided when it is looked up (icache_on_fake), so cache words never
+ *  reach normal translations.  When the isolation ends after stores to
+ *  the instruction cache, those translations are dropped.  (A translation
+ *  made from a hit is not redone if another address later takes that
+ *  line; the PROM test does not need that.  Code whose physical address
+ *  already has R3000_ICACHE_FAKE's bit set always runs from memory.)
  */
 int mips_r3000_icache_fake(struct cpu *cpu, uint64_t pc)
 {
@@ -1895,11 +1900,14 @@ int mips_r3000_icache_fetch(struct cpu *cpu, uint64_t paddr,
 		return 1;
 	}
 
+	/*  A miss fills the line (one word), unless the read failed:  */
 	res = cpu->memory_rw(cpu, cpu->mem, paddr, data, len, MEM_READ,
 	    PHYSICAL);
-	memcpy(cache + addr, data, 4);
-	lines[line].tag_paddr = tag;
-	lines[line].tag_valid = 1;
+	if (res) {
+		memcpy(cache + addr, data, 4);
+		lines[line].tag_paddr = tag;
+		lines[line].tag_valid = 1;
+	}
 	return res;
 }
 
@@ -1921,6 +1929,11 @@ void mips_cpu_reset(struct cpu *cpu)
 	reg[COP0_CAUSE] &= CAUSE_IP_MASK;
 	if (cpu->cd.mips.r3000_stale_swapped)
 		mips_r3000_swap_stale(cpu);
+	/*  (The translations below go, the fake pages with them.)  */
+	cpu->cd.mips.icache_until = 0;
+	cpu->cd.mips.icache_dirty = 0;
+	cpu->cd.mips.icache_n_fake = 0;
+	cpu->cd.mips.icache_on_fake = 0;
 	cpu->delay_slot = NOT_DELAYED;
 	cpu->pc = (int32_t)0xbfc00000;
 

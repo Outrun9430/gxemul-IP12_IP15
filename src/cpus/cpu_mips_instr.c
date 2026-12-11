@@ -3761,6 +3761,10 @@ X(to_be_translated)
 	}
 #endif
 
+	/*  An R3000 instruction cache page runs what the cache has:  */
+	if (cpu->cd.mips.icache_on_fake)
+		page = NULL;
+
 	if (page != NULL) {
 		/*  fatal_error(SUBSYS_CPU, "cpu", "TRANSLATION HIT!\n");  */
 		memcpy(ib, page + (addr & 0xffc), sizeof(ib));

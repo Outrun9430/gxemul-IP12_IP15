@@ -197,6 +197,11 @@ MACHINE_SETUP(sgi)
 			fatal_error(SUBSYS_MACHINE, "sgi", "The IP15 has at "
 			    "most 8 CPUs.");
 
+		/*  (Memory is also seen at 0xf0000000: dev_sgi_ip15.c.)  */
+		if (machine->physical_ram_in_mb > 256)
+			fatal_error(SUBSYS_MACHINE, "sgi", "The IP15 has at "
+			    "most 256 MB of memory.");
+
 		/*
 		 *  64 KB instruction cache, 64 KB data cache.  The FPU's
 		 *  interrupt is the CPU's interrupt 3 (IRIX's fp_intr() is

@@ -809,9 +809,12 @@ void DYNTRANS_PC_TO_POINTERS_GENERIC(struct cpu *cpu)
 #ifdef DYNTRANS_MIPS
 	/*  While an R3000's instruction cache is emulated (cpu_mips.c),
 	    code at cached addresses has translation pages of its own:  */
+	cpu->cd.mips.icache_on_fake = 0;
 	if (cpu->cd.mips.r3000_stale != NULL &&
+	    !(physaddr & R3000_ICACHE_FAKE) &&
 	    mips_r3000_icache_fake(cpu, cached_pc)) {
 		r3000_icache_fake = 1;
+		cpu->cd.mips.icache_on_fake = 1;
 		physaddr |= R3000_ICACHE_FAKE;
 		mips_r3000_icache_add_fake(cpu, physaddr);
 	} else
@@ -987,6 +990,10 @@ void DYNTRANS_PC_TO_POINTERS_FUNC(struct cpu *cpu)
 
 	/*  Quick return path:  */
 have_it:
+#ifdef DYNTRANS_MIPS
+	/*  (Never an R3000 instruction cache page: see above.)  */
+	cpu->cd.mips.icache_on_fake = 0;
+#endif
 	cpu->cd.DYNTRANS_ARCH.cur_ic_page = &ppp->ics[0];
 	cpu->cd.DYNTRANS_ARCH.next_ic = cpu->cd.DYNTRANS_ARCH.cur_ic_page +
 	    DYNTRANS_PC_TO_IC_ENTRY(cached_pc);
