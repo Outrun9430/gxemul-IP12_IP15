@@ -285,10 +285,14 @@ struct mips_cpu {
 	 *  code at cached addresses is translated on pages of their own
 	 *  (physical address | R3000_ICACHE_FAKE), from what the cache
 	 *  has.  icache_dirty: the cache was written while isolated, so
-	 *  those translations go when the isolation ends.
+	 *  those translations go when the isolation ends.  icache_on_fake:
+	 *  the current translation page is such a page (decided when the
+	 *  page is looked up), so instructions translated on it come from
+	 *  the cache, and those on any other page from memory.
 	 */
 	int64_t		icache_until;
 	int		icache_dirty;
+	int		icache_on_fake;
 	int		icache_n_fake;
 	uint32_t	icache_fake[R3000_ICACHE_MAX_FAKE];
 
