@@ -50,7 +50,8 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 
 | Part | Status |
 |---|---|
-| Real CPU board PROM (Version 4.0 IP7 OPT): all power-on diagnostics (no NODIAG needed), MP debugger | Works |
+| Real CPU board PROM (Version 4.0 IP7 OPT): all power-on diagnostics by default (`GXEMUL_IP15_SWITCHES=0x84` gives the old NODIAG fast boot), MP debugger | Works |
+| Memory: the PROM sizes all of it (32 MB in the example configuration; at most 256 MB) | Works |
 | IO3 boot monitor PROMs | Replaced by a sash image from `experiments/sgi_ip15_mkioprom.py` (real dumps untried) |
 | IRIX 3.3.2, multi-user, serial console | Works |
 | Multiprocessing: 2 CPUs (4D/420) and 4 CPUs (4D/440), `mpadmin`, `runon` | Works |
@@ -58,8 +59,9 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | LANCE Ethernet on the IO3: ping, telnet, data transfer | Works |
 | SBCC, IO3 interrupts, 8254 timers, lock array, NVRAM and clock, DUARTs | Works |
 | GT textport (80×40 on 1280×1024) for the PROM, sash and IRIX | Works |
-| 4Sight and the GL, drawn at a high level | Partial: desktop, shells, menus, Cube, Insect, Jello; Flip Logo, ButtonFly, Curve and Arena draw little or nothing |
-| GL lighting, most readbacks, rectcopy, `mapcolor` recolouring | Not yet |
+| 4Sight and the GL, drawn at a high level | Partial: desktop, shells, menus; the demos Cube, Insect, Jello, Flip Logo, Curve and Arena draw; Gouraud shading checked with newave. ButtonFly does not draw, and a GL program started after Flip Logo can get an empty window |
+| GL diffuse lighting (no specular, local lights or attenuation) | Partial |
+| Most readbacks, rectcopy, `mapcolor` recolouring | Not yet |
 | 8254 CPU speed timing: 40 MHz on every CPU, also after a reboot from IRIX | Works |
 | VME boards (bus is empty), VGX graphics, the GT's own GM/GE/RE processors | Not emulated |
 | Data cache contents (the PROM data cache tests pass) | Works |
@@ -73,8 +75,9 @@ unpack `gxemul-rp-<version>-windows-x86_64.zip` and run `gxemul.exe` (it comes w
 
 Release tags are `v<upstream GXemul version>-sgi.N`: `1.0.36` is the GXemul release
 the fork is based on and `N` counts the fork's releases, which cover the IP6, IP12 and
-IP15 together. The latest is `v1.0.36-sgi.9`; it follows the older `v1.0.36-ip12…` and
-`v1.0.36-ip15…` tags. `gxemul` reports the tag without the `v` as its version.
+IP15 together. The latest is `v1.0.36-sgi.10`; it follows the older `v1.0.36-ip12…` and
+`v1.0.36-ip15…` tags. `gxemul` reports the tag without the `v` as its version. Each
+release's notes on GitHub list what changed in it.
 
 ## Get IRIX running
 
@@ -93,7 +96,7 @@ shell with gcc, make and SDL2 for UCRT64:
 
 ```
 pacman -S make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sdl2-compat
-SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION=1.0.36-sgi.9 \
+SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION=1.0.36-sgi.10 \
   CC=gcc CC_FOR_BUILD=gcc ./configure
 make
 ```
