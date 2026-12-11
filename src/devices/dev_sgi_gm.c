@@ -1396,8 +1396,18 @@ void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d)
 		int sz = f->type == T_D? 8 : f->type == T_S? 2 : 4;
 		uint64_t u = 0;
 		int k;
-		if (!gm_vread(cpu, a0 + i * sz, b, sz))
+		if (!gm_vread(cpu, a0 + i * sz, b, sz)) {
+			/*  Not in the TLB (yet): the guest takes the miss
+			    as if the arm store had touched the data, and the
+			    store runs again once the kernel has refilled the
+			    TLB.  Nothing has been sent to the GT so far.
+			    (Returning here instead would let the routine run
+			    on: its halfword stores would reach the data, and
+			    the GT would miss this vertex or colour.)  */
+			uint64_t paddr;
+			cpu->translate_v2p(cpu, a0 + i * sz, &paddr, 0);
 			return;
+		}
 		for (k = 0; k < sz; k++)
 			u = (u << 8) | b[k];
 		switch (f->type) {
