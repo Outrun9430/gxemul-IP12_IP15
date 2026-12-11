@@ -680,12 +680,12 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
  *  clear() in the GE: token 0x23 clears the viewport in the current
  *  colour.  Only to the colour planes: 4Sight sends it with register 0xf 0
  *  and for the overlay and WID planes, where it changes nothing that
- *  shows.  And, for now, only for double-buffered GL programs: wsh's
- *  clears (white, then black) would wipe its text.
+ *  shows.  (What looked like wsh clearing white, then black, was
+ *  charstr(): see dev_sgi_gt_token().)
  */
 static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
 {
-	if ((c->reg_f & 0x1f0) != 0x10 || !c->dbl)
+	if ((c->reg_f & 0x1f0) != 0x10)
 		return;
 	dev_sgi_gt_clear(g,
 	    (int) (c->vp[1] - c->vp[0] + 0.5),
@@ -704,11 +704,14 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	int i, j, k;
 
 	if (c->clr_pend) {
+		/*  charstr() sends 0x23 too (gl_beginstring), then for
+		    each character a cmov wrapped in tokens 0xd0 / 0xd1 and
+		    its bitmap (GM command 0x65 or 0x13), and GM command
+		    0x66 at the end (alone for an empty string).  */
 		c->clr_pend = 0;
-		/*  charstr() sends 0x23 too (gl_beginstring), and then
-		    the characters' bitmaps (GM commands 0x65 and 0x13).  */
-		if (op != 0x37 || n < 1 || (w[n - 1] != 0x65 &&
-		    w[n - 1] != 0x13))
+		if (op != 0xd0 && (op != 0x37 || n < 1 ||
+		    (w[n - 1] != 0x65 && w[n - 1] != 0x13 &&
+		    w[n - 1] != 0x66)))
 			gt_clear23(g, c);
 	}
 
@@ -1198,7 +1201,6 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 {
 	struct gt_cx *c = &g->c[g->cx];
 	int x, y, zon = c->zon;
-
 
 	if (c->reg_a & 4)
 		for (y = y0; y <= y1; y++) {
