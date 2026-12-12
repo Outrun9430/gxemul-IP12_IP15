@@ -66,6 +66,7 @@
 #define	GT_NCX		16
 #define	GT_MAXPOLY	256
 #define	GT_CMAPSIZE	4096
+#define	GT_NOCI		0xffff
 
 enum { V_MOVE, V_DRAW, V_POLY, V_CMOV, V_OUTLINE, V_TMESH, V_LINE, V_POINT };
 
@@ -89,8 +90,8 @@ struct gt_cx {
 	float		addr28;		/*  the last token 0x28's address  */
 	int		sp;
 	float		vp[4];		/*  x half, x centre, y half, y centre  */
-	uint8_t		rgb[3];
-	uint8_t		mask[3];
+	uint8_t		rgb[3], alpha;
+	uint8_t		mask[3], amask;
 	int		mode;
 	float		lx, ly;		/*  the last vertex, on the screen  */
 	int		npoly;
@@ -114,6 +115,7 @@ struct gt_cx {
 	float		cmovx, cmovy;
 	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
 	uint32_t	ci;		/*  colour index  */
+	uint32_t	wmask;		/*  writemask(): the index bits written  */
 	uint32_t	reg_a;		/*  raster register 0xa: bits 0-3, the
 					    buffers written (front, back, z)  */
 	uint32_t	reg_f;		/*  register 0xf: 0x180, the WID planes  */
@@ -141,6 +143,20 @@ struct sgi_gt {
 	uint8_t		img[GT_YSIZE][GT_XSIZE][3];	/*  bank A  */
 	uint8_t		imgb[GT_YSIZE][GT_XSIZE][3];	/*  bank B  */
 	uint8_t		disp[256];
+	/*  Each colour-plane pixel's colour index, per bank, or GT_NOCI
+	    where an RGB colour was drawn: mapcolor() changes how those
+	    pixels look, and readpixels() reads them.  */
+	uint16_t	cia[GT_YSIZE][GT_XSIZE], cib[GT_YSIZE][GT_XSIZE];
+	uint8_t		cmap_chg[GT_CMAPSIZE / 8];	/*  since the last flush  */
+	int		cmap_dirty;
+	/*  How many pixels (both banks) hold each index, and the rows (from
+	    the top) they may be in, so that a mapcolor() of an index no
+	    pixel holds costs nothing and one that some do repaints only
+	    their rows.  gt_ci_set() keeps them.  The rows only grow while
+	    the count is above 0.  */
+	uint32_t	ci_count[GT_CMAPSIZE];
+	int16_t		ci_y0[GT_CMAPSIZE], ci_y1[GT_CMAPSIZE];
+	int		cmap_y0, cmap_y1;		/*  the rows to repaint  */
 	float		zbuf[GT_YSIZE][GT_XSIZE];	/*  z, -1 near .. 1 far  */
 
 	/*  The cursor: 64 x 64, two planes, rows from the top; colour 0
@@ -198,8 +214,9 @@ static void gt_reset_cx(struct gt_cx *c)
 		c->nm[i][i] = 1.0;
 	c->vp[0] = GT_XSIZE / 2.0; c->vp[1] = GT_XSIZE / 2.0;
 	c->vp[2] = GT_YSIZE / 2.0; c->vp[3] = GT_YSIZE / 2.0;
-	c->mask[0] = c->mask[1] = c->mask[2] = 0xff;
+	c->mask[0] = c->mask[1] = c->mask[2] = c->amask = 0xff;
 	c->reg_a = 0x841;
+	c->wmask = GT_CMAPSIZE - 1;
 	c->ls = 0xffff;
 	c->wid = -1;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
@@ -222,8 +239,10 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb)
 	/*  No command sets the popup colours 1 to 3; 4Sight draws its
 	    menus' text and shadows in 2 and fills them with 3, black and
 	    white in its litemenu.ps.  */
-	for (i = 0; i < GT_XSIZE * GT_YSIZE; i++)
+	for (i = 0; i < GT_XSIZE * GT_YSIZE; i++) {
 		(&g->zbuf[0][0])[i] = 1.0;
+		(&g->cia[0][0])[i] = (&g->cib[0][0])[i] = GT_NOCI;
+	}
 	memset(g->auxmap[1], 0x80, 3);
 	memset(g->auxmap[2], 0x00, 3);
 	memset(g->auxmap[3], 0xff, 3);
@@ -276,9 +295,43 @@ static inline unsigned gt_logic(unsigned op, unsigned s, unsigned d)
 	    ((op & 4)? s & ~d : 0) | ((op & 8)? s & d : 0);
 }
 
+/*  Every write to cia or cib: v (an index or GT_NOCI) into *ip, a pixel
+    of row fy (from the top), keeping the indices' counts and rows.  */
+static inline void gt_ci_set(struct sgi_gt *g, uint16_t *ip, unsigned v,
+	int fy)
+{
+	if (*ip == v)
+		return;
+	if (*ip != GT_NOCI)
+		g->ci_count[*ip]--;
+	if (v != GT_NOCI) {
+		if (g->ci_count[v]++ == 0)
+			g->ci_y0[v] = g->ci_y1[v] = fy;
+		else if (fy < g->ci_y0[v])
+			g->ci_y0[v] = fy;
+		else if (fy > g->ci_y1[v])
+			g->ci_y1[v] = fy;
+	}
+	*ip = v;
+}
+
+/*  A colour-index pixel of one bank, row fy: its index at *ip, colour
+    at p.  */
+static inline void gt_ci_put(struct sgi_gt *g, struct gt_cx *c, uint16_t *ip,
+	unsigned char *p, int lop, unsigned ix, int fy)
+{
+	unsigned old = *ip == GT_NOCI? 0 : *ip;
+	unsigned v = ((old & ~c->wmask) | (gt_logic(lop, ix, old) & c->wmask))
+	    & (GT_CMAPSIZE - 1);
+
+	gt_ci_set(g, ip, v, fy);
+	memcpy(p, g->cmap[v], 3);
+}
+
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
 	unsigned char *p, *q, col[3];
+	uint16_t *ia, *ib;
 	int x, fy, i, lop = (c->reg_5 & GT_LOGIC_ON)? (c->reg_5 >> 20) & 15 : 3 << 2;
 
 	if (y < c->my0 || y > c->my1)
@@ -311,7 +364,9 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	memcpy(col, c->rgb, 3);
 	p = g->img[fy][x0];
 	q = g->imgb[fy][x0];
-	for (x = x0; x <= x1; x++, p += 3, q += 3) {
+	ia = &g->cia[fy][x0];
+	ib = &g->cib[fy][x0];
+	for (x = x0; x <= x1; x++, p += 3, q += 3, ia++, ib++) {
 		if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 			continue;
 		if (c->pat_on && !(c->pat[y & 15] & (0x8000 >> (x & 15))))
@@ -325,19 +380,29 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			    ((c->reg_7 & 0x20000) && (c->reg_a & 0x40)))
 				g->zbuf[fy][x] = z;
 		}
-		if (c->sh_on) {
-			if (c->cimode) {
-				int ix = (int) (c->sa[3] * x + c->sb[3] * y +
+		if (c->cimode) {
+			/*  A colour index: the writemask and the logic op
+			    work on the index, which the colour map shows.  */
+			unsigned ix = c->ci;
+			if (c->sh_on) {
+				int v = (int) (c->sa[3] * x + c->sb[3] * y +
 				    c->sc[3] + 0.5);
-				if (ix < 0) ix = 0;
-				memcpy(col, g->cmap[ix % GT_CMAPSIZE], 3);
-			} else
-				for (i = 0; i < 3; i++) {
-					int v = (int) (c->sa[i] * x +
-					    c->sb[i] * y + c->sc[i] + 0.5);
-					col[i] = v < 0? 0 : v > 255? 255 : v;
-				}
+				ix = v < 0? 0 : v;
+			}
+			if (c->reg_a & 1)
+				gt_ci_put(g, c, ia, p, lop, ix, fy);
+			if (c->reg_a & 2)
+				gt_ci_put(g, c, ib, q, lop, ix, fy);
+			continue;
 		}
+		if (c->reg_a & 1) gt_ci_set(g, ia, GT_NOCI, fy);
+		if (c->reg_a & 2) gt_ci_set(g, ib, GT_NOCI, fy);
+		if (c->sh_on)
+			for (i = 0; i < 3; i++) {
+				int v = (int) (c->sa[i] * x +
+				    c->sb[i] * y + c->sc[i] + 0.5);
+				col[i] = v < 0? 0 : v > 255? 255 : v;
+			}
 		for (i = 0; i < 3; i++) {
 			if (c->reg_a & 1)
 				p[i] = (p[i] & ~c->mask[i]) | (c->mask[i] &
@@ -936,18 +1001,27 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		}
 		break;
 	case 0x20:
-		if (fmt == 0xb && n == 4)
+		if (fmt == 0xb && n == 4) {
 			for (i = 0; i < 3; i++)
 				c->rgb[i] = w[i];
-		else if (fmt == 0xf && n == 1)	/*  cpack(): 0xAABBGGRR  */
+			c->alpha = w[3];
+		} else if (fmt == 0xf && n == 1) {	/*  cpack(): 0xAABBGGRR  */
 			for (i = 0; i < 3; i++)
 				c->rgb[i] = (w[0] >> (8 * i)) & 0xff;
+			c->alpha = w[0] >> 24;
+		}
 		c->cimode = 0;
 		break;
+	case 0x7a:		/*  writemask(), colour index  */
+		if (n == 1)
+			c->wmask = w[0] & (GT_CMAPSIZE - 1);
+		break;
 	case 0x7b:
-		if (fmt == 0xb && n == 4)
+		if (fmt == 0xb && n == 4) {
 			for (i = 0; i < 3; i++)
 				c->mask[i] = w[i];
+			c->amask = w[3];
+		}
 		break;
 	case 0x23:	/*  clear(), or the start of charstr()  */
 		c->clr_pend = 1;
@@ -1090,10 +1164,12 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 	if (c->reg_a & 1) {
 		g->img[fy][x][0] = p[3]; g->img[fy][x][1] = p[2];
 		g->img[fy][x][2] = p[1];
+		gt_ci_set(g, &g->cia[fy][x], GT_NOCI, fy);
 	}
 	if (c->reg_a & 2) {
 		g->imgb[fy][x][0] = p[3]; g->imgb[fy][x][1] = p[2];
 		g->imgb[fy][x][2] = p[1];
+		gt_ci_set(g, &g->cib[fy][x], GT_NOCI, fy);
 	}
 	gt_dirty(g, x, fy, x, fy);
 }
@@ -1119,6 +1195,147 @@ void dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y)
 
 	*x = (int) (c->cmovx + 0.5);
 	*y = (int) (c->cmovy + 0.5);
+}
+
+/*
+ *  What token 0x22 reads back (getcolor(), gRGBcolor(), getwritemask(),
+ *  and libgl's drawmode() saving them): the colour, then the writemask,
+ *  each as four halfwords: an index and three zeros, or r, g, b, a.
+ */
+void dev_sgi_gt_getstate(struct sgi_gt *g, uint16_t *h)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	memset(h, 0, 8 * sizeof(uint16_t));
+	if (c->cimode) {
+		h[0] = c->ci;
+		h[4] = c->wmask;
+	} else {
+		h[0] = c->rgb[0]; h[1] = c->rgb[1]; h[2] = c->rgb[2];
+		h[3] = c->alpha;
+		h[4] = c->mask[0]; h[5] = c->mask[1]; h[6] = c->mask[2];
+		h[7] = c->amask;
+	}
+}
+
+/*  getgpos(): the current graphics position, transformed by the
+    current matrix (x, y, z, w, floats).  */
+void dev_sgi_gt_getgpos(struct sgi_gt *g, uint32_t *f)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	float v[4];
+	int i;
+
+	v[0] = c->lhx; v[1] = c->lhy; v[2] = c->lhz; v[3] = c->lhw;
+	for (i = 0; i < 4; i++) {
+		union { uint32_t u; float f; } x;
+		x.f = v[i];
+		f[i] = x.u;
+	}
+}
+
+/*  readpixels() moves the character position past what it read.  */
+void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx)
+{
+	g->c[g->cx].cmovx += dx;
+}
+
+/*  The bank the current context reads (the front, unless it draws to
+    the back only), as pointers to a pixel's colour and index.  */
+static int gt_readbank(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
+	uint8_t **e, uint16_t **ip)
+{
+	int b = !((c->reg_a & 1) || !(c->reg_a & 2));
+
+	if (x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
+		return 0;
+	*e = b? g->imgb[fy][x] : g->img[fy][x];
+	*ip = b? &g->cib[fy][x] : &g->cia[fy][x];
+	return 1;
+}
+
+/*  A pixel for readpixels() (its colour index; 0 where an RGB colour
+    was drawn) or readRGB() (0xAABBGGRR).  */
+uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
+{
+	uint8_t *e;
+	uint16_t *ip;
+
+	if (!gt_readbank(g, &g->c[g->cx], x, GT_YSIZE - 1 - y, &e, &ip))
+		return 0;
+	if (rgb)
+		return e[0] | (e[1] << 8) | ((uint32_t) e[2] << 16);
+	return *ip == GT_NOCI? 0 : *ip;
+}
+
+/*
+ *  rectcopy() (GM command 9): w x h pixels from sx, sy to dx, dy, screen
+ *  coordinates from the bottom, from the bank read to the banks drawn,
+ *  through the screen mask, the window IDs and the writemasks.  The
+ *  rectangles may overlap.
+ */
+void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
+	int dx, int dy)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	uint8_t *col, *e;
+	uint16_t *ix, *ip;
+	int x, y, i, n;
+
+	if (w <= 0 || h <= 0 || w > GT_XSIZE || h > GT_YSIZE)
+		return;
+	n = w * h;
+	CHECK_ALLOCATION(col = (uint8_t *) malloc(n * 3));
+	CHECK_ALLOCATION(ix = (uint16_t *) malloc(n * sizeof(uint16_t)));
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++) {
+			i = y * w + x;
+			if (gt_readbank(g, c, sx + x, GT_YSIZE - 1 - (sy + y),
+			    &e, &ip)) {
+				memcpy(col + 3 * i, e, 3);
+				ix[i] = *ip;
+			} else {
+				memset(col + 3 * i, 0, 3);
+				ix[i] = GT_NOCI;
+			}
+		}
+	for (y = 0; y < h; y++) {
+		int ty = dy + y, fy = GT_YSIZE - 1 - ty;
+		if (ty < c->my0 || ty > c->my1 || fy < 0 || fy >= GT_YSIZE)
+			continue;
+		for (x = 0; x < w; x++) {
+			int tx = dx + x, b;
+			if (tx < c->mx0 || tx > c->mx1 || tx < 0 ||
+			    tx >= GT_XSIZE)
+				continue;
+			if (c->wid >= 0 && g->wid[fy][tx] != c->wid)
+				continue;
+			i = y * w + x;
+			for (b = 0; b < 2; b++) {
+				uint8_t *p = b? g->imgb[fy][tx] : g->img[fy][tx];
+				uint16_t *q = b? &g->cib[fy][tx] : &g->cia[fy][tx];
+				int k;
+				if (!(c->reg_a & (1 << b)))
+					continue;
+				if (ix[i] != GT_NOCI) {
+					unsigned old = *q == GT_NOCI? 0 : *q;
+					gt_ci_set(g, q, ((old & ~c->wmask) |
+					    (ix[i] & c->wmask)) &
+					    (GT_CMAPSIZE - 1), fy);
+					memcpy(p, g->cmap[*q], 3);
+				} else {
+					gt_ci_set(g, q, GT_NOCI, fy);
+					for (k = 0; k < 3; k++)
+						p[k] = (p[k] & ~c->mask[k]) |
+						    (col[3 * i + k] & c->mask[k]);
+				}
+			}
+		}
+		gt_dirty(g, dx < 0? 0 : dx, fy, dx + w - 1 >= GT_XSIZE?
+		    GT_XSIZE - 1 : dx + w - 1, fy);
+	}
+	free(col);
+	free(ix);
 }
 
 /*  A fill pattern (GM command 0xc): 16 rows, or none to stop.  */
@@ -1314,7 +1531,47 @@ void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr)
 {
 	uint8_t *e = g->cmap[index % GT_CMAPSIZE];
 
+	if (e[0] == (abgr & 0xff) && e[1] == ((abgr >> 8) & 0xff) &&
+	    e[2] == ((abgr >> 16) & 0xff))
+		return;
 	e[0] = abgr; e[1] = abgr >> 8; e[2] = abgr >> 16;
+	index %= GT_CMAPSIZE;
+	/*  No pixel holds it: nothing to repaint.  */
+	if (g->ci_count[index] == 0)
+		return;
+	if (!g->cmap_dirty || g->ci_y0[index] < g->cmap_y0)
+		g->cmap_y0 = g->ci_y0[index];
+	if (!g->cmap_dirty || g->ci_y1[index] > g->cmap_y1)
+		g->cmap_y1 = g->ci_y1[index];
+	g->cmap_chg[index / 8] |= 1 << (index % 8);
+	g->cmap_dirty = 1;
+}
+
+/*  After mapcolor(): the pixels drawn in the indices it changed take
+    their new colours, in the rows where those indices may be.  */
+static void gt_cmap_apply(struct sgi_gt *g)
+{
+	int x, y, b;
+
+	for (b = 0; b < 2; b++)
+		for (y = g->cmap_y0; y <= g->cmap_y1; y++) {
+			uint16_t *ip = b? g->cib[y] : g->cia[y];
+			uint8_t *p = b? g->imgb[y][0] : g->img[y][0];
+			int x0 = -1, x1 = -1;
+			for (x = 0; x < GT_XSIZE; x++, ip++, p += 3) {
+				unsigned v = *ip;
+				if (v == GT_NOCI ||
+				    !(g->cmap_chg[v / 8] & (1 << (v % 8))))
+					continue;
+				memcpy(p, g->cmap[v], 3);
+				if (x0 < 0) x0 = x;
+				x1 = x;
+			}
+			if (x0 >= 0)
+				gt_dirty(g, x0, y, x1, y);
+		}
+	memset(g->cmap_chg, 0, sizeof(g->cmap_chg));
+	g->cmap_dirty = 0;
 }
 
 /*  Marks fb's area x0..x1, y0..y1 (from the top, inclusive) changed.  */
@@ -1397,6 +1654,8 @@ void dev_sgi_gt_flush(struct sgi_gt *g, int show, int x, int y)
 		g->cur_drawn = 0;
 		return;
 	}
+	if (g->cmap_dirty)
+		gt_cmap_apply(g);
 	if (!g->shown) {
 		g->shown = 1;
 		g->dx0 = g->dy0 = 0;

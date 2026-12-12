@@ -193,6 +193,21 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMCMD_SCRMASK		0x0f	/*  x0 x1 y0 y1, y + 0x400  */
 #define	GMCMD_PIXDMA_R		0x60	/*  pixel DMA: screen to host memory  */
 #define	GMCMD_PIXDMA_W		0x61	/*  host memory to screen  */
+#define	GMCMD_READPIX		0x0a	/*  readpixels(), readRGB(): n, 0/1,
+					    bytes, 12 (indices) or 20 (RGB)  */
+#define	GMCMD_RECTCOPY		0x09	/*  rectcopy(): x, y, rows, width,
+					    1, to x, y + 0x400, 0, width,
+					    1, rows  */
+/*
+ *  The context readback buffers: IRIX's gm.o sets up 16 of them 0x3000
+ *  bytes apart (its init loop adds 12288 per context while it fills the
+ *  GMSTAT_CXBUF table), and libgl_s splits each in two halves, each with
+ *  its own done word: at +0 (readbacks, readpixels) and at +0x1800
+ *  (libgl's 0x0f010f40 picks one of the two).  So an answer in the first
+ *  half must end before +0x1800.
+ */
+#define	GM_CXBUF_SIZE		0x3000	/*  per context, from gm.o  */
+#define	GM_CXBUF_HALF		0x1800	/*  each half, from libgl_s  */
 #define	GMMSG_DMADONE		63	/*  data: status (>= 0), bytes moved  */
 #define	GM_TYPE_GT		0xa0
 
@@ -763,6 +778,23 @@ static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 		gm_wr32(d, buf + 8, ((uint32_t) (x & 0xffff) << 16) |
 		    ((y + 0x400) & 0xffff));
 	}
+	if (what == 0x22 && d->gt != NULL) {
+		/*  The colour and the writemask, 8 halfwords.  */
+		uint16_t h[8];
+		int i;
+		dev_sgi_gt_getstate(d->gt, h);
+		for (i = 0; i < 4; i++)
+			gm_wr32(d, buf + 8 + 4 * i,
+			    ((uint32_t) h[2 * i] << 16) | h[2 * i + 1]);
+	}
+	if (what == 0x4d && d->gt != NULL) {
+		/*  getgpos: 4 floats.  */
+		uint32_t f[4];
+		int i;
+		dev_sgi_gt_getgpos(d->gt, f);
+		for (i = 0; i < 4; i++)
+			gm_wr32(d, buf + 8 + 4 * i, f[i]);
+	}
 	if (what == 0x10 && d->gt != NULL) {
 		/*  getmatrix: 16 floats, row by row.  */
 		uint32_t m[16];
@@ -771,6 +803,50 @@ static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 		for (i = 0; i < 16; i++)
 			gm_wr32(d, buf + 8 + 4 * i, m[i]);
 	}
+	gm_wr32(d, buf, 1);
+}
+
+/*
+ *  readpixels() and readRGB() (GM command 0xa): n pixels from the
+ *  character position to the right, which then moves past them, into
+ *  the context's readback buffer: the byte count at +4, the pixels from
+ *  +8 (colour indices as halfwords, or RGB as 0xAABBGGRR words).
+ */
+static void gm_readpix(struct sgi_gm_data *d)
+{
+	uint32_t buf = gm_cxbuf(d), w = 0;
+	uint64_t ram = (uint64_t) d->machine->physical_ram_in_mb << 20;
+	int n, rgb, i, x, y, sz;
+
+	if (buf == 0 || d->p->gmarg_n < 4 || d->gt == NULL)
+		return;
+	n = d->p->gmarg[0];
+	rgb = d->p->gmarg[3] == 20;
+	sz = rgb? 4 : 2;
+	/*  n is the guest's: no more than the first half holds after its
+	    8-byte header (3068 indices or 1534 RGB pixels, more than a
+	    1280-pixel row), so the second half is never overwritten.  */
+	if (n * sz > GM_CXBUF_HALF - 8)
+		n = (GM_CXBUF_HALF - 8) / sz;
+	if ((uint64_t) buf + 8 + n * sz > ram)
+		return;
+	dev_sgi_gt_getcpos(d->gt, &x, &y);
+	debugmsg(d->subsys, "", VERBOSITY_INFO, "read%s of %i pixels at "
+	    "%i, %i", rgb? "RGB" : "pixels", n, x, y);
+	for (i = 0; i < n; i++) {
+		uint32_t v = dev_sgi_gt_readpix(d->gt, x + i, y, rgb);
+		if (rgb)
+			gm_wr32(d, buf + 8 + 4 * i, v);
+		else {
+			w = (i & 1)? w | v : v << 16;
+			if (i & 1)
+				gm_wr32(d, buf + 8 + 2 * (i - 1), w);
+		}
+	}
+	if (!rgb && (n & 1))
+		gm_wr32(d, buf + 8 + 2 * (n - 1), w);
+	dev_sgi_gt_movecpos(d->gt, n);
+	gm_wr32(d, buf + 4, n * sz);
 	gm_wr32(d, buf, 1);
 }
 
@@ -885,15 +961,15 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 {
 	uint32_t cx = dram_rd32(d, GMDRAM_CX);
 	uint8_t mask[4];
-	char args[80];
+	char args[120];
 	int i, n = 0;
 
 	args[0] = '\0';
-	for (i = 0; i < d->p->gmarg_n && i < 8; i++)
+	for (i = 0; i < d->p->gmarg_n && i < 12; i++)
 		n += snprintf(args + n, sizeof(args) - n, " %x", d->p->gmarg[i]);
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "GM command 0x%x, context %i,"
 	    " %i args:%s%s", code, (int) cx, d->p->gmarg_n, args,
-	    d->p->gmarg_n > 8? " ..." : "");
+	    d->p->gmarg_n > 12? " ..." : "");
 
 	if (d->clr_state != 0)
 		gm_clearvalue(d, code);
@@ -984,6 +1060,16 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 		if (d->p->gmarg_n >= 4 && d->gt != NULL)
 			dev_sgi_gt_scrmask(d->gt, d->p->gmarg[0], d->p->gmarg[1],
 			    d->p->gmarg[2], d->p->gmarg[3]);
+		break;
+	case GMCMD_READPIX:
+		gm_readpix(d);
+		break;
+	case GMCMD_RECTCOPY:
+		if (d->p->gmarg_n >= 7 && d->gt != NULL)
+			dev_sgi_gt_rectcopy(d->gt, (int16_t) d->p->gmarg[0],
+			    (int16_t) d->p->gmarg[1], (int16_t) d->p->gmarg[3],
+			    (int16_t) d->p->gmarg[2], (int16_t) d->p->gmarg[5],
+			    (int16_t) d->p->gmarg[6] - 0x400);
 		break;
 	case GMCMD_PIXDMA_W:
 	case GMCMD_PIXDMA_R:

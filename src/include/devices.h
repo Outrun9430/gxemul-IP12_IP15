@@ -644,6 +644,12 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p);
 void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode);
 void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1);
 void dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y);
+void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx);
+void dev_sgi_gt_getstate(struct sgi_gt *g, uint16_t *h);
+void dev_sgi_gt_getgpos(struct sgi_gt *g, uint32_t *f);
+uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb);
+void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
+	int dx, int dy);
 void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb, int colour);
 #define	GT_DMA_VERTEX		0x100
 #define	GT_DMA_POLYVERTEX	0x101
