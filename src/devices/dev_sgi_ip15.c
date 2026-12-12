@@ -103,6 +103,7 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -337,6 +338,7 @@ struct ip15_board {
 	double		pit_now;	/*  the timer's time, in seconds  */
 	uint64_t	pit_instrs;	/*  instructions at pit_now  */
 	double		pit_io_time;	/*  of register accesses since  */
+	int		pit_timed;	/*  instructions timed at the last tick  */
 	int		timer_asserted[2];
 
 	/*  The sync bus controller:  */
@@ -544,17 +546,59 @@ static uint64_t pit_instrs(struct cpu *cpu)
 	return cpu->ninstrs + cpu->n_translated_instrs;
 }
 
-/*  An access to the timer: the time of the instructions since the last
-    access or tick goes by.  */
+/*
+ *  Whether an access or a tick counts the time of the instructions since
+ *  the last one: only in the PROM (for its timer test) and while the CPU
+ *  times its own code (see pit_exact()).  Otherwise the timer's time is
+ *  the host's, as on a host that runs more than 40 million instructions a
+ *  second the guest's clock would run fast.
+ */
+static int pit_timed(struct cpu *cpu)
+{
+	return (cpu->pc & 0xfff00000) == 0xbfc00000 ||
+	    cpu->ninstrs < cpu->exact_count_until;
+}
+
+/*
+ *  An access to the timer: the time of the instructions since the last
+ *  access or tick goes by, if they are timed (see pit_timed()).  Otherwise
+ *  only that of the register accesses does, as a guest that polls the
+ *  timer would run its clock fast.
+ */
 static void pit_advance(struct cpu *cpu, struct ip15_board *d)
 {
 	uint64_t now = pit_instrs(cpu);
 	int64_t n = (int64_t) (now - d->pit_instrs);
-	double t = (n > 0? n * pit_instr_time(cpu) : 0.0) + d->pit_io_time;
+	double t = d->pit_io_time;
 
 	d->pit_instrs = now;
 	d->pit_io_time = 0.0;
+	if (!pit_timed(cpu)) {
+		d->pit_now += t;
+		return;
+	}
+	if (n > 0)
+		t += n * pit_instr_time(cpu);
 	d->pit_now += t < PIT_ACCESS_TIME? PIT_ACCESS_TIME : t;
+}
+
+/*  Moves the host's time from host_time to new_time:  */
+static void pit_set_epoch(struct ip15_board *d, double host_time,
+	double new_time)
+{
+	/*  (64 bits: a long has 32 on Windows, and a gap of the host's can
+	    be longer than 2147 seconds.)  */
+	int64_t usec = (int64_t) llround((host_time - new_time) * 1000000.0);
+
+	d->pit_epoch.tv_sec += usec / 1000000;
+	d->pit_epoch.tv_usec += usec % 1000000;
+	if (d->pit_epoch.tv_usec >= 1000000) {
+		d->pit_epoch.tv_sec ++;
+		d->pit_epoch.tv_usec -= 1000000;
+	} else if (d->pit_epoch.tv_usec < 0) {
+		d->pit_epoch.tv_sec --;
+		d->pit_epoch.tv_usec += 1000000;
+	}
 }
 
 /*  A tick: the time of the instructions since the last access goes by.  */
@@ -1701,21 +1745,31 @@ static void ip15_board_tick(struct ip15_board *d)
 	/*
 	 *  The timer's time catches up with the host's.  A long time since
 	 *  the last tick is one in which the emulator did not run: the guest
-	 *  does not see it.  The instructions since the last tick take
-	 *  their time on the real CPU, if that is longer.
+	 *  does not see it.  In the PROM, and while the CPU times its own
+	 *  code, the instructions since the last tick take their time on the
+	 *  real CPU, if that is longer, and the host's time then goes on
+	 *  from the timer's.  Otherwise they take no time at a tick (as in
+	 *  dev_sgi_ip6.c), so that the guest's clock keeps the host's time,
+	 *  and a timer that accesses got ahead waits for the host.
 	 */
-	pit_run(cpu, d);
 	host_time = pit_host_time(d);
+	if (pit_timed(cpu)) {
+		pit_run(cpu, d);
+		d->pit_timed = 1;
+	} else {
+		if (d->pit_timed && d->pit_now > host_time) {
+			pit_set_epoch(d, host_time, d->pit_now);
+			host_time = d->pit_now;
+		}
+		d->pit_timed = 0;
+		d->pit_instrs = pit_instrs(cpu);
+		d->pit_now += d->pit_io_time;
+		d->pit_io_time = 0.0;
+	}
 	if (host_time > d->pit_now + PIT_MAX_CATCH_UP) {
 		double skip = host_time - d->pit_now - PIT_MAX_CATCH_UP;
-		long usec = (long) (skip * 1000000.0);
 
-		d->pit_epoch.tv_sec += usec / 1000000;
-		d->pit_epoch.tv_usec += usec % 1000000;
-		if (d->pit_epoch.tv_usec >= 1000000) {
-			d->pit_epoch.tv_sec ++;
-			d->pit_epoch.tv_usec -= 1000000;
-		}
+		pit_set_epoch(d, host_time, host_time - skip);
 		host_time -= skip;
 	}
 	if (host_time > d->pit_now)
