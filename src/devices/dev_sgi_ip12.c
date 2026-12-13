@@ -2036,6 +2036,12 @@ static void zs_write(struct ip12_data *d, int duart, int chan, int data,
 					z->ch[i].ext_pending = 0;
 					z->ch[i].wr[1] = 0;
 					z->ch[i].wr7p = 0x20;
+					/*  Both resets end local loopback and
+					    auto echo (WR14 D4, D3) and clear
+					    D2; a hardware reset also stops the
+					    baud rate generator (D1, D0):  */
+					z->ch[i].wr[14] &= (idata & 0xc0) ==
+					    0xc0? 0xe0 : 0xe3;
 				}
 		}
 	} else if (reg == 8) {
@@ -2068,6 +2074,10 @@ static int ip12_kbd_receive(void *line, int channel, uint8_t ch)
 
 	if (!(c->wr[3] & 0x01))		/*  Rx enable  */
 		return -1;
+	/*  Local loopback (the PROM's DUART test) cuts off the line: hold
+	    the device's bytes until it ends, or they corrupt the test.  */
+	if (c->wr[14] & 0x10)
+		return 0;
 	if (c->rx_len >= (int) sizeof(c->rx_fifo))
 		return 0;
 
