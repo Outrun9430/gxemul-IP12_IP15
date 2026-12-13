@@ -185,6 +185,7 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMFN_LOADSTATE2		0x41	/*  its record 65: cx, bytes, data  */
 #define	GMFN_CURSORCOLOR	0x19	/*  gl_cursormapcolor  */
 #define	GMFN_SWAP		0x0a	/*  swapbuffers (kernel): 0, mode, ?  */
+#define	GMFN_INPUTCX		0x46	/*  gl_gminputcontext: cx; no answer  */
 #define	GMFN_AUXCOLOR		0x14	/*  gl_auxmapcolor (overlay)  */
 #define	GMFN_LOADCURSOR		0x27	/*  gl_loadcursor: 0x400, glyph  */
 #define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
@@ -246,6 +247,9 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GM_DIAGMEM		16384
 
 #define	GM_MSGQ			16
+#define	GM_RETRACE_TICKS	41	/*  60 Hz: ticks are 2^14 instructions
+					    (dev_sgi_ip15.c), at 40 million a
+					    second of guest time  */
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	GM_START_TICKS		2
@@ -320,6 +324,11 @@ struct sgi_gm_data {
 		uint8_t		data[GM_REPLY_MAX];
 	} msgq[GM_MSGQ];
 	int		msgq_head, msgq_n;
+
+	/*  Contexts whose swapbuffers() waits for the next vertical
+	    retrace (bit n: context n), and the ticks until it.  */
+	uint32_t	swap_wait;
+	int		retrace_ticks;
 
 	/*  What grcond wrote with diagnostic requests, by address:  */
 	struct gm_diag_byte {
@@ -993,8 +1002,21 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 			if (d->gt != NULL)
 				dev_sgi_gt_swap(d->gt, d->p->gmarg[2]);
 			gm_readback(d, GMFN_SWAP);
+			/*  The kernel sleeps (gfx_lock and the GL mode lock
+			    held) until the swap is done, which is at the
+			    next vertical retrace: woken at once, a program
+			    that swaps in a loop gets them back before the
+			    window manager can take them (insect froze
+			    4Sight).  */
+			if (cx < 16) {
+				d->swap_wait |= 1 << cx;
+				d->p->gmarg_n = 0;
+				return;
+			}
 			break;
 		}
+		if (d->p->gmarg_n >= 2 && d->p->gmarg[0] == GMFN_INPUTCX)
+			break;		/*  libgl doesn't wait  */
 		if (d->p->gmarg_n >= 4 && d->p->gmarg[0] == GMFN_AUXCOLOR) {
 			if (d->gt != NULL)
 				dev_sgi_gt_auxcolor(d->gt, d->p->gmarg[1],
@@ -1787,6 +1809,17 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		gm_msg(d, GMMSG_UCODEUP, NULL, 0);
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
 	}
+	if (d->running && --d->retrace_ticks <= 0) {
+		d->retrace_ticks = GM_RETRACE_TICKS;
+		if (d->swap_wait != 0) {
+			uint8_t mask[4];
+			mask[0] = mask[1] = 0;
+			mask[2] = d->swap_wait >> 8;
+			mask[3] = d->swap_wait;
+			d->swap_wait = 0;
+			gm_msg(d, GMMSG_CXWAKE, mask, 4);
+		}
+	}
 	if (d->running)
 		gm_msg_deliver(d);
 	tx_refresh(d);
@@ -1816,6 +1849,7 @@ uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
 			} else if (!(value & 1)) {
 				d->running = 0;
 				d->msgq_n = 0;
+				d->swap_wait = 0;
 			}
 			break;
 		case GM_REG_CXSWITCH:
