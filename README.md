@@ -129,6 +129,12 @@ python experiments/sgi_regress.py --machine ip6  path/to/gxemul.exe irix.img --f
 (`--cpus`, `--no-display`, `--port`), are described in the "Regression test" sections of
 [IP12.md](IP12.md) and [IP15.md](IP15.md).
 
+After a run where every check passed, the script deletes what it made in `WORK` (the disk
+copies, logs and screenshots), and `WORK` itself if it created it. After a failed or
+interrupted run it keeps them for debugging; `--clean-on-fail` deletes them anyway and
+`--keep` always keeps them. Before booting, it checks that its ports (`--port` to
+`--port`+19) are free, and fails at once, naming the port, if one is taken.
+
 ## Credits
 
 GXemul is Anders Gavare's emulator, continued in
