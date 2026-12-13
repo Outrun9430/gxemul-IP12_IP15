@@ -23,6 +23,20 @@
 #  if any check failed.  Every wait has a timeout.  It only stops the emulator
 #  processes that it started itself (by their process handle).
 #
+#  After a run where every check passed it deletes what it made in the
+#  scratch folder (the disk copies, logs, the PNG), and the folder itself if
+#  it made it.  After a failed or interrupted run (Ctrl-C) it keeps them, for
+#  debugging, unless --clean-on-fail; --keep keeps them always.  It never
+#  deletes anything else: each item is first moved into a trash folder inside
+#  the scratch folder (.sgi-regress-trash, with Ctrl-C held off), then that is
+#  deleted; a delete that is interrupted leaves only the trash folder, which
+#  the next run with that scratch folder removes.  (A file that stays locked,
+#  for example by a virus scanner, is kept and reported.)
+#
+#  Before it starts an emulator it checks that every port it will use (the
+#  control ports PORT.. and NAT forward ports PORT+10.., see --port) is free,
+#  and fails at once, naming the port, if one is not.
+#
 #  The firmware folder (--firmware) holds, per machine:
 #    ip15: ip15prom.bin, nvram-ip15.bin, ioprom-boot.bin; for the display
 #          ioprom-gfx.bin (made with "console=g"), optionally nvram-ip15-gfx.bin
@@ -32,7 +46,7 @@
 #  SDL2.dll is taken from next to the executable or from the firmware folder.
 #
 
-import argparse, json, os, re, shutil, socket, struct, subprocess, sys
+import argparse, json, os, re, shutil, signal, socket, struct, subprocess, sys
 import threading, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -102,13 +116,23 @@ class Emu:
 			env["PATH"] = dllpath + os.pathsep + env.get("PATH", "")
 		self.logname = os.path.join(rundir, "gxemul.log")
 		self.out = open(self.logname, "wb")
+		#  (On Windows in a process group of its own, so that a Ctrl-C
+		#  reaches only this script, which then stops the emulator.)
 		self.proc = subprocess.Popen([exe, "-q", "--control",
 		    "tcp:%d" % port, "-v", cfg], cwd=rundir, env=env,
 		    stdin=subprocess.DEVNULL, stdout=self.out,
-		    stderr=subprocess.STDOUT)
+		    stderr=subprocess.STDOUT,
+		    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
 		log("started pid %d: %s %s" % (self.proc.pid, exe, cfg))
-		end = time.time() + 60
 		self.sock = None
+		try:
+			self.connect(port, console)
+		except BaseException:
+			self.stop()		# (gone before its folder is deleted)
+			raise
+
+	def connect(self, port, console):
+		end = time.time() + 60
 		while time.time() < end:
 			if self.proc.poll() is not None:
 				raise Fail("gxemul exited at start (see %s)" %
@@ -250,10 +274,23 @@ class Emu:
 		return r.get("ok"), r
 
 	def stop(self):
+		#  (A Ctrl-C now would leave the emulator running.)
 		try:
-			self.sock.settimeout(10)
-			self.send({"cmd": "quit"})
-			self.proc.wait(15)
+			old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+		except ValueError:		# (not the main thread)
+			old = None
+		try:
+			self.stop2()
+		finally:
+			if old is not None:
+				signal.signal(signal.SIGINT, old)
+
+	def stop2(self):
+		try:
+			if self.sock is not None:
+				self.sock.settimeout(10)
+				self.send({"cmd": "quit"})
+				self.proc.wait(15)
 		except Exception:
 			pass
 		if self.proc.poll() is None:
@@ -264,7 +301,8 @@ class Emu:
 			except Exception:
 				pass
 		try:
-			self.sock.close()
+			if self.sock is not None:
+				self.sock.close()
 		except Exception:
 			pass
 		self.out.close()
@@ -485,9 +523,15 @@ def prepare(a, name, display):
 	returns (folder, nvram file, slot 0 file)."""
 	P = a.profile
 	rundir = os.path.join(a.scratch, name)
+	if not inside(a.scratch, rundir):
+		raise Fail("%s is not in the scratch folder" % rundir)
+	if inside(rundir, a.disk):
+		raise Fail("the disk %s is in the run folder %s, which is "
+		    "replaced" % (a.disk, rundir))
 	if os.path.isdir(rundir):
 		shutil.rmtree(rundir)
 	os.makedirs(rundir)
+	made(a, rundir)
 	fw = a.firmware
 	nvram = P["nvram"]
 	slot = P["gfx_slot"] if display else P["slot"]
@@ -602,6 +646,8 @@ def run_display(a, cpus, port, fwd):
 		while time.time() - t0 < a.boot_timeout:
 			emu.run_for(15)
 			ok, r = emu.screendump(png)
+			if ok:
+				made(a, png)
 			if not ok:
 				raise Fail("screendump: %s" % r)
 			if P["display"] == "4sight":
@@ -620,8 +666,10 @@ def run_display(a, cpus, port, fwd):
 				found = True
 				break
 		if text:
-			with open(os.path.join(a.scratch, "%s-screen.txt" %
-			    P["model"]), "w") as f:
+			txt = os.path.join(a.scratch, "%s-screen.txt" %
+			    P["model"])
+			made(a, txt)
+			with open(txt, "w") as f:
 				f.write(text + "\n")
 		check("%s %s login" % (tag, P["display"]), found,
 		    "%d s, %s" % (time.time() - t0, png))
@@ -647,6 +695,126 @@ def run_display(a, cpus, port, fwd):
 		emu.stop()
 
 
+# ---------------------------------------------------------------------------
+#  The scratch folder
+
+TRASH = ".sgi-regress-trash"
+
+
+def made(a, path):
+	"""Remember a file or folder that this run made in the scratch
+	folder (only those are deleted afterwards)."""
+	if path not in a.made:
+		a.made.append(path)
+
+
+def inside(folder, path):
+	"""True if path is in folder (and not folder itself), links resolved."""
+	f, p = os.path.realpath(folder), os.path.realpath(path)
+	return p != f and os.path.commonpath([f, p]) == f
+
+
+def is_link(path):
+	"""A symbolic link, or on Windows a junction."""
+	return os.path.islink(path) or (hasattr(os.path, "isjunction") and
+	    os.path.isjunction(path))
+
+
+def trash_ok(scratch, trash):
+	"""The trash folder is a real folder in the scratch folder."""
+	return os.path.isdir(trash) and not is_link(trash) and \
+	    inside(scratch, trash)
+
+
+def remove_trash(scratch):
+	trash = os.path.join(scratch, TRASH)
+	if trash_ok(scratch, trash):
+		shutil.rmtree(trash)
+
+
+def warn(s):
+	print("warning: " + s, flush=True)
+	log("warning: " + s)
+
+
+def move_retry(src, dst, tries=5):
+	"""os.replace, retried while the file is locked (a virus scanner, or
+	handles not released yet).  (An emulator that IRIX restarted when it
+	rebooted is not one this script started, and may hold the folder for
+	longer: then the item is kept.)"""
+	for k in range(tries):
+		try:
+			os.replace(src, dst)
+			return True
+		except PermissionError:
+			if k + 1 < tries:
+				time.sleep(1)
+		except OSError:
+			break
+	return False
+
+
+def clean_scratch(a):
+	"""Delete what this run made in the scratch folder, and the folder
+	if this run made it.  Returns the paths it could not delete."""
+	trash = os.path.join(a.scratch, TRASH)
+	kept = []
+	old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+	try:
+		os.makedirs(trash, exist_ok=True)
+		if not trash_ok(a.scratch, trash):
+			warn("%s is a link or not in the scratch folder; "
+			    "nothing deleted" % trash)
+			return [p for p in a.made if os.path.lexists(p)]
+		for i, p in enumerate(a.made):
+			if not os.path.lexists(p):
+				continue
+			if not inside(a.scratch, p) or not move_retry(p,
+			    os.path.join(trash, "%d-%s" % (i, os.path.basename(p)))):
+				kept.append(p)
+	finally:
+		signal.signal(signal.SIGINT, old)
+	try:
+		remove_trash(a.scratch)
+	except OSError as ex:
+		warn("could not delete all of %s: %s" % (trash, ex))
+		kept.append(trash)
+	if a.scratch_made and not kept:
+		try:
+			os.rmdir(a.scratch)	# (only if empty)
+		except OSError:
+			pass
+	return kept
+
+
+def ports_used(a, cpus_list):
+	"""The control and NAT forward ports that the runs will use."""
+	ports = []
+	for i in range(len(cpus_list)):
+		ports += [a.port + i, a.port + 10 + i]
+	if not a.no_display and a.profile["display"]:
+		ports += [a.port + 9, a.port + 19]
+	return sorted(ports)
+
+
+def port_taken(port):
+	"""Something is bound to (or listening on) the local TCP port.  (The
+	emulator binds 127.0.0.1 with SO_REUSEADDR, which on Windows succeeds
+	beside another listener, which then gets the connections.)"""
+	for addr in ("127.0.0.1", "0.0.0.0"):
+		s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+		try:
+			if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+				s.setsockopt(socket.SOL_SOCKET,
+				    socket.SO_EXCLUSIVEADDRUSE, 1)
+			s.bind((addr, port))
+		except OSError:
+			return True
+		finally:
+			s.close()
+	return False
+
+
 def main(argv=None):
 	global logf
 	p = argparse.ArgumentParser(description="SGI (ip15, ip12, ip6) "
@@ -664,9 +832,17 @@ def main(argv=None):
 	p.add_argument("--display-cpus", type=int, default=1)
 	p.add_argument("--no-display", action="store_true")
 	p.add_argument("--port", type=int, default=2380,
-	    help="first control port; NAT forwards use PORT+10 and up")
+	    help="first control port; NAT forwards use PORT+10 and up (all "
+	    "within PORT..PORT+19; checked to be free before the run)")
 	p.add_argument("--boot-timeout", type=int, default=1500)
+	p.add_argument("--keep", action="store_true",
+	    help="keep the scratch files (disk copies, logs) even after a "
+	    "run that passed")
+	p.add_argument("--clean-on-fail", action="store_true",
+	    help="delete the scratch files after a failed or interrupted "
+	    "run too")
 	a = p.parse_args(argv)
+	a.made = []
 
 	a.profile = P = PROFILES[a.machine]
 	if a.cpus is None:
@@ -675,33 +851,69 @@ def main(argv=None):
 	a.disk = os.path.abspath(a.disk)
 	a.firmware = os.path.abspath(a.firmware)
 	a.scratch = os.path.abspath(a.scratch)
+	a.scratch_made = not os.path.isdir(a.scratch)
 	os.makedirs(a.scratch, exist_ok=True)
+	try:
+		remove_trash(a.scratch)	# (left by an interrupted delete)
+	except OSError as ex:
+		print("warning: could not delete the old %s: %s" % (TRASH, ex),
+		    flush=True)
 	a.dllpath = None
 	if sys.platform == "win32" and not os.path.exists(os.path.join(
 	    os.path.dirname(a.gxemul), "SDL2.dll")) and os.path.exists(
 	    os.path.join(a.firmware, "SDL2.dll")):
 		a.dllpath = a.firmware
-	logf = open(os.path.join(a.scratch, "regress-%s.log" % a.machine),
-	    "w", encoding="utf-8", errors="replace")
+	logname = os.path.join(a.scratch, "regress-%s.log" % a.machine)
+	made(a, logname)
+	logf = open(logname, "w", encoding="utf-8", errors="replace")
 	print("machine: %s\ngxemul:  %s\ndisk:    %s\nlog:     %s" % (
 	    a.machine, a.gxemul, a.disk, logf.name), flush=True)
 	t0 = time.time()
 	cpus_list = [int(x) for x in a.cpus.split(",") if x]
 	if P["model"] != "ip15" and cpus_list != [1]:
 		p.error("%s has one CPU" % P["model"])
-	for i, n in enumerate(cpus_list):
-		run_serial(a, n, a.port + i, a.port + 10 + i)
-	if not a.no_display and P["display"]:
-		run_display(a, a.display_cpus, a.port + 9, a.port + 19)
+	interrupted = False
+	try:
+		taken = [x for x in ports_used(a, cpus_list) if port_taken(x)]
+		if taken:
+			raise Fail("port %s in use (this run uses %s); choose "
+			    "another --port" % (", ".join(map(str, taken)),
+			    ", ".join(map(str, ports_used(a, cpus_list)))))
+		for i, n in enumerate(cpus_list):
+			run_serial(a, n, a.port + i, a.port + 10 + i)
+		if not a.no_display and P["display"]:
+			run_display(a, a.display_cpus, a.port + 9, a.port + 19)
+	except (Fail, OSError) as ex:	# (gxemul or a file missing)
+		check("%s run" % P["model"], False, str(ex))
+	except KeyboardInterrupt:
+		interrupted = True
+		print("interrupted", flush=True)
+		log("interrupted")
 
 	bad = [r for r in results if r[1] is False]
 	skipped = [r for r in results if r[1] is None]
-	print("=== %s: %d checks, %d passed, %d failed, %d skipped (%d min)" % (
+	print("=== %s: %d checks, %d passed, %d failed, %d skipped (%d min)%s" % (
 	    a.machine, len(results), len(results) - len(bad) - len(skipped),
-	    len(bad), len(skipped), (time.time() - t0) / 60))
+	    len(bad), len(skipped), (time.time() - t0) / 60,
+	    ", interrupted" if interrupted else ""))
 	for r in bad:
 		print("    FAILED: %s" % r[0])
-	return 1 if bad or not results else 0
+	failed = bool(bad or not results or interrupted)
+
+	logf.close()
+	logf = None
+	if a.keep or (failed and not a.clean_on_fail):
+		print("scratch kept: %s" % a.scratch, flush=True)
+	else:
+		kept = clean_scratch(a)
+		if kept:
+			print("scratch cleaned, except (could not delete): %s" %
+			    ", ".join(kept), flush=True)
+		else:
+			print("scratch cleaned: %s" % a.scratch, flush=True)
+	if interrupted:
+		return 130
+	return 1 if failed else 0
 
 
 if __name__ == "__main__":
