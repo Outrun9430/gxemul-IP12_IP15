@@ -1452,8 +1452,6 @@ bool vnc_active(void)
  */
 void vnc_init(const char *spec)
 {
-	int one = 1;
-
 	for (int i = 0; i < VNC_MAX_CLIENTS; i++)
 		clients[i].fd = -1;
 
@@ -1513,9 +1511,6 @@ void vnc_init(const char *spec)
 		if (listen_fd < 0) {
 			fatal_error(SUBSYS_DISPLAY, "vnc", "--vnc: socket: %s", strerror(errno));
 		}
-		setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
-		    (void *) &one, sizeof(one));
-
 		/*  [::] is IPv4's addresses too (not the default on
 		    BSDs and Windows):  */
 		if (ai->ai_family == AF_INET6) {
@@ -1523,10 +1518,14 @@ void vnc_init(const char *spec)
 			setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY,
 			    (void *) &zero, sizeof(zero));
 		}
-		if (bind(listen_fd, ai->ai_addr, ai->ai_addrlen) < 0) {
+		if (socket_bind_listener(listen_fd, ai->ai_addr,
+		    ai->ai_addrlen, 1) < 0) {
+			int e = socket_error();
 			fatal_error(SUBSYS_DISPLAY, "vnc", "--vnc: can't listen on %s port %s "
-			    "(error %i)", host, port, socket_error());
+			    "(%s, error %i)", host, port, socket_in_use(e)?
+			    "the port is in use" : strerror(e), e);
 		}
+		socket_listener_add(listen_fd);
 
 		bool loopback = ai->ai_family == AF_INET6 ?
 		    IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)

@@ -2333,7 +2333,7 @@ bool net_add_forward(struct net *net, const char *spec)
 	struct in_addr guest;
 	const char *problem;
 	bool guest_given;
-	int s, guest_port, one = 1;
+	int s, guest_port;
 
 	problem = net_forward_parse(spec, &host, &guest, &guest_given,
 	    &guest_port);
@@ -2353,21 +2353,21 @@ bool net_add_forward(struct net *net, const char *spec)
 		perror("socket");
 		return false;
 	}
-	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *) &one,
-	    sizeof(one));
-	if (bind(s, (struct sockaddr *)&host, sizeof(host)) < 0 ||
+	if (socket_bind_listener(s, (struct sockaddr *)&host, sizeof(host),
+	    1) < 0 ||
 	    listen(s, 5) < 0) {
 		int e = socket_error();
 		fprintf(stderr, "The port forward \"%s\" can't listen on "
-		    "%s:%i: %s.\n", spec, inet_ntoa(host.sin_addr),
-		    ntohs(host.sin_port), e == SOCKET_EADDRINUSE ?
-		    "the port is in use" : strerror(e));
+		    "%s:%i: %s (error %i).\n", spec, inet_ntoa(host.sin_addr),
+		    ntohs(host.sin_port), socket_in_use(e) ?
+		    "the port is in use" : strerror(e), e);
 		socket_close(s);
 		return false;
 	}
 	/*  (A reset starts gxemul again, which listens anew.)  */
 	socket_set_cloexec(s);
 	socket_set_nonblocking(s);
+	socket_listener_add(s);
 
 	CHECK_ALLOCATION(net->forwards = (struct net_forward *) realloc(
 	    net->forwards, sizeof(struct net_forward) * (net->n_forwards + 1)));

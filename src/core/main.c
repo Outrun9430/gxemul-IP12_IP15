@@ -51,6 +51,7 @@
 #include "machine_config.h"
 #include "misc.h"
 #include "settings.h"
+#include "sockets.h"
 #include "timer.h"
 
 
@@ -665,9 +666,15 @@ static int restart(const char *config)
 		argv = args;
 	}
 	printf("[ Reset: starting the machine again ]\n");
-	fflush(stdout);
+
+	/*  The disk images' buffers too, as exec doesn't flush them, and on
+	    Windows, the new gxemul reads the images while this one runs:  */
+	fflush(NULL);
 
 #ifdef _WIN32
+	/*  (The new gxemul starts while this one still runs, and must be able
+	    to listen on the same ports.)  */
+	socket_listeners_close();
 	if (win32_spawn_self((const char *const *) argv + 1, false))
 		exit(0);
 #else

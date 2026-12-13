@@ -3222,8 +3222,6 @@ static void remove_unix_socket(void)
  */
 void control_init(struct emul *emul, const char *spec)
 {
-	int one = 1;
-
 	ctl_emul = emul;
 
 	if (strncmp(spec, "tcp:", 4) == 0) {
@@ -3241,18 +3239,18 @@ void control_init(struct emul *emul, const char *spec)
 		if (listen_fd < 0) {
 			fatal_error(SUBSYS_EMUL, "control", "--control: socket: %s", strerror(errno));
 		}
-		setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR,
-		    (void *) &one, sizeof(one));
-
 		memset(&sin, 0, sizeof(sin));
 		sin.sin_family = AF_INET;
 		sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		sin.sin_port = htons(port);
-		if (bind(listen_fd, (struct sockaddr *) &sin,
-		    sizeof(sin)) < 0) {
+		if (socket_bind_listener(listen_fd, (struct sockaddr *) &sin,
+		    sizeof(sin), 1) < 0) {
+			int e = socket_error();
 			fatal_error(SUBSYS_EMUL, "control", "--control: can't listen on port %li "
-			    "(error %i)", port, socket_error());
+			    "(%s, error %i)", port, socket_in_use(e)?
+			    "the port is in use" : strerror(e), e);
 		}
+		socket_listener_add(listen_fd);
 
 		getsockname(listen_fd, (struct sockaddr *) &sin, &sinlen);
 		fprintf(stderr, "gxemul: control socket: tcp:%i\n",
@@ -3332,6 +3330,7 @@ void control_shutdown(void)
 	send_msg(ev);
 
 	disconnect_client();
+	socket_listener_remove(listen_fd);
 	socket_close(listen_fd);
 	listen_fd = -1;
 
