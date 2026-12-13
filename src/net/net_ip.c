@@ -2358,9 +2358,9 @@ bool net_add_forward(struct net *net, const char *spec)
 	    listen(s, 5) < 0) {
 		int e = socket_error();
 		fprintf(stderr, "The port forward \"%s\" can't listen on "
-		    "%s:%i: %s.\n", spec, inet_ntoa(host.sin_addr),
+		    "%s:%i: %s (error %i).\n", spec, inet_ntoa(host.sin_addr),
 		    ntohs(host.sin_port), socket_in_use(e) ?
-		    "the port is in use" : strerror(e));
+		    "the port is in use" : strerror(e), e);
 		socket_close(s);
 		return false;
 	}

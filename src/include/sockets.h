@@ -117,7 +117,15 @@ static inline int socket_bind_listener(int s, const struct sockaddr *addr,
 	return bind(s, addr, len);
 }
 static inline void socket_listener_add(int s)	{ (void) s; }
+static inline void socket_listener_remove(int s)	{ (void) s; }
 static inline void socket_listeners_close(void)	{ }
+
+/*  (See below.)  A plain bind(), for a socket that isn't a TCP listener:  */
+static inline int socket_bind_wait(int s, const struct sockaddr *addr,
+	int len)
+{
+	return bind(s, addr, len);
+}
 
 #endif
 
@@ -131,14 +139,18 @@ static inline void socket_listeners_close(void)	{ }
  *  used again at once.)  With wait, a port that is in use is tried again
  *  for up to 3 seconds, for a gxemul that is still exiting.
  *
- *  socket_listener_add() notes a listening socket, and
- *  socket_listeners_close() closes them all: a reset starts gxemul again
- *  while this one still runs, and the new one must get the same ports.
+ *  socket_listener_add() notes a listening socket (or another one bound
+ *  to a fixed port), socket_listener_remove() forgets one that is closed,
+ *  and socket_listeners_close() closes them all: a reset starts gxemul
+ *  again while this one still runs, and the new one must get the same
+ *  ports.  socket_bind_wait() binds any other socket, waiting as above.
  */
 int socket_bind_listener(int s, const struct sockaddr *addr, int len,
 	int wait);
 void socket_listener_add(int s);
+void socket_listener_remove(int s);
 void socket_listeners_close(void);
+#define	socket_bind_wait(s, addr, len)	socket_bind_listener(s, addr, len, 1)
 #endif
 
 /*  EAGAIN and EWOULDBLOCK may differ:  */

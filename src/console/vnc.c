@@ -1522,8 +1522,8 @@ void vnc_init(const char *spec)
 		    ai->ai_addrlen, 1) < 0) {
 			int e = socket_error();
 			fatal_error(SUBSYS_DISPLAY, "vnc", "--vnc: can't listen on %s port %s "
-			    "(%s)", host, port, socket_in_use(e)?
-			    "the port is in use" : strerror(e));
+			    "(%s, error %i)", host, port, socket_in_use(e)?
+			    "the port is in use" : strerror(e), e);
 		}
 		socket_listener_add(listen_fd);
 

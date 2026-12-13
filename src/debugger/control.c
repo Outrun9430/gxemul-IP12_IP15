@@ -3247,8 +3247,8 @@ void control_init(struct emul *emul, const char *spec)
 		    sizeof(sin), 1) < 0) {
 			int e = socket_error();
 			fatal_error(SUBSYS_EMUL, "control", "--control: can't listen on port %li "
-			    "(%s)", port, socket_in_use(e)?
-			    "the port is in use" : strerror(e));
+			    "(%s, error %i)", port, socket_in_use(e)?
+			    "the port is in use" : strerror(e), e);
 		}
 		socket_listener_add(listen_fd);
 
@@ -3330,6 +3330,7 @@ void control_shutdown(void)
 	send_msg(ev);
 
 	disconnect_client();
+	socket_listener_remove(listen_fd);
 	socket_close(listen_fd);
 	listen_fd = -1;
 

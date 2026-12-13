@@ -666,7 +666,10 @@ static int restart(const char *config)
 		argv = args;
 	}
 	printf("[ Reset: starting the machine again ]\n");
-	fflush(stdout);
+
+	/*  The disk images' buffers too, as exec doesn't flush them, and on
+	    Windows, the new gxemul reads the images while this one runs:  */
+	fflush(NULL);
 
 #ifdef _WIN32
 	/*  (The new gxemul starts while this one still runs, and must be able

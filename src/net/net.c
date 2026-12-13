@@ -904,10 +904,12 @@ struct net *net_init(struct emul *emul, int init_flags,
 		si_self.sin_family = AF_INET;
 		si_self.sin_port = htons(local_port);
 		si_self.sin_addr.s_addr = htonl(INADDR_ANY);
-		if (bind(net->local_port_socket, (struct sockaddr *)&si_self,
-		    sizeof(si_self)) < 0) {
-			fatal_error(SUBSYS_NET, "net", "UDP port %i: %s",
-			    local_port, strerror(errno));
+		if (socket_bind_wait(net->local_port_socket,
+		    (struct sockaddr *)&si_self, sizeof(si_self)) < 0) {
+			int e = socket_error();
+			fatal_error(SUBSYS_NET, "net", "UDP port %i: %s (error "
+			    "%i)", local_port, socket_in_use(e)?
+			    "the port is in use" : strerror(e), e);
 			free(net);
 			return NULL;
 		}
@@ -921,6 +923,7 @@ struct net *net_init(struct emul *emul, int init_flags,
 		/*  Set the socket to non-blocking:  */
 		socket_set_nonblocking(net->local_port_socket);
 		socket_set_cloexec(net->local_port_socket);
+		socket_listener_add(net->local_port_socket);
 	}
 	if (n_remote != 0) {
 		struct remote_net *rnp;

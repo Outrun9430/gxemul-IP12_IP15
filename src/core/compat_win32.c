@@ -426,6 +426,18 @@ void socket_listener_add(int s)
 {
 	if (n_listeners < MAX_LISTENERS)
 		listeners[n_listeners ++] = s;
+	else
+		fprintf(stderr, "gxemul: more than %i listening sockets; a "
+		    "reset may not get the same ports\n", MAX_LISTENERS);
+}
+
+void socket_listener_remove(int s)
+{
+	for (int i = 0; i < n_listeners; i++)
+		if (listeners[i] == s) {
+			listeners[i] = listeners[-- n_listeners];
+			return;
+		}
 }
 
 void socket_listeners_close(void)
