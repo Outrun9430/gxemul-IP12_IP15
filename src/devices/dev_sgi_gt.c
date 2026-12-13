@@ -38,6 +38,8 @@
  *		   size, y centre, in screen pixels
  *	0x14	   a vertex: 2 or 3 integers (format 9, 10), 2, 3 or 4
  *		   floats (format 1, 2, 3)
+ *	0x17	   a vertex relative to the last one (rmv2i, rdr2i: 2
+ *		   integers or floats); 0x18 the same in 3D (rmv, rdr)
  *	0x42	   the next vertex moves (move2i, and before draw2i)
  *	0x3d	   the next vertex draws a line from the last one
  *	0x43	   the next vertex sets the character position (cmov)
@@ -107,6 +109,10 @@ struct gt_cx {
 					    (x, y, z, w, colour), older first  */
 	int		tm_n;		/*  how many of them there are  */
 	int		line_first;	/*  bgnline(): no vertex yet  */
+	float		go[4];		/*  the current graphics position, in
+					    object coordinates: the last vertex
+					    (not cmov, not a curve's steps);
+					    rmv and rdr add to it  */
 	float		nrm[3];		/*  the current normal (n3f)  */
 	int		gouraud;	/*  shademodel(GOURAUD): token 0x50 -2  */
 	int		cimode;		/*  the colour was last set as an index  */
@@ -230,6 +236,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->wmask = GT_CMAPSIZE - 1;
 	c->ls = 0xffff;
 	c->wid = -1;
+	c->go[3] = 1.0;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
 	c->my0 = 0; c->my1 = GT_YSIZE - 1;
 }
@@ -691,6 +698,10 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 {
 	float tx, ty, tz, tw;
 
+	/*  cmov sets the character position, not the graphics position  */
+	if (c->mode != V_CMOV) {
+		c->go[0] = x; c->go[1] = y; c->go[2] = z; c->go[3] = w;
+	}
 	tx = x * c->m[0][0] + y * c->m[1][0] + z * c->m[2][0] + w * c->m[3][0];
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
 	tz = x * c->m[0][2] + y * c->m[1][2] + z * c->m[2][2] + w * c->m[3][2];
@@ -943,6 +954,20 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (n >= 2)
 			gt_vertex(g, c, NUM(0), NUM(1), n > 2? NUM(2) : 0.0,
 			    n > 3? NUM(3) : 1.0);
+		break;
+	case 0x17:		/*  a relative vertex: rmv2, rdr2 and the like  */
+		if (n == 2)
+			gt_vertex(g, c, c->go[0] + NUM(0), c->go[1] + NUM(1),
+			    c->go[2], c->go[3]);
+		else if (fmt != 0)	/*  (format 0: the GM test at boot)  */
+			gt_warn("relative vertex (0x17) of %i words", n);
+		break;
+	case 0x18:		/*  rmv(), rdr(): 3D  */
+		if (n == 3)
+			gt_vertex(g, c, c->go[0] + NUM(0), c->go[1] + NUM(1),
+			    c->go[2] + NUM(2), c->go[3]);
+		else if (fmt != 0)
+			gt_warn("relative 3D vertex (0x18) of %i words", n);
 		break;
 	case 0x1b:	/*  a curve's line (crv() and the like)  */
 		if (n == 1) {
