@@ -48,6 +48,10 @@
 #define	SOCKET_EINTR		WSAEINTR
 #define	SOCKET_EADDRINUSE	WSAEADDRINUSE
 
+/*  A bind() to a port that is taken (WSAEACCES: held by a socket that
+    excludes others, or in a range that Windows reserves):  */
+#define	socket_in_use(e)	((e) == WSAEADDRINUSE || (e) == WSAEACCES)
+
 /*  A non-blocking connect() which hasn't finished yet:  */
 #define	socket_connect_pending(e)	\
 	((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS)
@@ -84,6 +88,8 @@ static inline int socket_set_cloexec(int s)
 #define	SOCKET_EINTR		EINTR
 #define	SOCKET_EADDRINUSE	EADDRINUSE
 
+#define	socket_in_use(e)	((e) == EADDRINUSE)
+
 /*  A non-blocking connect() which hasn't finished yet:  */
 #define	socket_connect_pending(e)	((e) == EINPROGRESS || (e) == EINTR)
 
@@ -99,6 +105,40 @@ static inline int socket_set_cloexec(int s)
 	return fcntl(s, F_SETFD, fcntl(s, F_GETFD) | FD_CLOEXEC);
 }
 
+/*  (See below.)  SO_REUSEADDR lets a port whose connections are in
+    TIME_WAIT be used again at once, and a reset execs gxemul again, which
+    closes the listening sockets first.  */
+static inline int socket_bind_listener(int s, const struct sockaddr *addr,
+	int len, int wait)
+{
+	int one = 1;
+	(void) wait;
+	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (void *) &one, sizeof(one));
+	return bind(s, addr, len);
+}
+static inline void socket_listener_add(int s)	{ (void) s; }
+static inline void socket_listeners_close(void)	{ }
+
+#endif
+
+#ifdef _WIN32
+/*
+ *  Listening sockets.  socket_bind_listener() binds a socket that is to
+ *  listen, and returns as bind() does.  On Windows it doesn't set
+ *  SO_REUSEADDR: there, that lets a second socket listen on a port another
+ *  one listens on, without an error, and connections go to the first.
+ *  (Without it, a port whose connections are in TIME_WAIT can still be
+ *  used again at once.)  With wait, a port that is in use is tried again
+ *  for up to 3 seconds, for a gxemul that is still exiting.
+ *
+ *  socket_listener_add() notes a listening socket, and
+ *  socket_listeners_close() closes them all: a reset starts gxemul again
+ *  while this one still runs, and the new one must get the same ports.
+ */
+int socket_bind_listener(int s, const struct sockaddr *addr, int len,
+	int wait);
+void socket_listener_add(int s);
+void socket_listeners_close(void);
 #endif
 
 /*  EAGAIN and EWOULDBLOCK may differ:  */

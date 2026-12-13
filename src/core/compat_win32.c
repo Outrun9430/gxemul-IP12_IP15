@@ -47,6 +47,7 @@
 #include <string.h>
 
 #include "compat_win32.h"
+#include "sockets.h"
 #include "devices.h"
 
 
@@ -393,6 +394,44 @@ char *win32_exe_dir(void)
 		return NULL;
 	*p = '\0';
 	return strdup(exe);
+}
+
+
+/*
+ *  Listening sockets (see sockets.h):
+ */
+
+#define	MAX_LISTENERS	64
+static int listeners[MAX_LISTENERS];
+static int n_listeners;
+
+int socket_bind_listener(int s, const struct sockaddr *addr, int len,
+	int wait)
+{
+	int tries = wait? 30 : 1, e;
+
+	for (;;) {
+		if (bind(s, addr, len) == 0)
+			return 0;
+		e = WSAGetLastError();
+		if (!socket_in_use(e) || --tries <= 0)
+			break;
+		Sleep(100);
+	}
+	WSASetLastError(e);
+	return -1;
+}
+
+void socket_listener_add(int s)
+{
+	if (n_listeners < MAX_LISTENERS)
+		listeners[n_listeners ++] = s;
+}
+
+void socket_listeners_close(void)
+{
+	while (n_listeners > 0)
+		closesocket(listeners[-- n_listeners]);
 }
 
 

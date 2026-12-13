@@ -51,6 +51,7 @@
 #include "machine_config.h"
 #include "misc.h"
 #include "settings.h"
+#include "sockets.h"
 #include "timer.h"
 
 
@@ -668,6 +669,9 @@ static int restart(const char *config)
 	fflush(stdout);
 
 #ifdef _WIN32
+	/*  (The new gxemul starts while this one still runs, and must be able
+	    to listen on the same ports.)  */
+	socket_listeners_close();
 	if (win32_spawn_self((const char *const *) argv + 1, false))
 		exit(0);
 #else

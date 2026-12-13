@@ -252,7 +252,6 @@ static void telnet_listen(int handle)
 {
 	struct console_handle *chp = &console_handles[handle];
 	struct sockaddr_in sin;
-	int one = 1;
 
 	chp->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (chp->listen_fd < 0) {
@@ -260,8 +259,6 @@ static void telnet_listen(int handle)
 		    "socket(): %s", strerror(errno));
 	}
 
-	setsockopt(chp->listen_fd, SOL_SOCKET, SO_REUSEADDR,
-	    (void *) &one, sizeof(one));
 #ifdef FD_CLOEXEC
 	/*  (So that a reset, which execs gxemul again, gets the same port.)  */
 	fcntl(chp->listen_fd, F_SETFD, FD_CLOEXEC);
@@ -273,11 +270,11 @@ static void telnet_listen(int handle)
 		sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		sin.sin_port = htons(telnet_port);
 
-		if (bind(chp->listen_fd, (struct sockaddr *) &sin,
-		    sizeof(sin)) == 0)
+		if (socket_bind_listener(chp->listen_fd,
+		    (struct sockaddr *) &sin, sizeof(sin), 0) == 0)
 			break;
 
-		if (socket_error() != SOCKET_EADDRINUSE ||
+		if (!socket_in_use(socket_error()) ||
 		    telnet_port >= 65535) {
 			fatal_error(SUBSYS_EMUL, "console",
 			    "can't listen on port %i (error %i)",
@@ -293,6 +290,7 @@ static void telnet_listen(int handle)
 	}
 
 	socket_set_nonblocking(chp->listen_fd);
+	socket_listener_add(chp->listen_fd);
 
 	chp->port = telnet_port ++;
 	chp->client_fd = -1;
