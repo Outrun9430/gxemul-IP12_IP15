@@ -633,7 +633,7 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d);
 int dev_sgi_gm_dram(struct sgi_gm_data *d, uint32_t offset, uint8_t *data,
 	size_t len, int writeflag);
 struct sgi_gt;
-struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb);
+struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb, int subsys);
 void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	const uint32_t *w, int n, int intmask);
 void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
@@ -664,7 +664,9 @@ void dev_sgi_gt_auxcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_cursorcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value);
 void dev_sgi_gt_mode(struct sgi_gt *g, uint32_t value);
-void dev_sgi_gt_loadwid(struct sgi_gt *g, int wid);
+void dev_sgi_gt_loadwid(struct sgi_gt *g, int cx, int wid);
+uint32_t dev_sgi_gt_storecx(struct sgi_gt *g, int cx);
+void dev_sgi_gt_loadcx(struct sgi_gt *g, int cx, int from, uint32_t gen);
 void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n);
 void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1);
 uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,

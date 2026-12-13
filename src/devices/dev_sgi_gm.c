@@ -147,6 +147,8 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GM_DRAM_SIZE		0x100000
 #define	GMDRAM_CX		0x3120
 #define	GMSTAT_CXBUF		88	/*  16 context buffers (physical)  */
+#define	GMSTAT_STOREBUF		152	/*  store_cx_buf (physical), for 0xc7  */
+#define	GMSTAT_STORESIZE	156	/*  its size (16384)  */
 #define	GMSTAT_CURX		4	/*  the cursor's position (the kernel)  */
 #define	GMSTAT_CURY		8
 
@@ -177,7 +179,10 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMOP_GMCMD		0x37
 #define	GMCMD_READBACK		0x03	/*  GL readback: answer in the cx buffer  */
 #define	GMFN_MAPCOLOR		0x23	/*  its argument 0: mapcolor  */
-#define	GMFN_LOADWID		0x49	/*  gl_gmloadwid  */
+#define	GMFN_LOADWID		0x49	/*  gl_gmloadwid: cx, WID  */
+#define	GMFN_LOADSTATE		0x40	/*  gl_loadstate()'s record 64: cx,
+					    then the record (see 0xc7)  */
+#define	GMFN_LOADSTATE2		0x41	/*  its record 65: cx, bytes, data  */
 #define	GMFN_CURSORCOLOR	0x19	/*  gl_cursormapcolor  */
 #define	GMFN_SWAP		0x0a	/*  swapbuffers (kernel): 0, mode, ?  */
 #define	GMFN_AUXCOLOR		0x14	/*  gl_auxmapcolor (overlay)  */
@@ -225,6 +230,7 @@ void mips32_pc_to_pointers(struct cpu *);
 					    copies that many bytes from host
 					    memory at GM_CXDATA_ADDR  */
 #define	GM_CXDATA_ADDR		0x00103ba8
+#define	GM_STATE_MAGIC		0x4758	/*  in our saved state, see 0xc7  */
 #define	GMRB_ENDPICK		0x43	/*  readback: endpick()'s hits  */
 
 /*
@@ -1001,11 +1007,29 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
 			break;
 		}
-		if (d->p->gmarg_n >= 2 && d->p->gmarg[0] == GMFN_LOADWID) {
+		if (d->p->gmarg_n >= 3 && d->p->gmarg[0] == GMFN_LOADWID) {
+			/*  The context, its WID.  */
 			if (d->gt != NULL)
-				dev_sgi_gt_loadwid(d->gt, d->p->gmarg[1]);
+				dev_sgi_gt_loadwid(d->gt, d->p->gmarg[1],
+				    d->p->gmarg[2]);
 			break;
 		}
+		if (d->p->gmarg_n >= 1 && d->p->gmarg[0] == GMFN_LOADSTATE) {
+			/*  Our record (see token 0xc7): the context to load,
+			    the one whose state it is, GM_STATE_MAGIC, the
+			    generation.  Anything else resets the context.  */
+			uint16_t *a = d->p->gmarg;
+			if (d->gt != NULL && d->p->gmarg_n >= 2) {
+				if (d->p->gmarg_n >= 6 && a[3] == GM_STATE_MAGIC)
+					dev_sgi_gt_loadcx(d->gt, a[1], a[2],
+					    ((uint32_t) a[4] << 16) | a[5]);
+				else
+					dev_sgi_gt_loadcx(d->gt, a[1], -1, 0);
+			}
+			break;
+		}
+		if (d->p->gmarg_n >= 1 && d->p->gmarg[0] == GMFN_LOADSTATE2)
+			break;		/*  never in our state  */
 		if (d->p->gmarg_n >= 4 && d->p->gmarg[0] == GMFN_MAPCOLOR) {
 			if (d->gt != NULL)
 				dev_sgi_gt_mapcolor(d->gt, d->p->gmarg[1],
@@ -1088,6 +1112,50 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	gm_msg_deliver(d);
 }
 
+/*
+ *  Token 0xc7: gl_storestate() (sgigsc 113, from the window manager when
+ *  it moves a program to another context; store_cx_buf is GM_CXDATA_ADDR)
+ *  reads context w[0]'s state:
+ *  IRIX sets flag 8 on that context, puts its number here and sleeps
+ *  until message 62 (context, bytes), then copies that many bytes from
+ *  store_cx_buf to the caller.  gl_loadstate() later sends them back as
+ *  records (a halfword type, a halfword length in bytes, the data):
+ *  types 12 to 16 are GE state, 64 and 65 GM state, and after a 64 it
+ *  loads the window's WID with gmloadwid().  Our state is one record 64
+ *  (all of whose halfwords gl_loadstate() sends): the context it came
+ *  from, GM_STATE_MAGIC and a 32-bit generation, for GMFN_LOADSTATE,
+ *  while dev_sgi_gt keeps the state itself.  (An answer of 0 bytes
+ *  sends no record: the new context then keeps its old state.)
+ */
+static void gm_storestate(struct sgi_gm_data *d, uint32_t *w, int n,
+	uint32_t fmt)
+{
+	uint64_t ram = (uint64_t) d->machine->physical_ram_in_mb << 20;
+	uint32_t buf, size, gen, bytes = 0;
+	uint8_t reply[8];
+
+	if (n != 1 || (fmt >> 2) != 2)
+		return;
+	buf = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_STOREBUF);
+	size = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_STORESIZE);
+	if (d->gt != NULL && w[0] < 16 && size >= 12 && buf >= 0x1000 &&
+	    (uint64_t) buf + 12 <= ram) {
+		gen = dev_sgi_gt_storecx(d->gt, w[0]);
+		gm_wr32(d, buf, (GMFN_LOADSTATE << 16) | 8);
+		gm_wr32(d, buf + 4, (w[0] << 16) | GM_STATE_MAGIC);
+		gm_wr32(d, buf + 8, gen);
+		bytes = 12;
+	}
+	debugmsg(d->subsys, "", VERBOSITY_INFO, "context %i's state asked "
+	    "for: %i bytes", (int) w[0], (int) bytes);
+	reply[0] = w[0] >> 24; reply[1] = w[0] >> 16;
+	reply[2] = w[0] >> 8; reply[3] = w[0];
+	reply[4] = bytes >> 24; reply[5] = bytes >> 16;
+	reply[6] = bytes >> 8; reply[7] = bytes;
+	gm_msg(d, GMMSG_CXDATA, reply, 8);
+	gm_msg_deliver(d);
+}
+
 /*  A token (opcode, format, its words) from the pipe.  */
 static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 	uint32_t *w, int n)
@@ -1123,20 +1191,7 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 		gm_readback(d, op);
 		break;
 	case 0xc7:
-		/*  The window manager reads another context's state (IRIX
-		    sets flag 8 on that context, puts its number here and
-		    sleeps until message 62).  What the state holds is not
-		    known yet: answer with none.  */
-		if (n == 1 && (fmt >> 2) == 2) {
-			uint8_t reply[8];
-			memset(reply, 0, sizeof(reply));
-			reply[0] = w[0] >> 24; reply[1] = w[0] >> 16;
-			reply[2] = w[0] >> 8; reply[3] = w[0];
-			debugmsg(d->subsys, "", VERBOSITY_INFO,
-			    "context %i's state asked for", (int) w[0]);
-			gm_msg(d, GMMSG_CXDATA, reply, 8);
-			gm_msg_deliver(d);
-		}
+		gm_storestate(d, w, n, fmt);
 		break;
 	}
 }
@@ -1835,7 +1890,7 @@ struct sgi_gm_data *dev_sgi_gm_init(struct machine *machine,
 
 	d->fb = dev_fb_init(machine, mem, GM_FAKE_FB_ADDRESS, VFB_GENERIC,
 	    GM_XSIZE, GM_YSIZE, GM_XSIZE, GM_YSIZE, 24, "SGI GT");
-	d->gt = dev_sgi_gt_init(d->fb);
+	d->gt = dev_sgi_gt_init(d->fb, d->subsys);
 
 	return d;
 }

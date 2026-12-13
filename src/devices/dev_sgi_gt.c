@@ -121,7 +121,10 @@ struct gt_cx {
 	uint32_t	reg_f;		/*  register 0xf: 0x180, the WID planes  */
 	int		wid;		/*  draws where the WID is this; -1: all  */
 	int		pat_on;		/*  a 16 x 16 pattern (GM command 0xc)  */
-	int		zbuffer;	/*  zbuffer(): GM variable 0xfa2  */
+	int		zsrc_depth;	/*  zsource() == ZSRC_DEPTH: GM variable
+					    0xfa2 is 0 (zbuffer(TRUE) sends it
+					    too; zbuffer(FALSE) and winopen()
+					    send 1)  */
 	uint32_t	reg_5;		/*  GM register 5: the raster mode  */
 	uint32_t	reg_7;		/*  GM command 7's value: 0x20000 is
 					    zbuffer() in RGB programs  */
@@ -167,6 +170,14 @@ struct sgi_gt {
 	int		cur_drawn, cur_dx, cur_dy;	/*  where it is in fb  */
 	int		cx;
 	struct gt_cx	c[GT_NCX];
+	/*  Each context's state as gl_storestate() last read it (token
+	    0xc7), for gl_loadstate() to give to another context.  */
+	struct gt_cx	saved[GT_NCX];
+	int		saved_ok[GT_NCX];
+	uint32_t	saved_gen[GT_NCX];	/*  in the record, see 0xc7  */
+	uint32_t	gen;
+	int		disp_cx[256];	/*  1 + the context that last set disp[]  */
+	int		subsys;		/*  the GM's, for debug messages  */
 	uint8_t		cmap[GT_CMAPSIZE][3];
 	uint8_t		wid[GT_YSIZE][GT_XSIZE];	/*  window IDs  */
 
@@ -223,7 +234,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->my0 = 0; c->my1 = GT_YSIZE - 1;
 }
 
-struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb)
+struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb, int subsys)
 {
 	struct sgi_gt *g;
 	int i;
@@ -231,6 +242,7 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb)
 	CHECK_ALLOCATION(g = (struct sgi_gt *) malloc(sizeof(struct sgi_gt)));
 	memset(g, 0, sizeof(*g));
 	g->fb = fb;
+	g->subsys = subsys;
 	for (i = 0; i < GT_NCX; i++)
 		gt_reset_cx(&g->c[i]);
 	g->dx0 = g->dy0 = GT_XSIZE;
@@ -371,7 +383,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			continue;
 		if (c->pat_on && !(c->pat[y & 15] & (0x8000 >> (x & 15))))
 			continue;
-		if ((c->zbuffer || (c->reg_7 & 0x20000)) && c->zon) {
+		if ((c->zsrc_depth || (c->reg_7 & 0x20000)) && c->zon) {
 			float z = c->za * x + c->zb * y + c->zc;
 			if (!gt_ztest(c, z, g->zbuf[fy][x]))
 				continue;
@@ -1409,6 +1421,13 @@ static void gt_setdisp(struct sgi_gt *g, struct gt_cx *c)
 
 	if (c->wid < 0 || c->wid > 255 || g->disp[c->wid] == d)
 		return;
+	/*  (Each swap comes here: say only when another context than the
+	    last one picks the bank.)  */
+	if (g->disp_cx[c->wid] != g->cx + 1)
+		debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i shows "
+		    "WID %i's bank %c (before: context %i)", g->cx, c->wid,
+		    d? 'B' : 'A', g->disp_cx[c->wid] - 1);
+	g->disp_cx[c->wid] = g->cx + 1;
 	g->disp[c->wid] = d;
 	g->dx0 = g->dy0 = 0;
 	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
@@ -1461,6 +1480,11 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	if (y1 > GT_YSIZE - 1) y1 = GT_YSIZE - 1;
 	if (x0 > x1 || y0 > y1)
 		return;
+	if (c->wid < 0 && (c->reg_a & 7) &&
+	    (x1 - x0 + 1) * (y1 - y0 + 1) > GT_XSIZE * GT_YSIZE / 2)
+		debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i, with no "
+		    "WID, clears %i,%i to %i,%i (register 0xa 0x%x)", g->cx,
+		    x0, y0, x1, y1, (unsigned) c->reg_a);
 	if (c->reg_a & 4)
 		for (y = y0; y <= y1; y++) {
 			int fy = GT_YSIZE - 1 - y;
@@ -1511,8 +1535,8 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 	struct gt_cx *c = &g->c[g->cx];
 
 	switch (var) {
-	case 0xfa2:		/*  zbuffer()  */
-		c->zbuffer = value != 0;
+	case 0xfa2:		/*  zsource(): 0 is ZSRC_DEPTH  */
+		c->zsrc_depth = value == 0;
 		break;
 	case 0xfaa:		/*  setlinestyle(): the pattern  */
 		c->ls = value & 0xffff;
@@ -1520,10 +1544,65 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 	}
 }
 
-/*  gmloadwid(): the current context draws only where the WID is wid.  */
-void dev_sgi_gt_loadwid(struct sgi_gt *g, int wid)
+/*  gmloadwid(): context cx draws only where the WID is wid.  (Not
+    always the current context: the window manager sends it for a
+    context that gl_loadstate() has just given a state.)  */
+void dev_sgi_gt_loadwid(struct sgi_gt *g, int cx, int wid)
 {
-	g->c[g->cx].wid = wid;
+	if (cx < 0 || cx >= GT_NCX)
+		return;
+	debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i gets WID %i "
+	    "(from context %i)", cx, wid, g->cx);
+	g->c[cx].wid = wid;
+}
+
+/*
+ *  The window manager moves a GL program to another context (seen for
+ *  Flip: 0xc7 3, gl_destroycontext(3), gl_loadstate() into 4, then
+ *  gl_expandcontext()): gl_storestate() reads the old context's state
+ *  (token 0xc7, see dev_sgi_gm.c), then gl_loadstate() gives it to the
+ *  new one and loads its WID.  What the GM hands out as the state is
+ *  its own business; here it is a copy of the context, kept until the
+ *  load.
+ */
+uint32_t dev_sgi_gt_storecx(struct sgi_gt *g, int cx)
+{
+	if (cx < 0 || cx >= GT_NCX)
+		return 0;
+	g->saved[cx] = g->c[cx];
+	g->saved_ok[cx] = 1;
+	g->saved_gen[cx] = ++g->gen;
+	return g->gen;
+}
+
+/*  Context cx gets the state saved from context from, if the record's
+    generation gen is still that state's.  from < 0: a record that is
+    not ours or is cut short.  A state that can't be loaded leaves cx
+    as a new context, not with what its last program left.  */
+void dev_sgi_gt_loadcx(struct sgi_gt *g, int cx, int from, uint32_t gen)
+{
+	const char *why = NULL;
+
+	if (cx < 0 || cx >= GT_NCX)
+		return;
+	if (from < 0 || from >= GT_NCX)
+		why = "not our record";
+	else if (!g->saved_ok[from])
+		why = "nothing saved";
+	else if (g->saved_gen[from] != gen)
+		why = "an old record";
+	if (why != NULL) {
+		debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i's state "
+		    "from context %i (generation %u): %s, reset", cx, from,
+		    (unsigned) gen, why);
+		gt_reset_cx(&g->c[cx]);
+		return;
+	}
+	debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i gets context "
+	    "%i's state (generation %u)", cx, from, (unsigned) gen);
+	g->c[cx] = g->saved[from];
+	g->c[cx].wid = -1;		/*  gmloadwid() follows  */
+	g->c[cx].clr_pend = 0;
 }
 
 /*  mapcolor(), from the GM command that carries it.  */
