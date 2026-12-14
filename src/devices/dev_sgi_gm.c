@@ -329,6 +329,8 @@ struct sgi_gm_data {
 	    retrace (bit n: context n), and the ticks until it.  */
 	uint32_t	swap_wait;
 	int		retrace_ticks;
+	int		wake_hold;	/*  after a GM reset: wakes wait for
+					    the microcode to be up again  */
 
 	/*  What grcond wrote with diagnostic requests, by address:  */
 	struct gm_diag_byte {
@@ -1807,13 +1809,19 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 	if (d->running && d->ucode_ticks > 0 && --d->ucode_ticks == 0) {
 		gm_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_UCODE_MAGIC);
 		gm_msg(d, GMMSG_UCODEUP, NULL, 0);
+		d->wake_hold = 0;
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
 	}
 	if (d->running && --d->retrace_ticks <= 0) {
 		d->retrace_ticks = GM_RETRACE_TICKS;
-		if (d->swap_wait != 0) {
+		/*  A swapper sleeps holding the gfx locks, so its wake
+		    must not be lost: with the queue full, the bits stay
+		    for the next retrace.  */
+		if (d->swap_wait != 0 && !d->wake_hold &&
+		    d->msgq_n < GM_MSGQ) {
 			uint8_t mask[4];
-			mask[0] = mask[1] = 0;
+			mask[0] = d->swap_wait >> 24;
+			mask[1] = d->swap_wait >> 16;
 			mask[2] = d->swap_wait >> 8;
 			mask[3] = d->swap_wait;
 			d->swap_wait = 0;
@@ -1847,9 +1855,24 @@ uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
 				d->running = 1;
 				d->start_ticks = 0;
 			} else if (!(value & 1)) {
+				int i;
+				/*  Contexts may sleep waiting for a wake that
+				    was queued or due: keep them, and send them
+				    once the microcode is up again.  */
+				for (i = 0; i < d->msgq_n; i++) {
+					struct gm_msg *m = &d->msgq[
+					    (d->msgq_head + i) % GM_MSGQ];
+					if (m->code == GMMSG_CXWAKE &&
+					    m->len == 4)
+						d->swap_wait |=
+						    (uint32_t) m->data[0] << 24
+						    | m->data[1] << 16 |
+						    m->data[2] << 8 | m->data[3];
+				}
 				d->running = 0;
 				d->msgq_n = 0;
-				d->swap_wait = 0;
+				if (d->swap_wait != 0)
+					d->wake_hold = 1;
 			}
 			break;
 		case GM_REG_CXSWITCH:
