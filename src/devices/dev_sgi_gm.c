@@ -173,7 +173,7 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMOP_NEWCX		0xc2	/*  pipe token: context n created  */
 #define	GMOP_CX			0xc4	/*  pipe token: the current context  */
 #define	GMOP_SAVECX		0xc5	/*  pipe token: before a context switch  */
-#define	GM_NDMAFNS		30	/*  gm_dmafns[], with its end  */
+#define	GM_NDMAFNS		59	/*  gm_dmafns[], with its end  */
 #define	GMOP_GMARG1		0x33
 #define	GMOP_GMARG4		0x36
 #define	GMOP_GMCMD		0x37
@@ -1326,12 +1326,52 @@ static const struct gm_dmafn {
 	{ 0x0f044714, 0xff, 0, 0 },		/*  v2s ... v4s: the pipe  */
 	{ 0x0f0447b0, DMA_COLOR, T_S, 3 },	/*  c3s  */
 	{ 0x0f0447f4, DMA_COLOR, T_S, 4 },	/*  c4s  */
-	{ 0x0f044838, 0xff, 0, 0 }
+	/*  The same for callobj(): see gm_dma_objadv().  */
+	{ 0x0f044838, DMA_COLOR, T_F, 3 },	/*  c3f  */
+	{ 0x0f044854, DMA_COLOR, T_I, 3 },	/*  c3i  */
+	{ 0x0f044870, DMA_COLOR, T_F, 4 },	/*  c4f  */
+	{ 0x0f04488c, DMA_COLOR, T_I, 4 },	/*  c4i  */
+	{ 0x0f0448a8, DMA_NORMAL, T_F, 3 },	/*  n3f  */
+	{ 0x0f0448c4, DMA_VERT, T_F, 2 },	/*  v2f  */
+	{ 0x0f044910, DMA_VERT, T_I, 2 },	/*  v2i  */
+	{ 0x0f04495c, DMA_VERT, T_F, 3 },	/*  v3f  */
+	{ 0x0f0449a8, DMA_VERT, T_I, 3 },	/*  v3i  */
+	{ 0x0f0449f4, DMA_VERT, T_F, 4 },	/*  v4f  */
+	{ 0x0f044a40, DMA_VERT, T_I, 4 },	/*  v4i  */
+	{ 0x0f044a8c, DMA_VERT, T_F, 2 },	/*  v2d (kept as floats)  */
+	{ 0x0f044ad8, DMA_VERT, T_F, 3 },	/*  v3d (same)  */
+	{ 0x0f044b24, DMA_VERT, T_F, 4 },	/*  v4d (same)  */
+	{ 0x0f044b70, DMA_OP, 0, 0x1c },	/*  endpolygon  */
+	{ 0x0f044b8c, DMA_OP, 0, 0x1a },	/*  bgnclosedline  */
+	{ 0x0f044ba8, DMA_OP, 0, 0x1d },	/*  endclosedline  */
+	{ 0x0f044bc4, DMA_OP, 0, 0x1b },	/*  bgnline  */
+	{ 0x0f044be0, DMA_OP, 0, 0x1e },	/*  endline  */
+	{ 0x0f044bfc, DMA_OP, 0, 0x43 },	/*  bgnpoint  */
+	{ 0x0f044c18, DMA_OP, 0, 0x3f },	/*  endpoint  */
+	{ 0x0f044c34, DMA_OP, 0, 0x40 },	/*  bgntmesh  */
+	{ 0x0f044c50, DMA_OP, 0, 0x3e },	/*  endtmesh  */
+	{ 0x0f044c6c, DMA_OP, 0, 0x48 },	/*  swaptmesh  */
+	{ 0x0f044c88, DMA_OP, 0, 0x40 },	/*  bgnqstrip  */
+	{ 0x0f044ca4, DMA_OP, 0, 0x3e },	/*  endqstrip  */
+	{ 0x0f044cc0, 0xff, 0, 0 },	/*  v2s ... v4s: the pipe  */
+	{ 0x0f044d68, DMA_COLOR, T_S, 3 },	/*  c3s  */
+	{ 0x0f044db4, DMA_COLOR, T_S, 4 },	/*  c4s  */
+	{ 0x0f044e00, 0xff, 0, 0 }
 };
 typedef char gm_dmafns_count[sizeof(gm_dmafns) / sizeof(gm_dmafns[0])
     == GM_NDMAFNS? 1 : -1];
+#define	GM_DMA_OBJFNS		0x0f044838	/*  the first of callobj()'s  */
 #define	GM_DMA_FIRSTFLAG	0x0f40f48c	/*  set by bgnpolygon()  */
 #define	GM_DMA_ARM		0xac005000	/*  sw zero,0x5000(zero)  */
+
+/*  callobj()'s routines return the address after their data, a0 + this
+    (shorts are padded to 8 bytes).  -1: not one of them.  */
+static int gm_dma_objadv(const struct gm_dmafn *f)
+{
+	if (f->start < GM_DMA_OBJFNS)
+		return -1;
+	return f->kind == DMA_OP? 0 : f->type == T_S? 8 : 4 * f->n;
+}
 
 static int gm_vread(struct cpu *cpu, uint64_t a, unsigned char *b, int len)
 {
@@ -1383,6 +1423,7 @@ static int gm_dma_checkfn(struct cpu *cpu, const struct gm_dmafn *f)
 	uint64_t todo[GM_DMAFN_MAXI * 2], pc;
 	uint8_t seen[GM_DMAFN_MAXI];	/*  1: on the way, 2: as the last  */
 	int ntodo = 0, narm = 0, res = GM_DMAFN_OK, n, i;
+	int nret = 0, nadv = 0;
 	uint32_t iw;
 
 	n = (f[1].start - f->start) / 4;
@@ -1438,12 +1479,16 @@ static int gm_dma_checkfn(struct cpu *cpu, const struct gm_dmafn *f)
 				return -1;
 			if (ntodo + 1 > GM_DMAFN_MAXI * 2)
 				return -1;
+			nret ++;
 			todo[ntodo++] = (pc + 4) | 1;
 			continue;
 		} else if ((op == 0x0d || op == 0x09) && rs == 0 &&
 		    ((rt >= MIPS_GPR_T0 && rt <= MIPS_GPR_T7) ||
 		    rt == MIPS_GPR_T8 || rt == MIPS_GPR_T9))
 			;				/*  ori, addiu tN,zero  */
+		else if (op == 0x09 && rs == MIPS_GPR_A0 && rt == MIPS_GPR_V0
+		    && (int) (iw & 0xffff) == gm_dma_objadv(f))
+			nadv ++;			/*  addiu v0,a0,adv  */
 		else if (op == 0x29 && (rs == MIPS_GPR_A0 || rs == MIPS_GPR_SP))
 			;				/*  sh x,(a0|sp)  */
 		else if (op == 0x21 && rs == MIPS_GPR_A0 &&
@@ -1472,6 +1517,9 @@ static int gm_dma_checkfn(struct cpu *cpu, const struct gm_dmafn *f)
 			todo[ntodo++] = pc + 4;
 		}
 	}
+	/*  callobj()'s set v0 on each way out.  */
+	if (gm_dma_objadv(f) >= 0 && nadv != nret)
+		return -1;
 	return res;
 }
 
@@ -1504,6 +1552,10 @@ static void gm_dma_skip(struct cpu *cpu, struct sgi_gm_data *d,
 				return;
 		}
 	}
+
+	if (gm_dma_objadv(f) >= 0)
+		cpu->cd.mips.gpr[MIPS_GPR_V0] =
+		    cpu->cd.mips.gpr[MIPS_GPR_A0] + gm_dma_objadv(f);
 
 	/*  As by "jr ra".  The jump is made as from outside a delay slot,
 	    so that a TLB miss on ra gets EPC = ra (not ra - 4 with BD).

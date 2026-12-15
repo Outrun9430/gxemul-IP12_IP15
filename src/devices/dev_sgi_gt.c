@@ -37,7 +37,7 @@
  *	0x2d	   (4 floats)  viewport: x half size, x centre, y half
  *		   size, y centre, in screen pixels
  *	0x14	   a vertex: 2 or 3 integers (format 9, 10), 2, 3 or 4
- *		   floats (format 1, 2, 3)
+ *		   floats (format 1, 2, 3); 0x16 the same, 4 integers (v4s)
  *	0x17	   a vertex relative to the last one (rmv2i, rdr2i: 2
  *		   integers or floats); 0x18 the same in 3D (rmv, rdr)
  *	0x42	   the next vertex moves (move2i, and before draw2i)
@@ -494,7 +494,7 @@ static int gt_planefit(struct gt_cx *c, const float *v, int stride,
 
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
-	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY];
+	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY], area2 = 0;
 	int n = c->npoly, i, j, y, k = 0, spans = 0, flat, thin;
 
 	if (n < 3)
@@ -514,6 +514,10 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	for (i = 0; i < n; i++) {
 		if (c->py[i] < ymin) ymin = c->py[i];
 		if (c->py[i] > ymax) ymax = c->py[i];
+		/*  (Relative to a corner, for the rounding.)  */
+		j = i + 1 < n? i + 1 : 0;
+		area2 += (c->px[i] - c->px[0]) * (c->py[j] - c->py[0]) -
+		    (c->px[j] - c->px[0]) * (c->py[i] - c->py[0]);
 	}
 	thin = ymax - ymin < 1.0;
 	if (ymin < 0) ymin = 0;
@@ -543,12 +547,15 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	/*  Polygons with no area (a rectfi of one pixel's width) still
 	    show their edges, as on the hardware, and 2D ones (rectf and
 	    the like) their right and top edges as well; 3D ones fill only
-	    what their pixel centres cover.  */
+	    what their pixel centres cover, and nothing if their area is
+	    (nearly) 0: triangle meshes have such triangles.  That also
+	    leaves out a polygon seen edge-on that would be a horizontal
+	    line; what the hardware does with it is not known.  */
 	flat = 1;
 	for (i = 0; i < c->nh; i++)
 		if (c->hw[i] != 1.0 || c->hz[i] != 0.0)
 			flat = 0;
-	if ((spans == 0 && (thin || flat)) || (flat && k == 0))
+	if ((spans == 0 && ((thin && fabsf(area2) > 0.02) || flat)) || (flat && k == 0))
 		for (i = 0, j = n - 1; i < n; j = i++)
 			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i]);
 	c->zon = 0;
@@ -1144,6 +1151,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 				c->vp[i] = f32(w[i]);
 		break;
 	case 0x14:
+	case 0x16:		/*  v4s  */
 		if (n >= 2)
 			gt_vertex(g, c, NUM(0), NUM(1), n > 2? NUM(2) : 0.0,
 			    n > 3? NUM(3) : 1.0);
