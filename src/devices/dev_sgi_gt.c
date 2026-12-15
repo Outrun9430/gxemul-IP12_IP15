@@ -74,6 +74,7 @@ enum { V_MOVE, V_DRAW, V_POLY, V_CMOV, V_OUTLINE, V_TMESH, V_LINE, V_POINT };
 
 #define	GT_MSTACK	32
 #define	GT_NLIGHTS	8
+#define	GT_SPECTAB	64
 
 struct gt_cx {
 	float		m[4][4];
@@ -82,14 +83,26 @@ struct gt_cx {
 	float		nm[3][3];	/*  the normal matrix  */
 	float		nr[3][3];	/*  rows of one to multiply by  */
 	float		nstack[GT_MSTACK][3][3];
-	/*  Lighting, roughly: the light directions, and the material's
-	    diffuse colour and its constant part (emission plus ambient,
-	    which the host has already multiplied out).  */
-	float		ldir[GT_NLIGHTS][3];
+	/*  Lighting.  The host keeps the bound lights in entries 0 to
+	    nlights - 1 of the GE's table (entry n is at address 113 +
+	    16 n): the direction in eye coordinates of a light at
+	    infinity, or a local light's position, and its colour.  The
+	    table of (N.H)^shininess starts at address 0, with a scale
+	    and offset from N.H to one more than an entry's number.  */
+	int		lit;		/*  lighting is on  */
 	int		nlights;
-	float		mdiff[3], memis[3], mamb[3];
-	float		laddr[GT_NLIGHTS];	/*  where each light is  */
-	float		addr28;		/*  the last token 0x28's address  */
+	int		lviewer;	/*  the viewer is at the eye's origin  */
+	float		lpos[GT_NLIGHTS][3];
+	int		llocal[GT_NLIGHTS];	/*  lpos is a position  */
+	float		lightcol[GT_NLIGHTS][3];
+	float		att[2];		/*  of local lights: constant, linear  */
+	float		mdiff[3], mspec[3], mamb[3], memis[3];
+	float		samb[3];	/*  the scene's and the lights' ambient  */
+	float		spectab[GT_SPECTAB];
+	float		spec_scale, spec_off;
+	int		addr28;		/*  the last token 0x28's address  */
+	int		lcolor;		/*  the colour comes from nrm  */
+	float		pinv[4][4];	/*  clip to eye coordinates  */
 	int		sp;
 	float		vp[4];		/*  x half, x centre, y half, y centre  */
 	uint8_t		rgb[3], alpha;
@@ -237,6 +250,9 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->ls = 0xffff;
 	c->wid = -1;
 	c->go[3] = 1.0;
+	for (i = 0; i < 4; i++)
+		c->pinv[i][i] = 1.0;
+	c->att[0] = 1.0;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
 	c->my0 = 0; c->my1 = GT_YSIZE - 1;
 }
@@ -693,6 +709,8 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	float tz, float tw);
 
+static void gt_light(struct gt_cx *c, const float *eye);
+
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	float z, float w)
 {
@@ -706,7 +724,124 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
 	tz = x * c->m[0][2] + y * c->m[1][2] + z * c->m[2][2] + w * c->m[3][2];
 	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
+	if (c->lcolor && c->mode != V_CMOV) {
+		float t[4] = { tx, ty, tz, tw }, e[4];
+		int i, j;
+		for (i = 0; i < 4; i++)
+			for (e[i] = 0.0, j = 0; j < 4; j++)
+				e[i] += t[j] * c->pinv[j][i];
+		for (i = 0; i < 3 && e[3] != 0.0; i++)
+			e[i] /= e[3];
+		gt_light(c, e);
+	}
 	gt_vertex_t(g, c, tx, ty, tz, tw);
+}
+
+/*  The light at an address in the GE's lighting tables, or -1.  */
+static int gt_light_entry(int addr)
+{
+	int j = addr - 113;
+
+	return j >= 0 && (j & 15) == 0 && j / 16 < GT_NLIGHTS? j / 16 : -1;
+}
+
+/*  The inverse of a 4x4 matrix (Gauss-Jordan); none: out is left.  */
+static void gt_invert(const float m[4][4], float out[4][4])
+{
+	double a[4][8], t;
+	int i, j, k, p;
+
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++) {
+			a[i][j] = m[i][j];
+			a[i][j + 4] = i == j;
+		}
+	for (i = 0; i < 4; i++) {
+		for (p = i, k = i + 1; k < 4; k++)
+			if (fabs(a[k][i]) > fabs(a[p][i]))
+				p = k;
+		if (a[p][i] == 0.0)
+			return;
+		for (j = 0; j < 8; j++) {
+			t = a[p][j]; a[p][j] = a[i][j]; a[i][j] = t;
+		}
+		for (t = a[i][i], j = 0; j < 8; j++)
+			a[i][j] /= t;
+		for (k = 0; k < 4; k++)
+			for (t = a[k][i], j = 0; k != i && j < 8; j++)
+				a[k][j] -= t * a[i][j];
+	}
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++)
+			out[i][j] = a[i][j + 4];
+}
+
+static float gt_dot(const float *a, const float *b)
+{
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/*  Makes a vector's length 1, and returns what it was.  */
+static float gt_normalize(float *v)
+{
+	float len = sqrtf(gt_dot(v, v));
+	int i;
+
+	for (i = 0; i < 3 && len > 0.0; i++)
+		v[i] /= len;
+	return len;
+}
+
+/*
+ *  The lit colour for the normal c->nrm at a vertex (eye coordinates):
+ *  emission + ambient * the scene's, plus for each light its colour *
+ *  (diffuse * N.L + specular * (N.H)^shininess), H being halfway between
+ *  the directions to the light and to the viewer.  Both are at infinity
+ *  (the viewer on the z axis) unless they are local.
+ */
+static void gt_light(struct gt_cx *c, const float *eye)
+{
+	float col[3], l[3], h[3], e[3] = { 0.0, 0.0, 1.0 }, d, s, a, x;
+	int i, j;
+
+	for (i = 0; i < 3; i++)
+		col[i] = c->memis[i] + c->mamb[i] * c->samb[i];
+	if (c->lviewer) {
+		for (i = 0; i < 3; i++)
+			e[i] = -eye[i];
+		gt_normalize(e);
+	}
+	for (j = 0; j < c->nlights; j++) {
+		a = 1.0;
+		for (i = 0; i < 3; i++)
+			l[i] = c->lpos[j][i] - (c->llocal[j]? eye[i] : 0.0);
+		if (c->llocal[j]) {
+			a = c->att[0] + c->att[1] * gt_normalize(l);
+			a = a > 0.0? 1.0 / a : 1.0;
+		}
+		d = gt_dot(c->nrm, l);
+		if (!(d > 0.0))			/*  also a NaN  */
+			continue;
+		for (i = 0; i < 3; i++)
+			h[i] = l[i] + e[i];
+		gt_normalize(h);
+		/*  Between the table's entries in a straight line.  */
+		x = gt_dot(c->nrm, h) * c->spec_scale + c->spec_off - 1.0;
+		if (!(x > 0.0))			/*  also a NaN  */
+			s = x > -1.0? c->spectab[0] * (x + 1.0) : 0.0;
+		else if (x >= GT_SPECTAB - 1)
+			s = c->spectab[GT_SPECTAB - 1];
+		else
+			s = c->spectab[(int) x] + (x - (int) x) *
+			    (c->spectab[(int) x + 1] - c->spectab[(int) x]);
+		for (i = 0; i < 3; i++)
+			col[i] += a * c->lightcol[j][i] *
+			    (c->mdiff[i] * d + c->mspec[i] * s);
+	}
+	for (i = 0; i < 3; i++)
+		c->rgb[i] = !(col[i] > 0.0)? 0 : col[i] >= 1.0? 255 :
+		    (int) (col[i] * 255.0 + 0.5);
+	c->cimode = 0;
 }
 
 /*  A vertex already transformed (clip coordinates).  */
@@ -847,7 +982,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		break;
 	case 0x09: case 0x0a: case 0x0b:	/*  the normal matrix  */
 		/*  All zero with a projection matrix (mmode(MPROJECTION)
-		    and the like), which leaves the normals alone.  */
+		    and the like), which leaves the normals alone: its
+		    inverse gives a vertex's eye coordinates (lighting).  */
 		if (n != 3)
 			break;
 		for (i = 0; i < 3; i++)
@@ -859,6 +995,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 				k |= c->nr[i][j] != 0.0;
 		if (k)
 			memcpy(c->nm, c->nr, sizeof(c->nm));
+		else
+			gt_invert(c->m, c->pinv);
 		break;
 	case 0x0c: case 0x0d: case 0x0e:	/*  multiplied  */
 		if (n != 3)
@@ -879,36 +1017,91 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		break;
 	case 0x28:		/*  an address in the GE's lighting tables  */
 		if (n >= 1)
-			c->addr28 = NUM(0);
+			c->addr28 = (int) NUM(0);
+		break;
+	case 0x29:		/*  4 values there: the specular table  */
+		if (n != 4 || c->addr28 < 0 || c->addr28 > GT_SPECTAB - 4)
+			break;
+		for (i = 0; i < 4; i++)
+			c->spectab[c->addr28++] = NUM(i);
+		break;
+	case 0x25:		/*  a lighting variable: address, value  */
+		if (n != 4)
+			break;
+		switch ((int) NUM(0)) {
+		case 0x40:
+			c->nlights = (int) NUM(1) + 1;
+			if (c->nlights < 0 || c->nlights > GT_NLIGHTS)
+				c->nlights = 0;
+			break;
+		case 0x41: c->spec_off = NUM(1); break;
+		case 0x42: c->spec_scale = NUM(1); break;
+		case 0x49: c->lviewer = NUM(1) != 0.0; break;
+		case 0x52:
+			c->lit = NUM(1) != 0.0;
+			if (!c->lit)
+				c->lcolor = 0;
+			break;
+		}
+		break;
+	case 0x26:		/*  two: the attenuation of local lights  */
+		if (n == 4 && NUM(0) == 0x50) {
+			c->att[0] = NUM(1);
+			c->att[1] = NUM(2);
+		}
 		break;
 	case 0x38:		/*  a light's direction, at that address  */
-		if (n < 3)
+	case 0x39:		/*  a local light's position  */
+		j = gt_light_entry(c->addr28);
+		if (n < 3 || j < 0)
 			break;
-		for (j = 0; j < c->nlights; j++)
-			if (c->laddr[j] == c->addr28)
-				break;
-		if (j == GT_NLIGHTS)
-			break;
-		if (j == c->nlights)
-			c->nlights ++;
-		c->laddr[j] = c->addr28;
+		c->llocal[j] = op == 0x39;
 		for (i = 0; i < 3; i++)
-			c->ldir[j][i] = NUM(i);
+			c->lpos[j][i] = NUM(i);
+		break;
+	case 0x3b:		/*  moves a light by so many entries: the others
+				    when one is bound or unbound  */
+		if (n != 4 || (j = gt_light_entry((int) NUM(0))) < 0)
+			break;
+		k = j + (int) NUM(1);
+		if (k < 0 || k >= GT_NLIGHTS)
+			break;
+		c->llocal[k] = c->llocal[j];
+		for (i = 0; i < 3; i++) {
+			c->lpos[k][i] = c->lpos[j][i];
+			c->lightcol[k][i] = c->lightcol[j][i];
+		}
+		break;
+	case 0x9b:		/*  a light's entry and colour  */
+		j = (int) NUM(0);
+		if (n == 4 && j >= 0 && j < GT_NLIGHTS)
+			for (i = 0; i < 3; i++)
+				c->lightcol[j][i] = NUM(i + 1);
 		break;
 	case 0x96:		/*  the material's diffuse colour  */
 		if (n >= 3)
 			for (i = 0; i < 3; i++)
 				c->mdiff[i] = NUM(i);
 		break;
-	case 0x98:		/*  emission  */
+	case 0x97:		/*  specular  */
+		if (n >= 3)
+			for (i = 0; i < 3; i++)
+				c->mspec[i] = NUM(i);
+		break;
+	case 0x98:		/*  ambient  */
+		if (n >= 3)
+			for (i = 0; i < 3; i++)
+				c->mamb[i] = NUM(i);
+		break;
+	case 0x99:		/*  emission  */
 		if (n >= 3)
 			for (i = 0; i < 3; i++)
 				c->memis[i] = NUM(i);
 		break;
-	case 0x99:		/*  ambient, times the scene's  */
+	case 0x9a:		/*  the scene's and the lights' ambient  */
 		if (n >= 3)
 			for (i = 0; i < 3; i++)
-				c->mamb[i] = NUM(i);
+				c->samb[i] = NUM(i);
 		break;
 	case 0x11:					/*  pushmatrix  */
 		if (c->sp < GT_MSTACK) {
@@ -1030,6 +1223,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			c->gouraud = (int32_t) w[0] < 0;
 		break;
 	case 0x1f:
+		c->lcolor = 0;
 		if (n == 1) {
 			c->cimode = 1;
 			c->ci = w[0];
@@ -1038,6 +1232,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		}
 		break;
 	case 0x20:
+		c->lcolor = 0;
 		if (fmt == 0xb && n == 4) {
 			for (i = 0; i < 3; i++)
 				c->rgb[i] = w[i];
@@ -1101,37 +1296,16 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 		    n > 3? v[3] : 1.0);
 		break;
 	case GT_DMA_NORMAL:
-		/*  The vertices that follow get the lit colour: the
-		    material's constant part, plus its diffuse colour for
-		    each light the normal faces.  No specular highlights.  */
+		/*  The vertices that follow get the lit colour (with
+		    lighting off, a normal does nothing).  */
 		for (i = 0; i < 3; i++)
 			c->nrm[i] = v[0] * c->nm[0][i] + v[1] * c->nm[1][i] +
 			    v[2] * c->nm[2][i];
-		{
-			float len = sqrtf(c->nrm[0] * c->nrm[0] +
-			    c->nrm[1] * c->nrm[1] + c->nrm[2] * c->nrm[2]);
-			float sum = 0.0, col;
-			int l;
-			if (len > 0.0)
-				for (i = 0; i < 3; i++)
-					c->nrm[i] /= len;
-			for (l = 0; l < c->nlights; l++) {
-				float d = c->nrm[0] * c->ldir[l][0] +
-				    c->nrm[1] * c->ldir[l][1] +
-				    c->nrm[2] * c->ldir[l][2];
-				if (d > 0.0)
-					sum += d;
-			}
-			for (i = 0; i < 3; i++) {
-				col = c->memis[i] + c->mamb[i] +
-				    c->mdiff[i] * sum;
-				c->rgb[i] = col <= 0.0? 0 : col >= 1.0? 255 :
-				    (int) (col * 255.0 + 0.5);
-			}
-			c->cimode = 0;
-		}
+		gt_normalize(c->nrm);
+		c->lcolor = c->lit;
 		break;
 	case GT_DMA_COLOR:
+		c->lcolor = 0;
 		for (i = 0; i < 3; i++)
 			c->rgb[i] = v[i] < 0? 0 : v[i] > 255? 255 : v[i];
 		c->cimode = 0;
