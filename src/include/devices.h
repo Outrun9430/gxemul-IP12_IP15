@@ -660,6 +660,7 @@ void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d);
 void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value);
 void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m);
 void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n);
+void dev_sgi_gt_auxmode(struct sgi_gt *g, uint32_t mode);
 void dev_sgi_gt_auxcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_cursorcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value);

@@ -187,6 +187,7 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMFN_SWAP		0x0a	/*  swapbuffers (kernel): 0, mode, ?  */
 #define	GMFN_INPUTCX		0x46	/*  gl_gminputcontext: cx; no answer  */
 #define	GMFN_AUXCOLOR		0x14	/*  gl_auxmapcolor (overlay)  */
+#define	GMFN_AUXMODE		0x26	/*  gl_auxresolve: aux planes shown  */
 #define	GMFN_LOADCURSOR		0x27	/*  gl_loadcursor: 0x400, glyph  */
 #define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
 #define	GMCMD_MODE		0x07	/*  value (hi, lo): zbuffer() and more  */
@@ -1025,6 +1026,9 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
 			break;
 		}
+		if (d->p->gmarg_n >= 2 && d->p->gmarg[0] == GMFN_AUXMODE &&
+		    d->gt != NULL)
+			dev_sgi_gt_auxmode(d->gt, d->p->gmarg[1]);
 		if (d->p->gmarg_n >= 4 && d->p->gmarg[0] == GMFN_CURSORCOLOR) {
 			if (d->gt != NULL)
 				dev_sgi_gt_cursorcolor(d->gt, d->p->gmarg[1],

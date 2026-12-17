@@ -105,6 +105,9 @@ struct gt_cx {
 	float		pinv[4][4];	/*  clip to eye coordinates  */
 	int		sp;
 	float		vp[4];		/*  x half, x centre, y half, y centre  */
+	int		auxsh;		/*  aux planes drawn: 2 popup (token
+					    0x41 is 4), 0 over/underlay (1)  */
+	int		auxmode;	/*  its window's auxmode[]  */
 	uint8_t		rgb[3], alpha;
 	uint8_t		mask[3], amask;
 	int		mode;
@@ -200,8 +203,11 @@ struct sgi_gt {
 	uint8_t		cmap[GT_CMAPSIZE][3];
 	uint8_t		wid[GT_YSIZE][GT_XSIZE];	/*  window IDs  */
 
-	/*  The overlay (popup) planes, 4 bits; 0 shows the colour planes,
-	    others the colour auxmapcolor() gave them.  */
+	/*  The aux planes, 4 bits: popup (0xc), overlay or underlay (0x3).
+	    0 shows the colour planes, others the colour auxmapcolor()
+	    gave them.  auxmode: what each WID shows, from GM function
+	    0x26 (gl_auxresolve): the planes << 3, 0x80 for underlay.  */
+	uint8_t		auxmode[256];
 	uint8_t		ovl[GT_YSIZE][GT_XSIZE];
 	uint8_t		auxmap[16][3];
 	int		dx0, dy0, dx1, dy1;	/*  dirty, fb coordinates  */
@@ -233,6 +239,8 @@ static void gt_warn(const char *fmt, ...)
 	va_end(ap);
 }
 
+#define	GT_AUXMODE	0x78	/*  all four aux planes, no underlay  */
+
 static void gt_reset_cx(struct gt_cx *c)
 {
 	int i;
@@ -249,6 +257,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->wmask = GT_CMAPSIZE - 1;
 	c->ls = 0xffff;
 	c->wid = -1;
+	c->auxmode = GT_AUXMODE;
 	c->go[3] = 1.0;
 	for (i = 0; i < 4; i++)
 		c->pinv[i][i] = 1.0;
@@ -271,16 +280,17 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb, int subsys)
 	g->dx0 = g->dy0 = GT_XSIZE;
 	g->dx1 = g->dy1 = -1;
 
-	/*  No command sets the popup colours 1 to 3; 4Sight draws its
-	    menus' text and shadows in 2 and fills them with 3, black and
-	    white in its litemenu.ps.  */
 	for (i = 0; i < GT_XSIZE * GT_YSIZE; i++) {
 		(&g->zbuf[0][0])[i] = 1.0;
 		(&g->cia[0][0])[i] = (&g->cib[0][0])[i] = GT_NOCI;
 	}
-	memset(g->auxmap[1], 0x80, 3);
-	memset(g->auxmap[2], 0x00, 3);
-	memset(g->auxmap[3], 0xff, 3);
+	memset(g->auxmode, GT_AUXMODE, sizeof(g->auxmode));
+	/*  The popup colours, each 4 entries (any overlay bits below).
+	    4Sight draws its menus' text and shadows in 2 and fills them
+	    with 3, black and white in its litemenu.ps, but sets neither
+	    here; it sets 1 (4 to 7) itself.  */
+	memset(g->auxmap[1 << 2], 0x80, 4 * 3);
+	memset(g->auxmap[3 << 2], 0xff, 4 * 3);
 	return g;
 }
 
@@ -288,6 +298,8 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb, int subsys)
 /*****************************************************************************/
 /*  Pixels  */
 
+
+static void gt_setauxmode(struct sgi_gt *g, struct gt_cx *c);
 
 static void gt_dirty(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 {
@@ -378,12 +390,19 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 
 	fy = GT_YSIZE - 1 - y;
 
-	/*  The overlay planes (register 0xf 0x1a0, popup menus).  */
+	/*  The aux planes (register 0xf 0x1a0): popup menus, overlay and
+	    underlay.  0x10: only in the window.  */
 	if ((c->reg_f & 0x1a0) == 0x1a0 && (c->reg_a & 0xf) != 0) {
-		for (x = x0; x <= x1; x++)
+		unsigned wm = (c->wmask << c->auxsh) & 0xf;
+		for (x = x0; x <= x1; x++) {
+			unsigned old = g->ovl[fy][x];
+			if ((c->reg_f & 0x10) && c->wid >= 0 &&
+			    g->wid[fy][x] != c->wid)
+				continue;
 			if (!c->pat_on || (c->pat[y & 15] & (0x8000 >> (x & 15))))
-				g->ovl[fy][x] = gt_logic(lop, c->ci,
-				    g->ovl[fy][x]) & 0xf;
+				g->ovl[fy][x] = (old & ~wm) | (gt_logic(lop,
+				    c->ci << c->auxsh, old) & wm);
+		}
 		gt_dirty(g, x0, fy, x1, fy);
 		return;
 	}
@@ -926,20 +945,35 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 
 /*
  *  clear() in the GE: token 0x23 clears the viewport in the current
- *  colour.  Only to the colour planes: 4Sight sends it with register 0xf 0
- *  and for the overlay and WID planes, where it changes nothing that
- *  shows.  (What looked like wsh clearing white, then black, was
- *  charstr(): see dev_sgi_gt_token().)
+ *  colour, in the colour planes or the aux planes.  4Sight also sends it
+ *  with register 0xf 0 and for the WID planes: not done.  (What looked
+ *  like wsh clearing white, then black, was charstr(): see
+ *  dev_sgi_gt_token().)
  */
 static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
 {
-	if ((c->reg_f & 0x1f0) != 0x10)
+	int x0 = (int) (c->vp[1] - c->vp[0] + 0.5);
+	int y0 = (int) (c->vp[3] - c->vp[2] + 0.5);
+	int x1 = (int) (c->vp[1] + c->vp[0] - 0.5);
+	int y1 = (int) (c->vp[3] + c->vp[2] - 0.5);
+
+	/*  The aux planes (drawmode(), popup menus).  */
+	if ((c->reg_f & 0x1a0) == 0x1a0) {
+		if ((c->reg_a & 0xf) == 0)	/*  not the WIDs  */
+			return;
+		/*  The viewport comes from guest floats: a short loop.  */
+		if (x0 < 0) x0 = 0;
+		if (y0 < 0) y0 = 0;
+		if (x1 > GT_XSIZE - 1) x1 = GT_XSIZE - 1;
+		if (y1 > GT_YSIZE - 1) y1 = GT_YSIZE - 1;
+		for (; y0 <= y1; y0++)
+			gt_span(g, c, x0, x1, y0);
 		return;
-	dev_sgi_gt_clear(g,
-	    (int) (c->vp[1] - c->vp[0] + 0.5),
-	    (int) (c->vp[3] - c->vp[2] + 0.5),
-	    (int) (c->vp[1] + c->vp[0] - 0.5),
-	    (int) (c->vp[3] + c->vp[2] - 0.5));
+	}
+	/*  0x20 is also set in windows with an overlay or underlay.  */
+	if ((c->reg_f & 0x1d0) != 0x10)
+		return;
+	dev_sgi_gt_clear(g, x0, y0, x1, y1);
 }
 
 #define	NUM(i)	((intmask & (1 << (i)))? (float) (int32_t) w[i] : f32(w[i]))
@@ -1230,6 +1264,10 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (n == 1)
 			c->gouraud = (int32_t) w[0] < 0;
 		break;
+	case 0x41:		/*  drawmode(): 4 the popup planes, 1 others  */
+		if (n == 1)
+			c->auxsh = w[0] == 4? 2 : 0;
+		break;
 	case 0x1f:
 		c->lcolor = 0;
 		if (n == 1) {
@@ -1427,8 +1465,10 @@ void dev_sgi_gt_getstate(struct sgi_gt *g, uint16_t *h)
 
 	memset(h, 0, 8 * sizeof(uint16_t));
 	if (c->cimode) {
-		h[0] = c->ci;
-		h[4] = c->wmask;
+		/*  (The popup planes' values are times 4: libgl shifts
+		    them back.)  */
+		h[0] = c->ci << c->auxsh;
+		h[4] = c->wmask << c->auxsh;
 	} else {
 		h[0] = c->rgb[0]; h[1] = c->rgb[1]; h[2] = c->rgb[2];
 		h[3] = c->alpha;
@@ -1761,6 +1801,7 @@ void dev_sgi_gt_loadwid(struct sgi_gt *g, int cx, int wid)
 	debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i gets WID %i "
 	    "(from context %i)", cx, wid, g->cx);
 	g->c[cx].wid = wid;
+	gt_setauxmode(g, &g->c[cx]);
 }
 
 /*
@@ -1888,8 +1929,19 @@ static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 		unsigned char *p = g->fb->framebuffer + (y * GT_XSIZE + x0) * 3;
 		int x;
 		for (x = x0; x <= x1; x++, p += 3) {
-			if (g->ovl[y][x] != 0)
-				memcpy(p, g->auxmap[g->ovl[y][x]], 3);
+			int m = g->auxmode[g->wid[y][x]];
+			int o = g->ovl[y][x] & ((m >> 3) & 0xf);
+			if (o == 0 && (m & 0x80) && (g->ovl[y][x] & 3)) {
+				/*  The underlay shows where the colour
+				    planes are 0.  */
+				int b = g->disp[g->wid[y][x]];
+				uint8_t *e = b? g->imgb[y][x] : g->img[y][x];
+				unsigned ci = b? g->cib[y][x] : g->cia[y][x];
+				if (ci == GT_NOCI? !(e[0] | e[1] | e[2]) : !ci)
+					o = g->ovl[y][x] & 3;
+			}
+			if (o != 0)
+				memcpy(p, g->auxmap[o], 3);
 			else if (g->disp[g->wid[y][x]])
 				memcpy(p, g->imgb[y][x], 3);
 			else
@@ -1990,6 +2042,25 @@ void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n)
 	if (g->shown)
 		gt_copy(g, g->cur_dx, g->cur_dy, g->cur_dx + GT_CURSOR - 1,
 		    g->cur_dy + GT_CURSOR - 1);
+}
+
+/*  A window ID shows what its context's auxmode says.  */
+static void gt_setauxmode(struct sgi_gt *g, struct gt_cx *c)
+{
+	if (c->wid < 0 || c->wid > 255 || g->auxmode[c->wid] == c->auxmode)
+		return;
+	g->auxmode[c->wid] = c->auxmode;
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+}
+
+/*  Which aux planes the current context's window shows (function 0x26).  */
+void dev_sgi_gt_auxmode(struct sgi_gt *g, uint32_t mode)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	c->auxmode = mode & 0xff;
+	gt_setauxmode(g, c);
 }
 
 /*  auxmapcolor() (GM function 0x14): an overlay colour.  */
