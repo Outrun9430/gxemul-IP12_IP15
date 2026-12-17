@@ -168,7 +168,7 @@ void mips32_pc_to_pointers(struct cpu *);
  *  (gt_* in IRIX, and libgl's readbacks).
  */
 #define	GM_TOKMAX		4
-#define	GM_GMARGMAX		2048
+#define	GM_GMARGMAX		4096	/*  a pixel DMA list: up to 4090  */
 #define	GM_NCX			16	/*  contexts with their own pipe state  */
 #define	GMOP_NEWCX		0xc2	/*  pipe token: context n created  */
 #define	GMOP_CX			0xc4	/*  pipe token: the current context  */
@@ -869,55 +869,96 @@ static void gm_readpix(struct sgi_gm_data *d)
 }
 
 /*
- *  A pixel DMA (IRIX's gt pixel transfers): the arguments are a list of
- *  halfwords, a 10-halfword header and then, for each piece of host
- *  memory, its offset (2), physical address (2) and length (2); 0xffff
- *  ends the list.  The GM answers with message 63: status, bytes.
- *  Nothing is moved yet.
+ *  A pixel DMA (lrectwrite(), rectwrite(), lrectread() ...): the arguments
+ *  are a list of halfwords, made by IRIX's gt_rectop().  The header, 8: x,
+ *  y + 0x400 (from the bottom), rows a band and pixels a row (both on the
+ *  screen, zoomed), y zoom, x zoom (rectzoom()), the memory's rows a band
+ *  and halfwords a row: twice the pixels if they are 32 bits (0xAABBGGRR),
+ *  as many if they are 16 (colour indices).  Then up to 204 bands of 20,
+ *  each whole rows up to about 8 KB: the first and the last row on the
+ *  screen (+ 0x400) and three pieces of host memory, each its offset,
+ *  physical address and length, two halfwords each; length 0: not used.
+ *  0xffff ends the list.  The GM answers with message 63: status, bytes.
  */
+#define	GM_BAND		20
 static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 {
-	uint32_t bytes = 0, paddr, len, n = 0;
+	uint32_t bytes = 0, paddr, len;
 	uint8_t reply[8], px[4];
-	int i, x0 = d->p->gmarg[0], y0 = (int) d->p->gmarg[1] - 0x400;
-	int h = d->p->gmarg[2], w = d->p->gmarg[3];
+	uint16_t *a = d->p->gmarg;
+	int i, j, x0 = a[0], yz = a[4] > 0? a[4] : 1, xz = a[5] > 0? a[5] : 1;
+	int w = a[3] / xz;		/*  pixels a row in memory  */
+	int size = a[7] >= 2 * w? 4 : 2;
 
-	/*  The header: x, y + 0x400 (from the bottom), rows, pixels a row,
-	    1, 1, 1, a row's halfwords, y, y.  Pixels are 32 bits,
-	    0xAABBGGRR, rows going down.  */
-	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "pixel DMA %s: %i x %i at "
-	    "%i, %i", code == GMCMD_PIXDMA_R? "read" : "write", w, h, x0, y0);
-
-	/*  w and h are guest halfwords: no more than the screen, so that a
-	    bad header cannot run the loop below for minutes.  The pieces are
+	/*  No more than the screen's pixels are moved from or to memory, or
+	    drawn, by one command, so that a bad list cannot run the loops
+	    below for minutes.  (IRIX's lists have no more.)  The pieces are
 	    still counted in the reply.  */
-	if (w > GM_XSIZE || h > GM_YSIZE) {
-		debugmsg(d->subsys, "", VERBOSITY_WARNING, "pixel DMA of "
-		    "%i x %i: larger than the screen, nothing moved", w, h);
-		w = h = 0;
+	int left = GM_XSIZE * GM_YSIZE, draw = GM_XSIZE * GM_YSIZE;
+
+	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "pixel DMA %s: %i pixels a "
+	    "row at %i, %i, %i bits, zoom %i, %i", code == GMCMD_PIXDMA_R?
+	    "read" : "write", w, x0, (int) a[1] - 0x400, size * 8, xz, yz);
+
+	for (i = 8; i + GM_BAND <= d->p->gmarg_n && a[i] != 0xffff;
+	    i += GM_BAND) {
+		int y0 = (int) a[i] - 0x400, y1 = (int) a[i + 1] - 0x400;
+		int step = y1 < y0? -1 : 1, rows = (y1 - y0) * step + 1;
+		int col = 0, row = 0;	/*  on the screen, from x0, y0  */
+
+		for (j = i + 2; j < i + GM_BAND; j += 6) {
+			uint32_t k;
+			paddr = (a[j + 2] << 16) | a[j + 3];
+			len = (a[j + 4] << 16) | a[j + 5];
+			for (k = 0; k + size <= len && row < rows && w > 0 &&
+			    left > 0 && draw > 0 && d->gt != NULL; k += size) {
+				int x = x0 + col, y = y0 + step * row, xx, yy;
+				int n = rows - row < yz? rows - row : yz;
+
+				left --;
+				if (code == GMCMD_PIXDMA_R) {
+					if (size == 4)
+						dev_sgi_gt_readpixel(d->gt,
+						    x, y, px);
+					else {
+						unsigned v = dev_sgi_gt_readpix(
+						    d->gt, x, y, 0);
+						px[0] = v >> 8; px[1] = v;
+					}
+					gm_mem(d, paddr + k, px, size, 1);
+				} else {
+					gm_mem(d, paddr + k, px, size, 0);
+					/*  Zoomed: a block of n rows.  */
+					if (step < 0)
+						y -= n - 1;
+					for (yy = y < 0? 0 : y; yy < y + n &&
+					    yy < GM_YSIZE; yy++)
+						for (xx = x; xx < x + xz &&
+						    xx < GM_XSIZE; xx++) {
+							draw --;
+							if (size == 4)
+								dev_sgi_gt_writepixel(
+								    d->gt, xx, yy, px);
+							else
+								dev_sgi_gt_writeindex(
+								    d->gt, xx, yy,
+								    (px[0] << 8) |
+								    px[1]);
+						}
+				}
+				col += xz;
+				if (col >= w * xz) {
+					col = 0;
+					row += yz;
+				}
+			}
+			bytes += len;
+		}
 	}
 
-	for (i = 10; i + 6 <= d->p->gmarg_n && d->p->gmarg[i] != 0xffff; i += 6) {
-		uint32_t k;
-		paddr = (d->p->gmarg[i + 2] << 16) | d->p->gmarg[i + 3];
-		len = (d->p->gmarg[i + 4] << 16) | d->p->gmarg[i + 5];
-		/*  Pixels: not past the rectangle (len is a guest value).  */
-		uint64_t px_n = (uint64_t) w * (uint64_t) h;
-		uint64_t todo = px_n > n? (px_n - n) * 4 : 0;
-		if (todo > len)
-			todo = len;
-		for (k = 0; k + 4 <= todo && d->gt != NULL && w > 0; k += 4, n++) {
-			int x = x0 + n % w, y = y0 - (int) (n / w);
-			if (code == GMCMD_PIXDMA_R) {
-				dev_sgi_gt_readpixel(d->gt, x, y, px);
-				gm_mem(d, paddr + k, px, 4, 1);
-			} else {
-				gm_mem(d, paddr + k, px, 4, 0);
-				dev_sgi_gt_writepixel(d->gt, x, y, px);
-			}
-		}
-		bytes += len;
-	}
+	if (left <= 0 || draw <= 0)
+		debugmsg(d->subsys, "", VERBOSITY_WARNING, "pixel DMA of more "
+		    "than the screen's pixels: the rest is not moved");
 
 	memset(reply, 0, sizeof(reply));
 	reply[4] = bytes >> 24; reply[5] = bytes >> 16;

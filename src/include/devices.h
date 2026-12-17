@@ -640,6 +640,7 @@ void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
 void dev_sgi_gt_flush(struct sgi_gt *g, int show, int x, int y);
 void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n);
 void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p);
+void dev_sgi_gt_writeindex(struct sgi_gt *g, int x, int y, unsigned v);
 void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p);
 void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode);
 void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1);

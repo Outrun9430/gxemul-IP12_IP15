@@ -1440,6 +1440,24 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 	gt_dirty(g, x, fy, x, fy);
 }
 
+/*  A colour index from a pixel DMA: drawn like a one-pixel span, with the
+    writemask and the logic op, but no pattern, shading or z.  */
+void dev_sgi_gt_writeindex(struct sgi_gt *g, int x, int y, unsigned v)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int ci = c->ci, cimode = c->cimode, pat_on = c->pat_on;
+	int sh_on = c->sh_on, zon = c->zon;
+
+	if (x < 0 || x >= GT_XSIZE || y < 0 || y >= GT_YSIZE)
+		return;
+	c->cimode = 1;
+	c->pat_on = c->sh_on = c->zon = 0;
+	c->ci = v;
+	gt_span(g, c, x, x, y);
+	c->ci = ci; c->cimode = cimode; c->pat_on = pat_on;
+	c->sh_on = sh_on; c->zon = zon;
+}
+
 /*  The current context's matrix, as getmatrix() reads it.  */
 void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
 {
