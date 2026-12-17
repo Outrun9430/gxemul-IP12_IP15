@@ -886,7 +886,8 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 	uint32_t bytes = 0, paddr, len;
 	uint8_t reply[8], px[4];
 	uint16_t *a = d->p->gmarg;
-	int i, j, x0 = a[0], yz = a[4] > 0? a[4] : 1, xz = a[5] > 0? a[5] : 1;
+	int i, j, x0 = (int16_t) a[0];
+	int yz = a[4] > 0? a[4] : 1, xz = a[5] > 0? a[5] : 1;
 	int w = a[3] / xz;		/*  pixels a row in memory  */
 	int size = a[7] >= 2 * w? 4 : 2;
 
@@ -894,7 +895,7 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 	    drawn, by one command, so that a bad list cannot run the loops
 	    below for minutes.  (IRIX's lists have no more.)  The pieces are
 	    still counted in the reply.  */
-	int left = GM_XSIZE * GM_YSIZE, draw = GM_XSIZE * GM_YSIZE;
+	int left = GM_XSIZE * GM_YSIZE, draw = GM_XSIZE * GM_YSIZE, cut = 0;
 
 	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "pixel DMA %s: %i pixels a "
 	    "row at %i, %i, %i bits, zoom %i, %i", code == GMCMD_PIXDMA_R?
@@ -911,11 +912,14 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 			paddr = (a[j + 2] << 16) | a[j + 3];
 			len = (a[j + 4] << 16) | a[j + 5];
 			for (k = 0; k + size <= len && row < rows && w > 0 &&
-			    left > 0 && draw > 0 && d->gt != NULL; k += size) {
+			    !cut && d->gt != NULL; k += size) {
 				int x = x0 + col, y = y0 + step * row, xx, yy;
 				int n = rows - row < yz? rows - row : yz;
 
-				left --;
+				if (left -- <= 0) {
+					cut = 1;
+					break;
+				}
 				if (code == GMCMD_PIXDMA_R) {
 					if (size == 4)
 						dev_sgi_gt_readpixel(d->gt,
@@ -933,9 +937,12 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 						y -= n - 1;
 					for (yy = y < 0? 0 : y; yy < y + n &&
 					    yy < GM_YSIZE; yy++)
-						for (xx = x; xx < x + xz &&
+						for (xx = x < 0? 0 : x; xx < x + xz &&
 						    xx < GM_XSIZE; xx++) {
-							draw --;
+							if (draw -- <= 0) {
+								cut = 1;
+								break;
+							}
 							if (size == 4)
 								dev_sgi_gt_writepixel(
 								    d->gt, xx, yy, px);
@@ -956,7 +963,7 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 		}
 	}
 
-	if (left <= 0 || draw <= 0)
+	if (cut)
 		debugmsg(d->subsys, "", VERBOSITY_WARNING, "pixel DMA of more "
 		    "than the screen's pixels: the rest is not moved");
 
