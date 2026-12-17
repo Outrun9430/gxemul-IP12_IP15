@@ -1402,6 +1402,15 @@ void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p)
 		return;
 	{
 		struct gt_cx *c = &g->c[g->cx];
+		/*  Register 0xa's bits 0x300 say what is read: 0x200 the
+		    z buffer, 0 .. 0x7fffff (snoop's Z).  */
+		if ((c->reg_a & 0x300) == 0x200) {
+			float f = g->zbuf[fy][x];
+			uint32_t z = !(f > -1.0)? 0 : f >= 1.0? 0x7fffff :
+			    (uint32_t) ((f + 1.0) * 4194303.5);
+			p[0] = z >> 24; p[1] = z >> 16; p[2] = z >> 8; p[3] = z;
+			return;
+		}
 		uint8_t *e = (c->reg_a & 1) || !(c->reg_a & 2)?
 		    g->img[fy][x] : g->imgb[fy][x];
 		p[1] = e[2]; p[2] = e[1]; p[3] = e[0];
