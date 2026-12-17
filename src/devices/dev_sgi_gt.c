@@ -153,6 +153,7 @@ struct gt_cx {
 	int		dbl;		/*  has drawn to the back buffer  */
 	int		clr_pend;	/*  token 0x23 seen, see gt_clear23()  */
 	uint16_t	ls;		/*  the line style (GM variable 0xfaa)  */
+	int		lsrep;		/*  pixels a bit of it (0xfa6 + 1)  */
 	int		zon;		/*  the primitive has a z plane:  */
 	float		za, zb, zc;	/*  z = za x + zb y + zc  */
 	uint16_t	pat[16];	/*  rows from the bottom, MSB left  */
@@ -256,6 +257,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->reg_a = 0x841;
 	c->wmask = GT_CMAPSIZE - 1;
 	c->ls = 0xffff;
+	c->lsrep = 1;
 	c->wid = -1;
 	c->auxmode = GT_AUXMODE;
 	c->go[3] = 1.0;
@@ -478,8 +480,8 @@ static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 	int sx = x0 < x1? 1 : -1, sy = y0 < y1? 1 : -1, err = dx + dy, n = 0, e2;
 
 	for (;;) {
-		/*  The line style: bit 15 first, a pixel a bit.  */
-		if (c->ls & (0x8000 >> (n & 15)))
+		/*  The line style: bit 15 first, lsrep pixels a bit.  */
+		if (c->ls & (0x8000 >> ((n / c->lsrep) & 15)))
 			gt_span(g, c, x0, x0, y0);
 		if ((x0 == x1 && y0 == y1) || ++n > 4 * (GT_XSIZE + GT_YSIZE))
 			break;
@@ -1811,6 +1813,9 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 	switch (var) {
 	case 0xfa2:		/*  zsource(): 0 is ZSRC_DEPTH  */
 		c->zsrc_depth = value == 0;
+		break;
+	case 0xfa6:		/*  lsrepeat(), less 1  */
+		c->lsrep = (value & 0xff) + 1;
 		break;
 	case 0xfaa:		/*  setlinestyle(): the pattern  */
 		c->ls = value & 0xffff;
