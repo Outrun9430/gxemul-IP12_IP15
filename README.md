@@ -75,9 +75,10 @@ unpack `gxemul-rp-<version>-windows-x86_64.zip` and run `gxemul.exe` (it comes w
 
 Release tags are `v<upstream GXemul version>-sgi.N`: `1.0.36` is the GXemul release
 the fork is based on and `N` counts the fork's releases, which cover the IP6, IP12 and
-IP15 together. The latest is `v1.0.36-sgi.10`; it follows the older `v1.0.36-ip12…` and
-`v1.0.36-ip15…` tags. `gxemul` reports the tag without the `v` as its version. Each
-release's notes on GitHub list what changed in it.
+IP15 together. They follow the older `v1.0.36-ip12…` and `v1.0.36-ip15…` tags; the
+newest is on the [releases page](https://github.com/Outrun9430/gxemul-IP12_IP15/releases).
+`gxemul` reports the tag without the `v` as its version. Each release's notes on GitHub
+list what changed in it.
 
 ## Get IRIX running
 
@@ -96,7 +97,7 @@ shell with gcc, make and SDL2 for UCRT64:
 
 ```
 pacman -S make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sdl2-compat
-SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION=1.0.36-sgi.10 \
+SDL2_CONFIG=/ucrt64/bin/sdl2-config GXEMUL_VERSION=1.0.36-sgi.13 \
   CC=gcc CC_FOR_BUILD=gcc ./configure
 make
 ```
