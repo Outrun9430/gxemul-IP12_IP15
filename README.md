@@ -59,9 +59,9 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | LANCE Ethernet on the IO3: ping, telnet, data transfer | Works |
 | SBCC, IO3 interrupts, 8254 timers, lock array, NVRAM and clock, DUARTs | Works |
 | GT textport (80×40 on 1280×1024) for the PROM, sash and IRIX | Works |
-| 4Sight and the GL, drawn at a high level | Partial: desktop, shells, menus; the demos Cube, Insect, Jello, Flip Logo, Curve and Arena draw; Gouraud shading checked with newave. ButtonFly does not draw, and a GL program started after Flip Logo can get an empty window |
-| GL diffuse lighting (no specular, local lights or attenuation) | Partial |
-| Most readbacks, rectcopy, `mapcolor` recolouring | Not yet |
+| 4Sight and the GL, drawn at a high level | Partial: desktop, shells, menus, popup and overlay planes; demos such as Cube, Insect, Jello, Flip Logo, ButtonFly, Arena, Flight, newave, sview, snoop and ipaint run. Missing: `backface()`, the z range of `lsetdepth()`, picking (always reports no hits), line width, smoothing |
+| GL lighting: specular highlights, local lights with attenuation, local viewer | Partial: no `lmcolor()`; highlights can look blocky on four-sided polygons |
+| Pixel and z-buffer reads, image transfers with `rectzoom()`, rectcopy, `mapcolor` recolouring | Works; feedback and some other readbacks are missing |
 | 8254 CPU speed timing: 40 MHz on every CPU, also after a reboot from IRIX | Works |
 | VME boards (bus is empty), VGX graphics, the GT's own GM/GE/RE processors | Not emulated |
 | Data cache contents (the PROM data cache tests pass) | Works |
