@@ -124,6 +124,14 @@ struct gt_cx {
 	float		tm[2][8];	/*  a triangle mesh's two vertices
 					    (x, y, z, w, colour), older first  */
 	int		tm_n;		/*  how many of them there are  */
+	int		tm_odd;		/*  the older came second in the last
+					    triangle: the next one's vertices
+					    run the other way  */
+	int		cull;		/*  backface() or frontface() is on:  */
+	int		cull_front;	/*  frontface()  */
+	int		cull_all;	/*  both  */
+	int		rev;		/*  gt_fill(): the vertices are in the
+					    reverse order (tm_odd)  */
 	int		line_first;	/*  bgnline(): no vertex yet  */
 	float		go[4];		/*  the current graphics position, in
 					    object coordinates: the last vertex
@@ -540,6 +548,15 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 		area2 += (c->px[i] - c->px[0]) * (c->py[j] - c->py[0]) -
 		    (c->px[j] - c->px[0]) * (c->py[i] - c->py[0]);
 	}
+	/*  backface(): not if the corners run clockwise on the screen.  One
+	    with no area has no direction, and is kept.  */
+	if (c->cull) {
+		float a = c->rev? -area2 : area2;
+		if (c->cull_all || (c->cull_front? a > 0 : a < 0)) {
+			c->zon = c->sh_on = 0;
+			return;
+		}
+	}
 	thin = ymax - ymin < 1.0;
 	if (ymin < 0) ymin = 0;
 	if (ymax > GT_YSIZE - 1) ymax = GT_YSIZE - 1;
@@ -906,7 +923,10 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		break;
 	case V_TMESH:
 		/*  Each vertex after the first two makes a triangle with
-		    them, and replaces the older one.  */
+		    them, and replaces the older one.  On the GT they stay
+		    in two registers, which take turns, so all triangles
+		    run the way of the first: the order here is older
+		    first, the reverse for every other one.  */
 		{
 			float *v = c->tm[c->tm_n < 2? c->tm_n : 1];
 			int i;
@@ -924,7 +944,10 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 				gt_curcol(c, c->hcol[2]);
 				c->nh = 3;
 				gt_poly_project(c);
+				c->rev = c->tm_odd;
 				gt_fill(g, c);
+				c->rev = 0;
+				c->tm_odd = !c->tm_odd;
 				c->npoly = 0;
 				memcpy(c->tm[0], c->tm[1], sizeof(c->tm[0]));
 			} else
@@ -1181,6 +1204,15 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		c->mode = V_MOVE;
 		c->npoly = 0;
 		break;
+	case 0x2a:		/*  an attribute: number, on (2.0) or off (-2.0)  */
+		if (n != 2)
+			break;
+		switch ((int) NUM(0)) {
+		case 13: c->cull = NUM(1) > 0; break;
+		case 14: c->cull_front = NUM(1) > 0; break;
+		case 15: c->cull_all = NUM(1) > 0; break;
+		}
+		break;
 	case 0x2d:
 		if (fmt == 3 && n == 4)
 			for (i = 0; i < 4; i++)
@@ -1360,12 +1392,13 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 		break;
 	case 0x40:
 		c->mode = V_TMESH;
-		c->tm_n = 0;
+		c->tm_n = c->tm_odd = 0;
 		break;
 	case 0x48:
 		memcpy(t, c->tm[0], sizeof(t));
 		memcpy(c->tm[0], c->tm[1], sizeof(t));
 		memcpy(c->tm[1], t, sizeof(t));
+		c->tm_odd = !c->tm_odd;
 		break;
 	case 0x1b:
 		c->mode = V_LINE;
