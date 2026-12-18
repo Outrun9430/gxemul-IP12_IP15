@@ -2250,6 +2250,8 @@ void coproc_function(struct cpu *cpu, struct mips_coproc *cp, int cpnr,
 		}
 		coproc_register_read(cpu, cpu->cd.mips.coproc[cpnr],
 		    rd, &tmpvalue, function & 7);
+		if (rt == MIPS_GPR_ZERO)
+			return;
 		cpu->cd.mips.gpr[rt] = tmpvalue;
 		if (copz == COPz_MFCz) {
 			/*  Sign-extend:  */
@@ -2302,7 +2304,8 @@ void coproc_function(struct cpu *cpu, struct mips_coproc *cp, int cpnr,
 				    regnames[rt], fs);
 				return;
 			}
-			cpu->cd.mips.gpr[rt] = (int32_t)cp->fcr[fs];
+			if (rt != MIPS_GPR_ZERO)
+				cpu->cd.mips.gpr[rt] = (int32_t)cp->fcr[fs];
 			/*  TODO: implement delay for gpr[rt]
 			    (for MIPS I,II,III only)  */
 			return;
