@@ -92,7 +92,7 @@ struct gt_cx {
 	    16 n): the direction in eye coordinates of a light at
 	    infinity, or a local light's position, and its colour.  The
 	    table of (N.H)^shininess starts at address 0, with a scale
-	    and offset from N.H to one more than an entry's number.  */
+	    and offset from N.H to an entry's number.  */
 	int		lit;		/*  lighting is on  */
 	int		nlights;
 	int		lviewer;	/*  the viewer is at the eye's origin  */
@@ -106,13 +106,20 @@ struct gt_cx {
 	float		spec_scale, spec_off;
 	int		addr28;		/*  the last token 0x28's address  */
 	int		lcolor;		/*  the colour comes from nrm  */
+	int		lmc;		/*  lmcolor() is not LMC_COLOR: RGB
+					    colours set lmc_mat, or nothing  */
+	uint8_t		lmc_mat[4];	/*  the material's diffuse, specular,
+					    ambient, emission  */
 	float		pinv[4][4];	/*  clip to eye coordinates  */
 	int		sp;
 	float		vp[4];		/*  x half, x centre, y half, y centre  */
 	int		auxsh;		/*  aux planes drawn: 2 popup (token
 					    0x41 is 4), 0 over/underlay (1)  */
 	int		auxmode;	/*  its window's auxmode[]  */
-	uint8_t		rgb[3], alpha;
+	uint8_t		cur[3], alpha;	/*  the current colour: clear(), text
+					    and what is not lit  */
+	uint8_t		rgb[3];		/*  what is drawn now: cur, or a lit
+					    vertex's colour  */
 	uint8_t		mask[3], amask;
 	int		mode;
 	float		lx, ly;		/*  the last vertex, on the screen  */
@@ -883,7 +890,10 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
 	tz = x * c->m[0][2] + y * c->m[1][2] + z * c->m[2][2] + w * c->m[3][2];
 	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
-	if (c->lcolor && c->mode != V_CMOV) {
+	/*  (With lmcolor() not LMC_COLOR it does not matter whether a normal
+	    or a colour came last, unless that was a colour index.)  */
+	if ((c->lcolor || (c->lit && c->lmc && !c->cimode)) &&
+	    c->mode != V_CMOV) {
 		float t[4] = { tx, ty, tz, tw }, e[4];
 		int i, j;
 		for (i = 0; i < 4; i++)
@@ -892,8 +902,35 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 		for (i = 0; i < 3 && e[3] != 0.0; i++)
 			e[i] /= e[3];
 		gt_light(c, e);
-	}
+	} else
+		memcpy(c->rgb, c->cur, 3);
 	gt_vertex_t(g, c, tx, ty, tz, tw);
+}
+
+/*  An RGB colour command, 0 to 255.  While lighting is on, lmcolor() can
+    make it set colours of the material (not clamped to 1.0, says c(3G))
+    instead of the current colour.  Alpha is the caller's.  */
+static void gt_color(struct gt_cx *c, const float *v)
+{
+	int i;
+
+	c->cimode = 0;
+	for (i = 0; i < 3; i++) {
+		if (!c->lit || !c->lmc) {
+			c->cur[i] = v[i] < 0? 0 : v[i] > 255? 255 : v[i];
+			continue;
+		}
+		if (c->lmc_mat[0])
+			c->mdiff[i] = v[i] / 255.0;
+		if (c->lmc_mat[1])
+			c->mspec[i] = v[i] / 255.0;
+		if (c->lmc_mat[2])
+			c->mamb[i] = v[i] / 255.0;
+		if (c->lmc_mat[3])
+			c->memis[i] = v[i] / 255.0;
+	}
+	if (!c->lit || !c->lmc)
+		c->lcolor = 0;
 }
 
 /*  The light at an address in the GE's lighting tables, or -1.  */
@@ -952,7 +989,7 @@ static float gt_normalize(float *v)
 }
 
 /*
- *  The lit colour for the normal c->nrm at a vertex (eye coordinates):
+ *  Sets rgb, the lit colour for the normal c->nrm at a vertex (eye coordinates):
  *  emission + ambient * the scene's, plus for each light its colour *
  *  (diffuse * N.L + specular * (N.H)^shininess), H being halfway between
  *  the directions to the light and to the viewer.  Both are at infinity
@@ -985,7 +1022,7 @@ static void gt_light(struct gt_cx *c, const float *eye)
 			h[i] = l[i] + e[i];
 		gt_normalize(h);
 		/*  Between the table's entries in a straight line.  */
-		x = gt_dot(c->nrm, h) * c->spec_scale + c->spec_off - 1.0;
+		x = gt_dot(c->nrm, h) * c->spec_scale + c->spec_off;
 		if (!(x > 0.0))			/*  also a NaN  */
 			s = x > -1.0? c->spectab[0] * (x + 1.0) : 0.0;
 		else if (x >= GT_SPECTAB - 1)
@@ -1213,6 +1250,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			c->spectab[c->addr28++] = NUM(i);
 		break;
 	case 0x25:		/*  a lighting variable: address, value  */
+		if (n == 2 && NUM(0) == 107)	/*  lmcolor(LMC_COLOR)  */
+			c->lmc = !(NUM(1) > 0);
 		if (n != 4)
 			break;
 		switch ((int) NUM(0)) {
@@ -1264,6 +1303,15 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (n == 4 && j >= 0 && j < GT_NLIGHTS)
 			for (i = 0; i < 3; i++)
 				c->lightcol[j][i] = NUM(i + 1);
+		break;
+	case 0x95:		/*  the other lmcolor() modes: for each of
+				    tokens 0x96 to 0x99, 2 if an RGB colour
+				    sets it, or -2; LMC_NULL: all -2  */
+		if (n != 4)
+			break;
+		c->lmc = 1;
+		for (i = 0; i < 4; i++)
+			c->lmc_mat[i] = NUM(i) > 0;
 		break;
 	case 0x96:		/*  the material's diffuse colour  */
 		if (n >= 3)
@@ -1382,6 +1430,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		    c->mode == V_DRAW)) {
 			float d[4][4];
 			memcpy(d, c->m, sizeof(d));
+			memcpy(c->rgb, c->cur, 3);	/*  not lit  */
 			k = (int32_t) w[0];
 			for (i = 0; ; i++) {
 				gt_vertex_t(g, c, d[3][0], d[3][1], d[3][2],
@@ -1431,21 +1480,22 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			c->cimode = 1;
 			c->ci = w[0];
 			const uint8_t *e = g->cmap[w[0] % GT_CMAPSIZE];
-			c->rgb[0] = e[0]; c->rgb[1] = e[1]; c->rgb[2] = e[2];
+			c->cur[0] = e[0]; c->cur[1] = e[1]; c->cur[2] = e[2];
 		}
 		break;
 	case 0x20:
-		c->lcolor = 0;
 		if (fmt == 0xb && n == 4) {
 			for (i = 0; i < 3; i++)
-				c->rgb[i] = w[i];
+				t[0][i] = w[i] & 0xff;
 			c->alpha = w[3];
+			gt_color(c, t[0]);
 		} else if (fmt == 0xf && n == 1) {	/*  cpack(): 0xAABBGGRR  */
 			for (i = 0; i < 3; i++)
-				c->rgb[i] = (w[0] >> (8 * i)) & 0xff;
+				t[0][i] = (w[0] >> (8 * i)) & 0xff;
 			c->alpha = w[0] >> 24;
-		}
-		c->cimode = 0;
+			gt_color(c, t[0]);
+		} else
+			c->lcolor = c->cimode = 0;
 		break;
 	case 0x7a:		/*  writemask(), colour index  */
 		if (n == 1)
@@ -1508,10 +1558,7 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 		c->lcolor = c->lit;
 		break;
 	case GT_DMA_COLOR:
-		c->lcolor = 0;
-		for (i = 0; i < 3; i++)
-			c->rgb[i] = v[i] < 0? 0 : v[i] > 255? 255 : v[i];
-		c->cimode = 0;
+		gt_color(c, v);
 		break;
 	case 0x40:
 		c->mode = V_TMESH;
@@ -1655,7 +1702,7 @@ void dev_sgi_gt_getstate(struct sgi_gt *g, uint16_t *h)
 		h[0] = c->ci << c->auxsh;
 		h[4] = c->wmask << c->auxsh;
 	} else {
-		h[0] = c->rgb[0]; h[1] = c->rgb[1]; h[2] = c->rgb[2];
+		h[0] = c->cur[0]; h[1] = c->cur[1]; h[2] = c->cur[2];
 		h[3] = c->alpha;
 		h[4] = c->mask[0]; h[5] = c->mask[1]; h[6] = c->mask[2];
 		h[7] = c->amask;
@@ -1828,6 +1875,7 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 		    "ignored", h, wpr, n);
 		return;
 	}
+	memcpy(c->rgb, c->cur, 3);
 	x0 = (int) (c->cmovx + 0.5) + (int16_t) a[0];
 	y0 = (int) (c->cmovy + 0.5) + (int16_t) a[1];
 	for (row = 0; row < h; row++) {
@@ -1886,8 +1934,8 @@ void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb, int colour)
 	uint8_t col[3];
 	int cimode = c->cimode, sh_on = c->sh_on;
 
-	memcpy(col, c->rgb, 3);
-	memcpy(c->rgb, rgb, 3);
+	memcpy(col, c->cur, 3);
+	memcpy(c->cur, rgb, 3);
 	c->cimode = c->sh_on = 0;
 	c->reg_a = colour? c->reg_a | 4 : 4;
 	dev_sgi_gt_clear(g,
@@ -1896,7 +1944,7 @@ void dev_sgi_gt_czclear(struct sgi_gt *g, const uint8_t *rgb, int colour)
 	    (int) (c->vp[1] + c->vp[0] - 0.5),
 	    (int) (c->vp[3] + c->vp[2] - 0.5));
 	c->reg_a = reg_a;
-	memcpy(c->rgb, col, 3);
+	memcpy(c->cur, col, 3);
 	c->cimode = cimode; c->sh_on = sh_on;
 }
 
@@ -1930,6 +1978,7 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 		}
 	if (c->reg_a & 3) {
 		c->zon = 0;
+		memcpy(c->rgb, c->cur, 3);
 		for (y = y0; y <= y1; y++)
 			gt_span(g, c, x0, x1, y);
 		c->zon = zon;
