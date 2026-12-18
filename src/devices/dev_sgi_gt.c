@@ -75,6 +75,10 @@ enum { V_MOVE, V_DRAW, V_POLY, V_CMOV, V_OUTLINE, V_TMESH, V_LINE, V_POINT };
 #define	GT_MSTACK	32
 #define	GT_NLIGHTS	8
 #define	GT_SPECTAB	64
+#define	GT_MAXNAMES	999		/*  of the name stack, as in gm.u  */
+#define	GT_MAXHITS	32769		/*  halfwords: one more than IRIX's
+					    largest buffer, so that it sees
+					    when more did not fit  */
 
 struct gt_cx {
 	float		m[4][4];
@@ -165,6 +169,14 @@ struct gt_cx {
 	int		zon;		/*  the primitive has a z plane:  */
 	float		za, zb, zc;	/*  z = za x + zb y + zc  */
 	uint16_t	pat[16];	/*  rows from the bottom, MSB left  */
+	/*  pick(), gselect() and feedback(), see dev_sgi_gt_names():  */
+	int		pick;		/*  one of them is on (GM variable
+					    0xfa1 is 0): nothing is drawn  */
+	int		feedback;	/*  it is feedback()  */
+	int		hit;		/*  a hit since the names changed  */
+	int		nnames, nhits;
+	uint16_t	names[GT_MAXNAMES];
+	uint16_t	hits[GT_MAXHITS];	/*  the records so far  */
 };
 
 #define	GT_CURSOR	64
@@ -391,7 +403,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	uint16_t *ia, *ib;
 	int x, fy, i, lop = (c->reg_5 & GT_LOGIC_ON)? (c->reg_5 >> 20) & 15 : 3 << 2;
 
-	if (y < c->my0 || y > c->my1)
+	if (y < c->my0 || y > c->my1 || c->pick)
 		return;
 	if (x0 < c->mx0) x0 = c->mx0;
 	if (x1 > c->mx1) x1 = c->mx1;
@@ -521,6 +533,96 @@ static int gt_planefit(struct gt_cx *c, const float *v, int stride,
 	return 1;
 }
 
+/*  How far v (x, y, z, w) is inside plane p of the view volume.  */
+static float gt_volume(int p, const float *v)
+{
+	return p & 1? v[3] - v[p >> 1] : v[3] + v[p >> 1];
+}
+
+/*
+ *  While picking: a point, line or polygon (n vertices: 1, 2 or more; or
+ *  a closed line) is a hit if some of it is inside the view volume, which
+ *  pick() makes the region around the cursor by a matrix of its own.
+ *  That is so if one of its edges is, or if what the volume cuts out of
+ *  a polygon has an area.  (The GT's polygon processor reports whatever
+ *  the geometry engines' clipping leaves.)
+ */
+static void gt_pick(struct gt_cx *c, const float (*v)[4], int n, int closed)
+{
+	float a[GT_MAXPOLY][4], b[GT_MAXPOLY][4], nrm[3] = { 0, 0, 0 };
+	float (*in)[4] = a, (*out)[4] = b, (*t)[4];
+	int i, j, k, p, m;
+
+	if (c->hit || n < 1 || n > GT_MAXPOLY)
+		return;
+	/*  NaN would pass every test below; nothing is drawn of it.  */
+	for (i = 0; i < n; i++)
+		for (k = 0; k < 4; k++)
+			if (!isfinite(v[i][k]))
+				return;
+	for (i = 0; i < (n > 2? n : 1); i++) {
+		float t0 = 0, t1 = 1;
+		j = (i + 1) % n;
+		for (p = 0; p < 6; p++) {
+			float da = gt_volume(p, v[i]), db = gt_volume(p, v[j]);
+			if (da < 0 && db < 0)
+				break;
+			if (da < 0 && da / (da - db) > t0)
+				t0 = da / (da - db);
+			if (db < 0 && da / (da - db) < t1)
+				t1 = da / (da - db);
+		}
+		if (p == 6 && t0 <= t1) {
+			c->hit = 1;
+			return;
+		}
+	}
+	if (n < 3 || closed)
+		return;
+
+	memcpy(a, v, n * sizeof(a[0]));
+	for (p = 0; p < 6 && n > 0; p++) {
+		for (m = i = 0; i < n; i++) {
+			float di, dj;
+			j = (i + 1) % n;
+			di = gt_volume(p, in[i]);
+			dj = gt_volume(p, in[j]);
+			if (di >= 0 && m < GT_MAXPOLY)
+				memcpy(out[m++], in[i], sizeof(in[i]));
+			if ((di >= 0) != (dj >= 0) && m < GT_MAXPOLY) {
+				for (k = 0; k < 4; k++)
+					out[m][k] = in[i][k] + di / (di - dj) *
+					    (in[j][k] - in[i][k]);
+				m ++;
+			}
+		}
+		t = in; in = out; out = t;
+		n = m;
+	}
+	for (i = 0; i < n; i++)
+		for (k = 0; k < 3; k++)
+			in[i][k] /= in[i][3] > 0? in[i][3] : 1;
+	for (i = 0; i < n; i++)
+		for (j = (i + 1) % n, k = 0; k < 3; k++)
+			nrm[k] += in[i][(k + 1) % 3] * in[j][(k + 2) % 3] -
+			    in[i][(k + 2) % 3] * in[j][(k + 1) % 3];
+	if (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2] > 1e-8)
+		c->hit = 1;
+}
+
+/*  The same for the polygon or closed line in hx, hy, hz, hw.  */
+static void gt_pick_poly(struct gt_cx *c, int closed)
+{
+	float v[GT_MAXPOLY][4];
+	int i;
+
+	for (i = 0; i < c->nh; i++) {
+		v[i][0] = c->hx[i]; v[i][1] = c->hy[i];
+		v[i][2] = c->hz[i]; v[i][3] = c->hw[i];
+	}
+	gt_pick(c, (const float (*)[4]) v, c->nh, closed);
+}
+
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
 	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY], area2 = 0;
@@ -556,6 +658,11 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 			c->zon = c->sh_on = 0;
 			return;
 		}
+	}
+	if (c->pick) {
+		gt_pick_poly(c, 0);
+		c->zon = c->sh_on = 0;
+		return;
 	}
 	thin = ymax - ymin < 1.0;
 	if (ymin < 0) ymin = 0;
@@ -740,6 +847,13 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
 	la[3] = c->lhw;
 	lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
+	if (c->pick) {
+		float v[2][4];
+		memcpy(v[0], la, sizeof(v[0]));
+		memcpy(v[1], lb, sizeof(v[1]));
+		gt_pick(c, (const float (*)[4]) v, 2, 0);
+		return;
+	}
 	memcpy(&la[4], c->lcol, sizeof(c->lcol));
 	gt_curcol(c, &lb[4]);
 	if (gt_line_clip(la, lb)) {
@@ -894,6 +1008,13 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	float tz, float tw)
 {
 	float ax, ay;
+
+	/*  (cmov() is how text is hit: the polygon processor reports it
+	    (FB_CMOV in feedback mode), but not the characters.)  */
+	if (c->pick && (c->mode == V_POINT || c->mode == V_CMOV)) {
+		float v[1][4] = { { tx, ty, tz, tw } };
+		gt_pick(c, (const float (*)[4]) v, 1, 0);
+	}
 
 	switch (c->mode) {
 	case V_DRAW:
@@ -1191,6 +1312,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		c->nh = 0;
 		break;
 	case 0x1d:
+		if (c->mode == V_OUTLINE && c->pick)
+			gt_pick_poly(c, 1);
 		if (c->mode == V_OUTLINE)
 			gt_poly_project(c);
 		if (c->mode == V_OUTLINE && c->npoly > 1)
@@ -1457,7 +1580,7 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 	struct gt_cx *c = &g->c[g->cx];
 	int fy = GT_YSIZE - 1 - y;
 
-	if (x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1 ||
+	if (c->pick || x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1 ||
 	    x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
 		return;
 	if (c->wid >= 0 && g->wid[fy][x] != c->wid)
@@ -1603,7 +1726,7 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 	uint16_t *ix, *ip;
 	int x, y, i, n;
 
-	if (w <= 0 || h <= 0 || w > GT_XSIZE || h > GT_YSIZE)
+	if (c->pick || w <= 0 || h <= 0 || w > GT_XSIZE || h > GT_YSIZE)
 		return;
 	n = w * h;
 	CHECK_ALLOCATION(col = (uint8_t *) malloc(n * 3));
@@ -1787,7 +1910,7 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	if (y0 < 0) y0 = 0;
 	if (x1 > GT_XSIZE - 1) x1 = GT_XSIZE - 1;
 	if (y1 > GT_YSIZE - 1) y1 = GT_YSIZE - 1;
-	if (x0 > x1 || y0 > y1)
+	if (x0 > x1 || y0 > y1 || c->pick)
 		return;
 	if (c->wid < 0 && (c->reg_a & 7) &&
 	    (x1 - x0 + 1) * (y1 - y0 + 1) > GT_XSIZE * GT_YSIZE / 2)
@@ -1844,6 +1967,9 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 	struct gt_cx *c = &g->c[g->cx];
 
 	switch (var) {
+	case 0xfa1:		/*  0: pick(), gselect() or feedback() is on  */
+		c->pick = value == 0;
+		break;
 	case 0xfa2:		/*  zsource(): 0 is ZSRC_DEPTH  */
 		c->zsrc_depth = value == 0;
 		break;
@@ -1854,6 +1980,72 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 		c->ls = value & 0xffff;
 		break;
 	}
+}
+
+/*
+ *  pick(), gselect() and the name stack, as in the GM's microcode
+ *  (passthru() and ret_namestack() in gm.u): while GM variable 0xfa1 is 0
+ *  the polygon processor draws nothing but says when something reached
+ *  it, and the GM notes a hit.  The next GM function that changes the
+ *  names, or ends picking, first writes the names there were then, after
+ *  their number; so several hits in between make one record.
+ */
+void dev_sgi_gt_names(struct sgi_gt *g, int fn, unsigned name)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int i;
+
+	debugmsg(g->subsys, "", VERBOSITY_DEBUG, "context %i: function "
+	    "0x%x %u, %s%s, %i names, %i halfwords of hits", (int) g->cx, fn,
+	    name, c->pick? "picking" : "not picking", c->hit? ", a hit" : "",
+	    c->nnames, c->nhits);
+	if (fn == GT_FN_FEEDBACK) {
+		c->feedback = 1;
+		return;
+	}
+	if (c->hit && !c->feedback)
+		for (i = -1; i < c->nnames && c->nhits < GT_MAXHITS; i++)
+			c->hits[c->nhits++] = i < 0? c->nnames : c->names[i];
+	c->hit = 0;
+
+	switch (fn) {
+	case GT_FN_INITNAMES:
+		c->nnames = 0;
+		break;
+	case GT_FN_LOADNAME:
+		if (c->nnames > 0)
+			c->nnames --;
+		/*  (An empty stack gets the name, too.)  */
+		/*  FALLTHROUGH  */
+	case GT_FN_PUSHNAME:
+		if (c->nnames < GT_MAXNAMES)
+			c->names[c->nnames++] = name;
+		break;
+	case GT_FN_POPNAME:
+		if (c->nnames > 0)
+			c->nnames --;
+		break;
+	case GT_FN_ENDPICK:
+		c->feedback = 0;
+		break;
+	}
+}
+
+/*  Takes up to max bytes of context cx's records (big-endian) into p;
+    *left says how many more there are.  */
+int dev_sgi_gt_takehits(struct sgi_gt *g, int cx, uint8_t *p, int max, int *left)
+{
+	struct gt_cx *c = &g->c[cx];
+	int i, n = c->nhits < max / 2? c->nhits : max / 2;
+
+	for (i = 0; i < n; i++) {
+		p[2 * i] = c->hits[i] >> 8;
+		p[2 * i + 1] = c->hits[i];
+	}
+	c->nhits -= n;
+	memmove(c->hits, c->hits + n, c->nhits * sizeof(c->hits[0]));
+	*left = 2 * c->nhits;
+	return 2 * n;
 }
 
 /*  gmloadwid(): context cx draws only where the WID is wid.  (Not

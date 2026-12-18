@@ -233,7 +233,6 @@ void mips32_pc_to_pointers(struct cpu *);
 					    memory at GM_CXDATA_ADDR  */
 #define	GM_CXDATA_ADDR		0x00103ba8
 #define	GM_STATE_MAGIC		0x4758	/*  in our saved state, see 0xc7  */
-#define	GMRB_ENDPICK		0x43	/*  readback: endpick()'s hits  */
 
 /*
  *  Command 51 carries a request from grcond's diagnostic layer: words
@@ -351,13 +350,25 @@ struct sgi_gm_data {
 /*  Main memory, as the GM sees it  */
 
 
+/*  Page by page: memory_rw() stops the emulator if a write crosses the end
+    of one of its blocks of memory, and only looks for translated code to
+    throw away in the first page.  */
 static void gm_mem(struct sgi_gm_data *d, uint32_t paddr, void *buf,
 	size_t len, int writeflag)
 {
 	struct cpu *cpu = d->machine->cpus[0];
+	unsigned char *p = buf;
 
-	cpu->memory_rw(cpu, cpu->mem, paddr, (unsigned char *) buf, len,
-	    writeflag? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
+	while (len > 0) {
+		size_t n = 0x1000 - (paddr & 0xfff);
+		if (n > len)
+			n = len;
+		cpu->memory_rw(cpu, cpu->mem, paddr, p, n,
+		    writeflag? MEM_WRITE : MEM_READ, PHYSICAL | NO_EXCEPTIONS);
+		paddr += n;
+		p += n;
+		len -= n;
+	}
 }
 
 static uint32_t gm_rd32(struct sgi_gm_data *d, uint32_t paddr)
@@ -709,11 +720,50 @@ static void gm_msg(struct sgi_gm_data *d, uint32_t code, const void *data,
 		memcpy(m->data, data, len);
 }
 
+static uint32_t gm_cxbuf_of(struct sgi_gm_data *d, uint32_t cx);
+
+/*
+ *  A message 61 (context, last) is about to go to the host: the next
+ *  piece of that context's hits goes to the first half of its readback
+ *  buffer, with its byte count at +4 and the bytes from +8.  The kernel
+ *  copies it to the pick buffer, as much as fits (it tells endpick() if
+ *  not all did), before it takes another message.  Returns last: the one
+ *  with nothing more to follow, which wakes the program.  Without a usable
+ *  buffer the hits are dropped, and the message is the last.
+ */
+static int gm_fbdata(struct sgi_gm_data *d, uint32_t cx)
+{
+	uint8_t b[GM_CXBUF_HALF - 8];
+	uint32_t buf = gm_cxbuf_of(d, cx);
+	int n = 0, left = 0;
+
+	if (d->gt != NULL && cx < GM_NCX) {
+		n = dev_sgi_gt_takehits(d->gt, cx, b, sizeof(b), &left);
+		if (buf == 0 || (uint64_t) buf + GM_CXBUF_HALF >
+		    (uint64_t) d->machine->physical_ram_in_mb << 20) {
+			while (left > 0)
+				dev_sgi_gt_takehits(d->gt, cx, b, sizeof(b),
+				    &left);
+			n = 0;
+		}
+	}
+	if (buf == 0)
+		return 1;
+	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "context %i: %i bytes of "
+	    "hits, %i more", (int) cx, n, left);
+	if (n > 0)
+		gm_mem(d, buf + 8, b, n, 1);
+	gm_wr32(d, buf + 4, n);
+	gm_wr32(d, buf, 1);
+	return left == 0;
+}
+
 /*  Gives the host the next message, when it has taken the one before.  */
 static void gm_msg_deliver(struct sgi_gm_data *d)
 {
 	uint32_t a = GMCOMM_ADDR + GMCOMM_MSG;
 	struct gm_msg *m;
+	int more = 0;
 
 	if (d->msgq_n == 0 || gm_rd32(d, a) != 0)
 		return;
@@ -722,6 +772,10 @@ static void gm_msg_deliver(struct sgi_gm_data *d)
 	d->msgq_head = (d->msgq_head + 1) % GM_MSGQ;
 	d->msgq_n--;
 
+	if (m->code == GMMSG_FBDATA) {
+		m->data[7] = gm_fbdata(d, m->data[3]);
+		more = !m->data[7];
+	}
 	gm_wr32(d, a + 4, m->code);
 	gm_wr32(d, a + 8, m->len);
 	if (m->len > 0)
@@ -729,6 +783,11 @@ static void gm_msg_deliver(struct sgi_gm_data *d)
 	gm_wr32(d, a, 1);
 	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "message %i to the host",
 	    (int) m->code);
+	if (more) {
+		uint8_t next[8];
+		memcpy(next, m->data, sizeof(next));
+		gm_msg(d, GMMSG_FBDATA, next, sizeof(next));
+	}
 	if (d->intr != NULL)
 		d->intr(d->intr_extra, 2);
 }
@@ -756,14 +815,14 @@ static void dram_wr32(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
  *  known yet, so the answer is all zeros.
  */
 /*
- *  The readback buffer of the current context, from the table in the GM
+ *  The readback buffer of a context, from the table in the GM
  *  status block, or 0 if it is not one: 0 for a context that IRIX has not
  *  set up yet, where the writes would land on the exception vectors and
  *  crash the kernel.
  */
-static uint32_t gm_cxbuf(struct sgi_gm_data *d)
+static uint32_t gm_cxbuf_of(struct sgi_gm_data *d, uint32_t cx)
 {
-	uint32_t cx = dram_rd32(d, GMDRAM_CX), buf;
+	uint32_t buf;
 	uint64_t ram = (uint64_t) d->machine->physical_ram_in_mb << 20;
 
 	if (cx >= 16)
@@ -776,6 +835,12 @@ static uint32_t gm_cxbuf(struct sgi_gm_data *d)
 		return 0;
 	}
 	return buf;
+}
+
+/*  The same, of the current context.  */
+static uint32_t gm_cxbuf(struct sgi_gm_data *d)
+{
+	return gm_cxbuf_of(d, dram_rd32(d, GMDRAM_CX));
 }
 
 static void gm_readback(struct sgi_gm_data *d, uint32_t what)
@@ -974,22 +1039,24 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
 	gm_msg_deliver(d);
 }
 
-/*  A GM command (opcode 0x37), with the halfwords sent before it.  */
 /*
- *  endpick() (readback 0x43): the hits go to the pick buffer in pieces,
- *  each a message 61 (context, last) with its byte count at +4 of the
- *  context's readback buffer and the bytes from +8; the last wakes the
- *  context.  Picking is not emulated: no hits.
+ *  endpick() and the like (GM function 0x43): the hits, in one or more
+ *  messages 61, see gm_fbdata().  (The real GM sends each record when it
+ *  is made.)  libgl also ends picking for a moment around functions that
+ *  read something back.  feedback()'s data is not emulated: none.
  */
 static void gm_endpick(struct sgi_gm_data *d)
 {
-	uint32_t cx = dram_rd32(d, GMDRAM_CX), buf = gm_cxbuf(d);
+	uint32_t cx = dram_rd32(d, GMDRAM_CX);
 	uint8_t reply[8];
 
-	if (buf == 0)
+	/*  The message goes out even if there is no readback buffer, or the
+	    program would sleep in the kernel for ever.  (IRIX has its own
+	    pointers to the 16 buffers, set at boot with the GM's table.)  */
+	if (cx >= GM_NCX)
 		return;
-	gm_wr32(d, buf + 4, 0);
-	gm_wr32(d, buf, 1);
+	if (d->gt != NULL)
+		dev_sgi_gt_names(d->gt, GT_FN_ENDPICK, 0);
 	memset(reply, 0, sizeof(reply));
 	reply[3] = cx;
 	reply[7] = 1;
@@ -1023,6 +1090,7 @@ static void gm_clearvalue(struct sgi_gm_data *d, uint32_t code)
 	d->clr_state = 0;
 }
 
+/*  A GM command (opcode 0x37), with the halfwords sent before it.  */
 static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 {
 	uint32_t cx = dram_rd32(d, GMDRAM_CX);
@@ -1112,10 +1180,20 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
 			break;
 		}
-		if (d->p->gmarg_n > 0 && d->p->gmarg[0] == GMRB_ENDPICK) {
+		if (d->p->gmarg_n > 0 && d->p->gmarg[0] == GT_FN_ENDPICK) {
 			gm_endpick(d);
 			d->p->gmarg_n = 0;
 			return;
+		}
+		if (d->p->gmarg_n > 0 && (d->p->gmarg[0] == GT_FN_INITNAMES ||
+		    d->p->gmarg[0] == GT_FN_LOADNAME ||
+		    d->p->gmarg[0] == GT_FN_PUSHNAME ||
+		    d->p->gmarg[0] == GT_FN_POPNAME ||
+		    d->p->gmarg[0] == GT_FN_FEEDBACK)) {
+			if (d->gt != NULL)
+				dev_sgi_gt_names(d->gt, d->p->gmarg[0],
+				    d->p->gmarg_n > 1? d->p->gmarg[1] : 0);
+			break;		/*  libgl doesn't wait  */
 		}
 		gm_readback(d, d->p->gmarg_n > 0? d->p->gmarg[0] : 0);
 		break;
@@ -1699,9 +1777,17 @@ void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d)
 		what = GT_DMA_NORMAL;
 		break;
 	default:
+		/*  bgnpolygon()'s flag, in libgl's data, may not be in this
+		    CPU's TLB (more so with 4 CPUs, where a process moves
+		    between them): then the guest takes the miss as above,
+		    or the polygon would lose its first vertex.  */
+		if (!gm_vread(cpu, GM_DMA_FIRSTFLAG, b, 4)) {
+			uint64_t paddr;
+			cpu->translate_v2p(cpu, GM_DMA_FIRSTFLAG, &paddr, 0);
+			return;
+		}
 		what = GT_DMA_VERTEX;
-		if (gm_vread(cpu, GM_DMA_FIRSTFLAG, b, 4) &&
-		    (b[0] | b[1] | b[2] | b[3]) != 0)
+		if ((b[0] | b[1] | b[2] | b[3]) != 0)
 			what = GT_DMA_POLYVERTEX;
 	}
 	dev_sgi_gt_dma(d->gt, what, v, f->n);
