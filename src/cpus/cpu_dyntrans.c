@@ -360,6 +360,7 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 		 *
 		 *  (This is the core dyntrans loop.)
 		 */
+		bool extended = false;
 		n_instrs = 0;
 
 		for (;;) {
@@ -397,9 +398,26 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 			I; I; I; I; I;   I; I; I; I; I;
 
 			cpu->n_translated_instrs += 120;
-			if (cpu->n_translated_instrs >= cpu->dyntrans_chunk
-			    || about_to_enter_single_step)
+			if (about_to_enter_single_step)
 				break;
+			if (cpu->n_translated_instrs >= cpu->dyntrans_chunk) {
+				/*  Not in the middle of something that the
+				    other CPUs should see done as a whole
+				    (if this is the end of a full turn):  */
+				if (cpu->locks_held > 0 &&
+				    cpu->dyntrans_chunk ==
+				    N_SAFE_DYNTRANS_LIMIT &&
+				    cpu->n_translated_instrs <
+				    N_SAFE_DYNTRANS_LIMIT + N_LOCKED_EXTRA) {
+					extended = true;
+					continue;
+				}
+				/*  (The ticks count the extra ones too:)  */
+				if (extended && !cpu->wants_to_idle)
+					cpu->dyntrans_chunk =
+					    cpu->n_translated_instrs;
+				break;
+			}
 		}
 	}
 

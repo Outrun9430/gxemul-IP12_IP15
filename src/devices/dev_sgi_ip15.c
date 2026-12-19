@@ -120,6 +120,7 @@
 #include "machine.h"
 #include "memory.h"
 #include "misc.h"
+#include "thirdparty/mips_cpuregs.h"
 
 
 #define	IP15_CPU_BASE		0x1c000000ULL
@@ -365,6 +366,7 @@ struct ip15_data {
 
 	uint8_t		switches;
 	uint8_t		*locks;		/*  a bit for each word  */
+	struct cpu	**lock_cpu;	/*  who has it (with several CPUs)  */
 
 	struct ip15_scsi {
 		struct ip15_data *d;
@@ -1256,6 +1258,53 @@ static void ip15_enet_mem(void *extra, uint32_t addr, unsigned char *buf,
 }
 
 
+/*
+ *  A lock of the lock array is taken by a CPU, or freed (cpu is NULL).
+ *
+ *  On the real machine the CPUs run at the same time, and what one does
+ *  with a lock held is soon done.  Here they run in turn, thousands of
+ *  instructions each, and the others could run for long in the middle of
+ *  it.  IRIX 3.3's kernel doesn't expect that: wmq_put_event() wakes the
+ *  window server (selwakeup()) just before it stores the index that tells
+ *  it of the new event.  If its CPU's turn ended in between, the server ran
+ *  on another CPU, found nothing (gsc_qcheck() compares the queue's indexes
+ *  without taking the lock) and slept again: the event was lost, and the
+ *  program that waited for the graphics hung until the next input.
+ *  wmq_put_event() has a lock all the while, so a CPU's turn doesn't end
+ *  while it has any (see locks_held).  Locks that a user program takes don't
+ *  count: it can be switched out with one at any time, also on the real
+ *  machine, and one that polls with a lock would use up the extra
+ *  instructions.
+ *
+ *  At most N_LOCKED_EXTRA (2400) more are run.  With 4 CPUs under load,
+ *  wmq_put_event() had its lock for up to 915 instructions (17311 events),
+ *  and 99.9% of the turns that ended later for a lock needed less than 2400;
+ *  a few other locks are held for up to 52000.  At the limit the turn ends
+ *  as it would without this, so an event can still be lost then, rarely.
+ *  So it can in a turn that ends early for an interrupt to another CPU or a
+ *  device event, or that counts instructions exactly or gathers statistics:
+ *  those don't look at the locks.
+ *
+ *  (Turns of 4000 or 2500 instructions still lost events.  Turns of 960
+ *  didn't, but the CPU that has the SCSI interrupt then takes the interrupts
+ *  of commands that another CPU polls for, as a disk here answers at once,
+ *  and IRIX didn't boot with 4 CPUs.)
+ */
+static void lock_owner(struct ip15_data *d, uint32_t i, struct cpu *cpu)
+{
+	if (d->nboards < 2)
+		return;
+	if (d->lock_cpu[i] != NULL)
+		d->lock_cpu[i]->locks_held --;
+	if (cpu != NULL &&
+	    cpu->cd.mips.coproc[0]->reg[COP0_STATUS] & MIPS1_SR_KU_CUR)
+		cpu = NULL;
+	if (cpu != NULL)
+		cpu->locks_held ++;
+	d->lock_cpu[i] = cpu;
+}
+
+
 static uint32_t ip15_unknown_read(struct cpu *cpu, struct ip15_data *d,
 	uint32_t addr)
 {
@@ -1336,6 +1385,8 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 		uint32_t i = (addr & (LOCK_LENGTH - 1)) / 4;
 		int taken = (d->locks[i / 8] >> (i % 8)) & 1;
 		d->locks[i / 8] |= 1 << (i % 8);
+		if (!taken)
+			lock_owner(d, i, cpu);
 		return taken? LOCK_TAKEN : 0;
 	}
 
@@ -1484,8 +1535,10 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 		uint32_t i = (addr & (LOCK_LENGTH - 1)) / 4;
 		if (word & mask & LOCK_TAKEN)
 			d->locks[i / 8] |= 1 << (i % 8);
-		else if (mask & LOCK_TAKEN)
+		else if (mask & LOCK_TAKEN) {
 			d->locks[i / 8] &= ~(1 << (i % 8));
+			lock_owner(d, i, NULL);
+		}
 		return;
 	}
 
@@ -1863,6 +1916,8 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	}
 
 	CHECK_ALLOCATION(d->locks = (uint8_t *) calloc(LOCK_LENGTH / 32, 1));
+	CHECK_ALLOCATION(d->lock_cpu = (struct cpu **) calloc(LOCK_LENGTH / 4,
+	    sizeof(struct cpu *)));
 
 	/*  The IO3's monitor (see mkioprom.py in the IP15 notes):  */
 	if (machine->tc_rom_filename[0] != NULL) {
