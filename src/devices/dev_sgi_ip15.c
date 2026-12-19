@@ -332,6 +332,7 @@ struct ip15_board {
 	uint8_t		led;
 
 	struct scn2681_data *duart[2];
+	int		duart_asserted;		/*  a bit for each  */
 
 	/*  The 8254, which counts its CPU's instructions (see below):  */
 	struct pit_counter pit[3];
@@ -345,7 +346,8 @@ struct ip15_board {
 	/*  The sync bus controller:  */
 	int		sbcc_asserted;	/*  its levels 3, 4, 5, 7, 8: bits 0-4  */
 
-	/*  The CPU's interrupts 2 to 7, which the timer and the SBCC share:  */
+	/*  The CPU's interrupts 2 to 7, which the timer, the SBCC and the
+	    DUARTs share:  */
 	struct interrupt irq_line[8];
 	int		lines_asserted;
 	uint32_t	sbcc[0x100 / 4];
@@ -443,8 +445,11 @@ static struct ip15_board *ip15_board(struct ip15_data *d, struct cpu *cpu)
  *  The CPU's interrupt lines: timer 0 is its interrupt 4 (IRIX's level 5),
  *  timer 1 its interrupt 6 (level 7), and the SBCC's levels 3, 4, 5, 7 and
  *  8 are its interrupts 2, 3, 4, 6 and 7.  IRIX has the other CPUs' sync
- *  bus interrupts at level 5 too, with timer 0: a line is asserted while
- *  any of its sources is.
+ *  bus interrupts at level 5 too, with timer 0, and the graphics' at level
+ *  4, with the two DUARTs: a line is asserted while any of its sources is.
+ *  (IRIX looks at the DUARTs before the SBCC.  If the end of a graphics
+ *  interrupt turned off a DUART's that came in between, the DUART would not
+ *  ask again, and the keyboard and the mouse would be dead.)
  */
 static void board_lines(struct ip15_board *d)
 {
@@ -455,6 +460,8 @@ static void board_lines(struct ip15_board *d)
 		want |= 1 << 4;
 	if (d->timer_asserted[1])
 		want |= 1 << 6;
+	if (d->duart_asserted)
+		want |= 1 << 3;
 	for (i = 0; i < 5; i++)
 		if (d->sbcc_asserted & (1 << i))
 			want |= 1 << sbcc_line[i];
@@ -467,6 +474,20 @@ static void board_lines(struct ip15_board *d)
 			INTERRUPT_DEASSERT(d->irq_line[i]);
 	}
 	d->lines_asserted = want;
+}
+
+static void ip15_duart_assert(struct interrupt *interrupt)
+{
+	struct ip15_board *b = (struct ip15_board *) interrupt->extra;
+	b->duart_asserted |= interrupt->line;
+	board_lines(b);
+}
+
+static void ip15_duart_deassert(struct interrupt *interrupt)
+{
+	struct ip15_board *b = (struct ip15_board *) interrupt->extra;
+	b->duart_asserted &= ~interrupt->line;
+	board_lines(b);
 }
 
 
@@ -1905,13 +1926,25 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 		CHECK_ALLOCATION(b->stag = (uint32_t *) calloc(IP7STAG_WORDS,
 		    4));
 
-		/*  The other CPUs' DUARTs have nothing connected:  */
-		if (i > 0) {
-			snprintf(tmpstr, sizeof(tmpstr), "%s.3", path);
-			b->duart[0] = dev_scn2681_init(machine, tmpstr,
-			    NULL, 0, NULL, 0);
-			b->duart[1] = dev_scn2681_init(machine, tmpstr,
-			    NULL, 0, NULL, 0);
+		/*  DUART 0 has the keyboard and the mouse, DUART 1 the
+		    console (serial port 1) and serial port 2.  The other
+		    CPUs' DUARTs have nothing connected:  */
+		for (k = 1; k >= 0; k--) {
+			struct interrupt templ;
+			int serial = i == 0 && k == 1;
+
+			snprintf(tmpstr, sizeof(tmpstr), "%s.ip15.duart%i",
+			    path, k);
+			memset(&templ, 0, sizeof(templ));
+			templ.line = 1 << k;
+			templ.name = tmpstr;
+			templ.extra = b;
+			templ.interrupt_assert = ip15_duart_assert;
+			templ.interrupt_deassert = ip15_duart_deassert;
+			interrupt_handler_register(&templ);
+			b->duart[k] = dev_scn2681_init(machine, tmpstr,
+			    serial? "serial port 1" : NULL, serial,
+			    serial? "serial port 2" : NULL, 0);
 		}
 	}
 
@@ -1944,15 +1977,9 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	if (getenv("GXEMUL_IP15_SWITCHES") != NULL)
 		d->switches = strtoul(getenv("GXEMUL_IP15_SWITCHES"), NULL, 0);
 
-	snprintf(tmpstr, sizeof(tmpstr), "%s.3", cpu_path);
-	/*  DUART 0 has the keyboard and the mouse, DUART 1 the console
-	    (serial port 1) and serial port 2:  */
-	d->duart[1] = dev_scn2681_init(machine, tmpstr,
-	    "serial port 1", 1, "serial port 2", 0);
-	d->duart[0] = dev_scn2681_init(machine, tmpstr, NULL, 0, NULL, 0);
+	d->duart[0] = d->board[0].duart[0];
+	d->duart[1] = d->board[0].duart[1];
 	dev_scn2681_set_paced(d->duart[1], 1);
-	d->board[0].duart[0] = d->duart[0];
-	d->board[0].duart[1] = d->duart[1];
 
 	/*  The CPU board sees the first 32 MB of memory at 0x10000000:  */
 	direct = (uint64_t) machine->physical_ram_in_mb << 20;
