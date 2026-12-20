@@ -147,6 +147,10 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GM_DRAM_SIZE		0x100000
 #define	GMDRAM_CX		0x3120
 #define	GMSTAT_CXBUF		88	/*  16 context buffers (physical)  */
+#define	GMSTAT_RVSTATE		172	/*  the raster board: 1 is the GT's
+					    (RV1), as _RVsetHostGlobal() in
+					    gm.u sets it; libgl asks IRIX for
+					    it, and clears z only with it  */
 #define	GMSTAT_STOREBUF		152	/*  store_cx_buf (physical), for 0xc7  */
 #define	GMSTAT_STORESIZE	156	/*  its size (16384)  */
 #define	GMSTAT_CURX		4	/*  the cursor's position (the kernel)  */
@@ -184,14 +188,14 @@ void mips32_pc_to_pointers(struct cpu *);
 					    then the record (see 0xc7)  */
 #define	GMFN_LOADSTATE2		0x41	/*  its record 65: cx, bytes, data  */
 #define	GMFN_CURSORCOLOR	0x19	/*  gl_cursormapcolor  */
-#define	GMFN_SWAP		0x0a	/*  swapbuffers (kernel): 0, mode, ?  */
+#define	GMFN_SWAP		0x0a	/*  swapbuffers (kernel): 0, mode, bank  */
 #define	GMFN_INPUTCX		0x46	/*  gl_gminputcontext: cx; no answer  */
 #define	GMFN_AUXCOLOR		0x14	/*  gl_auxmapcolor (overlay)  */
 #define	GMFN_AUXMODE		0x26	/*  gl_auxresolve: aux planes shown  */
 #define	GMFN_LOADCURSOR		0x27	/*  gl_loadcursor: 0x400, glyph  */
 #define	GMCMD_REGISTER		0x16	/*  reg, 0, value (hi, lo)  */
 #define	GMCMD_MODE		0x07	/*  value (hi, lo): zbuffer() and more  */
-#define	GMCMD_CZCLEAR		0x10	/*  czclear(): r, g, b, a  */
+#define	GMCMD_CZCLEAR		0x10	/*  the value to clear to, low byte first  */
 #define	GMCMD_BITMAP		0x65	/*  a character's bitmap (charstr)  */
 #define	GMCMD_VARIABLE		0x08	/*  a GM variable: number, value  */
 #define	GMCMD_CLEAR		0x0d	/*  x0, y0+0x400, x1, y1+0x400, 0, 0  */
@@ -293,11 +297,6 @@ struct sgi_gm_data {
 
 	uint32_t	unknown_regs[16];
 
-	/*  GM command 0x10's value, until it is known what it clears
-	    (see gm_clearvalue()): 1 after it, 2 after register 0 got
-	    0xffffff.  */
-	int		clr_state;
-	uint8_t		clr_rgb[3];
 	uint8_t		*dram;		/*  GM_DRAM_SIZE bytes  */
 
 	/*  The pipe: the token being written, and the GM's own command
@@ -1064,32 +1063,6 @@ static void gm_endpick(struct sgi_gm_data *d)
 	gm_msg_deliver(d);
 }
 
-/*
- *  GM command 0x10 is the value to clear to, four bytes: czclear()'s colour
- *  (r, g, b, a), or zclear()'s z (0xffffff: ff ff ff 0).  libgl then sets
- *  register 0 to 0xffffff, and for czclear() once more to 0xffffffff; what
- *  comes next says which it was.  The emulator clears the viewport then.
- */
-static void gm_clearvalue(struct sgi_gm_data *d, uint32_t code)
-{
-	uint32_t v;
-
-	if (code == GMCMD_REGISTER && d->p->gmarg_n >= 4 && d->p->gmarg[0] == 0) {
-		v = (d->p->gmarg[2] << 16) | d->p->gmarg[3];
-		if (d->clr_state == 1 && v == 0x00ffffff) {
-			d->clr_state = 2;
-			return;
-		}
-		if (d->clr_state == 2 && v == 0xffffffff) {
-			dev_sgi_gt_czclear(d->gt, d->clr_rgb, 1);
-			d->clr_state = 0;
-			return;
-		}
-	}
-	dev_sgi_gt_czclear(d->gt, d->clr_rgb, d->clr_state == 1);
-	d->clr_state = 0;
-}
-
 /*  A GM command (opcode 0x37), with the halfwords sent before it.  */
 static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 {
@@ -1105,9 +1078,6 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	    " %i args:%s%s", code, (int) cx, d->p->gmarg_n, args,
 	    d->p->gmarg_n > 12? " ..." : "");
 
-	if (d->clr_state != 0)
-		gm_clearvalue(d, code);
-
 	switch (code) {
 	case GMCMD_READBACK:
 		/*  A GM function: the first argument says which.  */
@@ -1117,9 +1087,10 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    d->p->gmarg_n - 2);
 			break;
 		}
-		if (d->p->gmarg_n >= 3 && d->p->gmarg[0] == GMFN_SWAP) {
+		if (d->p->gmarg_n >= 4 && d->p->gmarg[0] == GMFN_SWAP) {
 			if (d->gt != NULL)
-				dev_sgi_gt_swap(d->gt, d->p->gmarg[2]);
+				dev_sgi_gt_swap(d->gt, d->p->gmarg[2],
+				    d->p->gmarg[3] != 0);
 			gm_readback(d, GMFN_SWAP);
 			/*  The kernel sleeps (gfx_lock and the GL mode lock
 			    held) until the swap is done, which is at the
@@ -1208,12 +1179,11 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 			    (d->p->gmarg[0] << 16) | d->p->gmarg[1]);
 		break;
 	case GMCMD_CZCLEAR:
-		if (d->p->gmarg_n >= 3 && d->gt != NULL) {
-			d->clr_rgb[0] = d->p->gmarg[0];
-			d->clr_rgb[1] = d->p->gmarg[1];
-			d->clr_rgb[2] = d->p->gmarg[2];
-			d->clr_state = 1;
-		}
+		if (d->p->gmarg_n >= 4 && d->gt != NULL)
+			dev_sgi_gt_clearvalue(d->gt, (d->p->gmarg[0] & 0xff) |
+			    (d->p->gmarg[1] & 0xff) << 8 |
+			    (d->p->gmarg[2] & 0xff) << 16 |
+			    (uint32_t) (d->p->gmarg[3] & 0xff) << 24);
 		break;
 	case GMCMD_BITMAP:
 	case GMCMD_CHARMAP:
@@ -1998,6 +1968,7 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 	}
 	if (d->running && d->ucode_ticks > 0 && --d->ucode_ticks == 0) {
 		gm_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_UCODE_MAGIC);
+		gm_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_RVSTATE, 1);
 		gm_msg(d, GMMSG_UCODEUP, NULL, 0);
 		d->wake_hold = 0;
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
