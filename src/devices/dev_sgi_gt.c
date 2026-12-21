@@ -180,6 +180,7 @@ struct gt_cx {
 	int		clr_pend;	/*  token 0x23 seen, see gt_clear23()  */
 	uint16_t	ls;		/*  the line style (GM variable 0xfaa)  */
 	int		lsrep;		/*  pixels a bit of it (0xfa6 + 1)  */
+	int		lw;		/*  linewidth() (0xfa7), 1 to GT_MAXLW  */
 	int		zon;		/*  the primitive has a z plane:  */
 	double		za, zb, zc;	/*  z = za x + zb y + zc, as in zbuf,  */
 	double		zmin, zmax;	/*  kept to its vertices' range  */
@@ -299,6 +300,9 @@ static void gt_warn(const char *fmt, ...)
  */
 #define	GT_ZMAX		0x7fffff
 
+/*  The widest line drawn (linewidth()'s values are guest halfwords).  */
+#define	GT_MAXLW	256
+
 static void gt_reset_cx(struct gt_cx *c)
 {
 	int i;
@@ -316,6 +320,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->wmask = GT_CMAPSIZE - 1;
 	c->ls = 0xffff;
 	c->lsrep = 1;
+	c->lw = 1;
 	c->wid = -1;
 	c->auxmode = GT_AUXMODE;
 	c->go[3] = 1.0;
@@ -550,18 +555,38 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	gt_dirty(g, x0, fy, x1, fy);
 }
 
+/*
+ *  A line w pixels wide.  SGI's Graphics Library Programming Guide (vol. I,
+ *  2.1.3) measures the width along x or y, whichever the line's ends differ
+ *  less in: each pixel of the one-pixel line becomes w pixels in that
+ *  direction.  The rest is inferred: the w pixels run from w / 2 below (or
+ *  left of) the line's pixel (libgl sends w / 2 in GM variable 0xf96), so
+ *  an even width has its extra pixel below or left; the ends are square,
+ *  with no caps, and lines meet without joins; the line style counts the
+ *  steps along the line, and a step's w pixels are drawn or not together.
+ *  A line as long in x as in y is widened in y.
+ */
 static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
-	float fx1, float fy1)
+	float fx1, float fy1, int w)
 {
 	int x0 = (int) (fx0 + 0.5), y0 = (int) (fy0 + 0.5);
 	int x1 = (int) (fx1 + 0.5), y1 = (int) (fy1 + 0.5);
 	int dx = abs(x1 - x0), dy = -abs(y1 - y0);
 	int sx = x0 < x1? 1 : -1, sy = y0 < y1? 1 : -1, err = dx + dy, n = 0, e2;
+	int xmajor = dx >= -dy, k;
 
 	for (;;) {
 		/*  The line style: bit 15 first, lsrep pixels a bit.  */
-		if (c->ls & (0x8000 >> ((n / c->lsrep) & 15)))
-			gt_span(g, c, x0, x0, y0);
+		if (c->ls & (0x8000 >> ((n / c->lsrep) & 15))) {
+			if (w <= 1)
+				gt_span(g, c, x0, x0, y0);
+			else if (xmajor)
+				for (k = 0; k < w; k++)
+					gt_span(g, c, x0, x0, y0 - w / 2 + k);
+			else
+				gt_span(g, c, x0 - w / 2, x0 - w / 2 + w - 1,
+				    y0);
+		}
 		if ((x0 == x1 && y0 == y1) || ++n > 4 * (GT_XSIZE + GT_YSIZE))
 			break;
 		e2 = 2 * err;		/*  both tests on the same error  */
@@ -790,7 +815,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 			flat = 0;
 	if ((spans == 0 && ((thin && fabsf(area2) > 0.02) || flat)) || (flat && k == 0))
 		for (i = 0, j = n - 1; i < n; j = i++)
-			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i]);
+			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i], 1);
 	c->zon = 0;
 	c->sh_on = 0;
 }
@@ -910,19 +935,33 @@ static void gt_curcol(struct gt_cx *c, float *col)
 	col[3] = c->ci;
 }
 
+/*  How a value that goes from 0 at a to 1 at b changes in x and y on a
+    line: along its major axis only, as its pixels step (so that the w
+    pixels across a wide line have the same colour and z).  */
+static void gt_line_grad(double dx, double dy, double *gx, double *gy)
+{
+	*gx = *gy = 0.0;
+	if (fabs(dx) >= fabs(dy)) {
+		if (fabs(dx) > 1e-3)
+			*gx = 1.0 / dx;
+	} else if (fabs(dy) > 1e-3)
+		*gy = 1.0 / dy;
+}
+
 /*  With Gouraud shading, a line's colour goes from ca at a to cb at b.  */
 static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
 	float bx, float by, const float *cb)
 {
-	float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+	double gx, gy;
 	int i;
 
 	c->sh_on = 0;
-	if (!c->gouraud || l2 < 1e-6)
+	gt_line_grad(bx - ax, by - ay, &gx, &gy);
+	if (!c->gouraud || (gx == 0.0 && gy == 0.0))
 		return;
 	for (i = 0; i < 4; i++) {
 		float d = cb[i] - ca[i];
-		c->sa[i] = d * dx / l2; c->sb[i] = d * dy / l2;
+		c->sa[i] = d * gx; c->sb[i] = d * gy;
 		c->sc[i] = ca[i] - c->sa[i] * ax - c->sb[i] * ay;
 	}
 	c->sh_on = 1;
@@ -932,10 +971,11 @@ static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
 static void gt_linez(struct gt_cx *c, float ax, float ay, float az,
 	float bx, float by, float bz)
 {
-	double dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy, a, b;
+	double a, b;
 
-	a = l2 < 1e-6? 0.0 : (bz - az) * dx / l2;
-	b = l2 < 1e-6? 0.0 : (bz - az) * dy / l2;
+	gt_line_grad(bx - ax, by - ay, &a, &b);
+	a *= (double) bz - az;
+	b *= (double) bz - az;
 	gt_zplane(c, a, b, az - a * ax - b * ay, az < bz? az : bz,
 	    az < bz? bz : az);
 }
@@ -964,7 +1004,7 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
 		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
 		gt_linez(c, ax, ay, la[2] / la[3], bx, by, lb[2] / lb[3]);
-		gt_line(g, c, ax, ay, bx, by);
+		gt_line(g, c, ax, ay, bx, by, c->lw);
 		c->sh_on = c->zon = 0;
 	}
 }
@@ -1466,7 +1506,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
 				    c->px[i], c->py[i], c->pcol[i]);
 				gt_line(g, c, c->px[j], c->py[j], c->px[i],
-				    c->py[i]);
+				    c->py[i], c->lw);
 				c->sh_on = 0;
 			}
 		c->mode = V_MOVE;
@@ -2146,6 +2186,9 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 		break;
 	case 0xfaa:		/*  setlinestyle(): the pattern  */
 		c->ls = value & 0xffff;
+		break;
+	case 0xfa7:		/*  linewidth(): 0 for 1, else 2 and more  */
+		c->lw = value < 2? 1 : value > GT_MAXLW? GT_MAXLW : (int) value;
 		break;
 	}
 }
