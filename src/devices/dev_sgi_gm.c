@@ -1752,7 +1752,7 @@ void dev_sgi_gm_gtdma(struct cpu *cpu, struct sgi_gm_data *d)
 	switch (f->kind) {
 	case DMA_COLOR:
 		if (f->type == T_F)
-			for (i = 0; i < 3; i++)
+			for (i = 0; i < f->n; i++)
 				v[i] *= 255.0;
 		what = GT_DMA_COLOR;
 		break;

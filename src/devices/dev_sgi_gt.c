@@ -120,8 +120,10 @@ struct gt_cx {
 	int		auxmode;	/*  its window's auxmode[]  */
 	uint8_t		cur[3], alpha;	/*  the current colour: clear(), text
 					    and what is not lit  */
-	uint8_t		rgb[3];		/*  what is drawn now: cur, or a lit
-					    vertex's colour  */
+	uint8_t		rgb[4];		/*  what is drawn now: cur and alpha,
+					    or a lit vertex's colour  */
+	float		malpha;		/*  the diffuse colour's alpha, which
+					    is a lit vertex's  */
 	uint8_t		mask[3], amask;
 	int		mode;
 	float		lx, ly;		/*  the last vertex, on the screen  */
@@ -130,7 +132,8 @@ struct gt_cx {
 	float		hx[GT_MAXPOLY], hy[GT_MAXPOLY], hw[GT_MAXPOLY];
 	float		hz[GT_MAXPOLY], pz[GT_MAXPOLY];
 	float		hcol[GT_MAXPOLY][4], pcol[GT_MAXPOLY][4];
-					/*  each vertex's r, g, b, index  */
+					/*  each vertex's r, g, b, and index
+					    or alpha (gt_curcol())  */
 	int		nh;		/*  vertices, homogeneous (before clipping)  */
 	float		lhx, lhy, lhw, lhz;	/*  the last vertex, homogeneous  */
 	float		lcol[4];	/*  and its colour  */
@@ -184,6 +187,13 @@ struct gt_cx {
 	uint16_t	ls;		/*  the line style (GM variable 0xfaa)  */
 	int		lsrep;		/*  pixels a bit of it (0xfa6 + 1)  */
 	int		lw;		/*  linewidth() (0xfa7), 1 to GT_MAXLW  */
+	/*  linesmooth(), pntsmooth() and subpixel(), see gt_aaline():  */
+	int		aaline, aapoint, subpix;	/*  attributes 11,
+					    12 and 16  */
+	int		aaline_ci;	/*  GM variable 0xfa3 is 0  */
+	int		cov;		/*  gt_span() draws a pixel of one,
+					    covered so much: 1 to 255; 0: all
+					    of the pixel, not a smooth one  */
 	int		zon;		/*  the primitive has a z plane:  */
 	double		za, zb, zc;	/*  z = za x + zb y + zc, as in zbuf,  */
 	double		zmin, zmax;	/*  kept to its vertices' range  */
@@ -236,6 +246,10 @@ struct sgi_gt {
 	int16_t		ci_y0[GT_CMAPSIZE], ci_y1[GT_CMAPSIZE];
 	int		cmap_y0, cmap_y1;		/*  the rows to repaint  */
 	uint32_t	zbuf[GT_YSIZE][GT_XSIZE];	/*  0 .. GT_ZMAX  */
+	/*  A blended polygon draws no pixel twice: once is its number (0:
+	    not one), in onceid where it has drawn.  */
+	uint32_t	once, lastonce;
+	uint32_t	onceid[GT_YSIZE][GT_XSIZE];
 
 	/*  The cursor: 64 x 64, two planes, rows from the top; colour 0
 	    is transparent.  Its hot spot is pixel (32, 32).  */
@@ -330,6 +344,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	for (i = 0; i < 4; i++)
 		c->pinv[i][i] = 1.0;
 	c->att[0] = 1.0;
+	c->malpha = 1.0;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
 	c->my0 = 0; c->my1 = GT_YSIZE - 1;
 }
@@ -418,14 +433,53 @@ static int gt_ztest(struct gt_cx *c, uint32_t z, uint32_t zb)
 }
 
 /*  A horizontal span, GL coordinates (y from the bottom), x1 included.  */
-/*  logicop(): register 5 bit 0x8000 turns it on, bits 20-23 hold the GL
-    operation with its bits reversed, so the result's bit for source
-    bit s and destination bit d is bit 2s + d of the field.  */
-#define	GT_LOGIC_ON	0x8000
-static inline unsigned gt_logic(unsigned op, unsigned s, unsigned d)
+/*  blendfunction(): register 5 bit 0x8000 turns it on; the source's factor
+    is in bits 3-5 and the destination's in bits 6-8: 0 zero, 1 the source's
+    alpha, 2 the destination's, 3 the other one's colour, and 4 more for
+    one minus that.  (Other raster boards have logicop() at that bit;
+    libgl's does nothing for the GT's.)  */
+#define	GT_BLEND_ON	0x8000
+
+static inline unsigned gt_factor(unsigned f, unsigned sa, unsigned other)
 {
-	return ((op & 1)? ~s & ~d : 0) | ((op & 2)? ~s & d : 0) |
-	    ((op & 4)? s & ~d : 0) | ((op & 8)? s & d : 0);
+	unsigned v = 0;
+
+	switch (f & 3) {
+	case 1: v = sa; break;
+	case 2: v = 255; break;		/*  no alpha planes  */
+	case 3: v = other; break;
+	}
+	return f & 4? 255 - v : v;
+}
+
+/*  The bank a blend and rectcopy() read is the one register 0xa's bits
+    0x300 say: libgl keeps them at the bank drawn to.  0x200 is the z
+    buffer, as colours.  */
+static void gt_blend_dst(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
+	uint8_t *d)
+{
+	if ((c->reg_a & 0x300) == 0x200) {
+		uint32_t z = g->zbuf[fy][x];
+		d[0] = z; d[1] = z >> 8; d[2] = z >> 16;
+	} else
+		memcpy(d, GT_READB(c)? g->imgb[fy][x] : g->img[fy][x], 3);
+}
+
+/*  Blends s (r, g, b, alpha) into the pixel x, row fy: the result, still
+    to be written, is left in s.  */
+static void gt_blend(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
+	uint8_t *s)
+{
+	uint8_t d[3];
+	int i;
+
+	gt_blend_dst(g, c, x, fy, d);
+	for (i = 0; i < 3; i++) {
+		unsigned v = s[i] * gt_factor(c->reg_5 >> 3, s[3], d[i]) +
+		    d[i] * gt_factor(c->reg_5 >> 6, s[3], s[i]);
+		v = (v + 127) / 255;
+		s[i] = v > 255? 255 : v;
+	}
 }
 
 /*  Every write to cia or cib: v (an index or GT_NOCI) into *ip, a pixel
@@ -451,21 +505,23 @@ static inline void gt_ci_set(struct sgi_gt *g, uint16_t *ip, unsigned v,
 /*  A colour-index pixel of one bank, row fy: its index at *ip, colour
     at p.  */
 static inline void gt_ci_put(struct sgi_gt *g, struct gt_cx *c, uint16_t *ip,
-	unsigned char *p, int lop, unsigned ix, int fy)
+	unsigned char *p, unsigned ix, int fy)
 {
 	unsigned old = *ip == GT_NOCI? 0 : *ip;
-	unsigned v = ((old & ~c->wmask) | (gt_logic(lop, ix, old) & c->wmask))
-	    & (GT_CMAPSIZE - 1);
+	unsigned v = ((old & ~c->wmask) | (ix & c->wmask)) & (GT_CMAPSIZE - 1);
 
 	gt_ci_set(g, ip, v, fy);
 	memcpy(p, g->cmap[v], 3);
 }
 
+/*  An 8-bit coverage in the 4 bits of a colour index.  */
+#define	GT_COV4(cov)	(((cov) * 15 + 127) / 255)
+
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
-	unsigned char *p, *q, col[3];
+	unsigned char *p, *q, col[4];
 	uint16_t *ia, *ib;
-	int x, fy, i, lop = (c->reg_5 & GT_LOGIC_ON)? (c->reg_5 >> 20) & 15 : 3 << 2;
+	int x, fy, i;
 
 	if (y < c->my0 || y > c->my1 || c->pick)
 		return;
@@ -485,8 +541,8 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			    g->wid[fy][x] != c->wid)
 				continue;
 			if (!c->pat_on || (c->pat[y & 15] & (0x8000 >> (x & 15))))
-				g->ovl[fy][x] = (old & ~wm) | (gt_logic(lop,
-				    c->ci << c->auxsh, old) & wm);
+				g->ovl[fy][x] = (old & ~wm) |
+				    ((c->ci << c->auxsh) & wm);
 		}
 		gt_dirty(g, x0, fy, x1, fy);
 		return;
@@ -500,7 +556,6 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		return;
 	}
 
-	memcpy(col, c->rgb, 3);
 	p = g->img[fy][x0];
 	q = g->imgb[fy][x0];
 	ia = &g->cia[fy][x0];
@@ -510,6 +565,11 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			continue;
 		if (c->pat_on && !(c->pat[y & 15] & (0x8000 >> (x & 15))))
 			continue;
+		if (g->once) {
+			if (g->onceid[fy][x] == g->once)
+				continue;
+			g->onceid[fy][x] = g->once;
+		}
 		if ((c->zsrc_depth || (c->reg_7 & 0x20000)) && c->zon) {
 			double zd = c->za * x + c->zb * y + c->zc;
 			uint32_t z;
@@ -524,35 +584,44 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 				g->zbuf[fy][x] = z;
 		}
 		if (c->cimode) {
-			/*  A colour index: the writemask and the logic op
-			    work on the index, which the colour map shows.  */
+			/*  A colour index: the writemask works on the
+			    index, which the colour map shows.  */
 			unsigned ix = c->ci;
 			if (c->sh_on) {
 				int v = (int) (c->sa[3] * x + c->sb[3] * y +
 				    c->sc[3] + 0.5);
 				ix = v < 0? 0 : v;
 			}
+			/*  A smooth line's or point's coverage replaces
+			    the index's low 4 bits.  */
+			if (c->cov > 0)
+				ix = (ix & ~15) | GT_COV4(c->cov);
 			if (c->reg_a & 1)
-				gt_ci_put(g, c, ia, p, lop, ix, fy);
+				gt_ci_put(g, c, ia, p, ix, fy);
 			if (c->reg_a & 2)
-				gt_ci_put(g, c, ib, q, lop, ix, fy);
+				gt_ci_put(g, c, ib, q, ix, fy);
 			continue;
 		}
 		if (c->reg_a & 1) gt_ci_set(g, ia, GT_NOCI, fy);
 		if (c->reg_a & 2) gt_ci_set(g, ib, GT_NOCI, fy);
+		memcpy(col, c->rgb, 4);
 		if (c->sh_on)
-			for (i = 0; i < 3; i++) {
+			for (i = 0; i < 4; i++) {
 				int v = (int) (c->sa[i] * x +
 				    c->sb[i] * y + c->sc[i] + 0.5);
 				col[i] = v < 0? 0 : v > 255? 255 : v;
 			}
+		if (c->cov > 0)		/*  it scales alpha  */
+			col[3] = (col[3] * c->cov + 127) / 255;
+		if (c->reg_5 & GT_BLEND_ON)
+			gt_blend(g, c, x, fy, col);
 		for (i = 0; i < 3; i++) {
 			if (c->reg_a & 1)
-				p[i] = (p[i] & ~c->mask[i]) | (c->mask[i] &
-				    gt_logic(lop, col[i], p[i]));
+				p[i] = (p[i] & ~c->mask[i]) |
+				    (c->mask[i] & col[i]);
 			if (c->reg_a & 2)
-				q[i] = (q[i] & ~c->mask[i]) | (c->mask[i] &
-				    gt_logic(lop, col[i], q[i]));
+				q[i] = (q[i] & ~c->mask[i]) |
+				    (c->mask[i] & col[i]);
 		}
 	}
 	gt_dirty(g, x0, fy, x1, fy);
@@ -596,6 +665,124 @@ static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 		if (e2 >= dy) { err += dy; x0 += sx; }
 		if (e2 <= dx) { err += dx; y0 += sy; }
 	}
+}
+
+/*
+ *  Smooth (antialiased) lines and points.  What libgl sends:
+ *
+ *	attribute 11	a smooth line
+ *	attribute 16	and its ends are not moved to pixel centres (subpixel())
+ *	variable 0xfa3	0: a smooth line in colour map mode without subpixel()
+ *			(attribute 11 is off then)
+ *	attribute 12	a smooth point: only with subpixel()
+ *
+ *  linesmooth(3G) and pntsmooth(3G) (April 1990) say what the GT's hardware
+ *  does with a pixel's coverage: in colour map mode it replaces the index's
+ *  low 4 bits, in RGB mode an 8-bit value scales alpha, which
+ *  blendfunction() then uses.  The coverage is of a rectangle one pixel
+ *  wide around the line, or of a circle one pixel across around the point
+ *  (Programming Guide, vol. II, chapter 15).  The GT has neither "smoother"
+ *  lines (whose width does not depend on their slope) nor "end-corrected"
+ *  ones (cut at their exact ends), so: the width is measured along the
+ *  minor axis, and the line has whole steps along the major one, from the
+ *  pixel nearest to one end up to, not including, the one nearest to the
+ *  right (or top) end; smooth lines are half open, says subpixel(3G).  In
+ *  each step the two pixels nearest to the line share the coverage.  The
+ *  hardware's own precision, and its rounding, are not known.
+ */
+static void gt_cover(struct sgi_gt *g, struct gt_cx *c, int x, int y,
+	double cov)
+{
+	/*  Not covered: neither the colour nor z is written.  */
+	c->cov = (int) (cov * 255.0 + 0.5);
+	if (c->cimode? GT_COV4(c->cov) > 0 : c->cov > 0)
+		gt_span(g, c, x, x, y);
+	c->cov = 0;
+}
+
+static void gt_aaline(struct sgi_gt *g, struct gt_cx *c, double ax, double ay,
+	double bx, double by)
+{
+	int xmajor, i, i1, lo, hi;
+	double t, slope;
+
+	if (!c->aaline || !c->subpix) {
+		ax = floor(ax + 0.5); ay = floor(ay + 0.5);
+		bx = floor(bx + 0.5); by = floor(by + 0.5);
+	}
+	/*  Let x be the major axis, from left to right.  */
+	xmajor = fabs(bx - ax) >= fabs(by - ay);
+	if (!xmajor) {
+		t = ax; ax = ay; ay = t;
+		t = bx; bx = by; by = t;
+	}
+	if (ax > bx) {
+		t = ax; ax = bx; bx = t;
+		t = ay; ay = by; by = t;
+	}
+	lo = xmajor? c->mx0 : c->my0;
+	hi = xmajor? c->mx1 : c->my1;
+	/*  (Also false for a NaN, and before the casts.)  */
+	if (!(bx > ax) || !(bx >= lo) || !(ax <= hi + 1))
+		return;
+	slope = (by - ay) / (bx - ax);
+	i = ax < lo? lo : (int) floor(ax + 0.5);
+	i1 = bx > hi + 1? hi + 1 : (int) floor(bx + 0.5);
+	for (; i < i1; i++) {
+		double m = ay + (i - ax) * slope, f = floor(m);
+		int j = (int) f;
+		if (xmajor) {
+			gt_cover(g, c, i, j, 1.0 - (m - f));
+			gt_cover(g, c, i, j + 1, m - f);
+		} else {
+			gt_cover(g, c, j, i, 1.0 - (m - f));
+			gt_cover(g, c, j + 1, i, m - f);
+		}
+	}
+}
+
+/*  The area of a circle one pixel across, centred on 0, 0, where x <= u
+    and y <= v (both within -0.5 to 0.5).  */
+static double gt_circle(double u, double v)
+{
+	double a = 0.0, w = (u + 0.5) / 64;
+	int i;
+
+	for (i = 0; i < 64; i++) {
+		double x = -0.5 + (i + 0.5) * w, h = sqrt(0.25 - x * x);
+		a += v >= h? 2 * h : v <= -h? 0.0 : v + h;
+	}
+	return a * w;
+}
+
+/*  A smooth point: up to 2 x 2 pixels.  */
+static void gt_aapoint(struct sgi_gt *g, struct gt_cx *c, double x, double y)
+{
+	double fx = floor(x), fy = floor(y);
+	double u = fx + 0.5 - x, v = fy + 0.5 - y;
+	double l = gt_circle(u, 0.5), b = gt_circle(0.5, v);
+	double lb = gt_circle(u, v);
+	int i, j;
+
+	/*  (Points are clipped in z only; also false for a NaN.)  */
+	if (!(fabs(x) < 2 * GT_XSIZE && fabs(y) < 2 * GT_YSIZE))
+		return;
+	i = (int) fx; j = (int) fy;
+	gt_cover(g, c, i, j, lb);
+	gt_cover(g, c, i + 1, j, b - lb);
+	gt_cover(g, c, i, j + 1, l - lb);
+	gt_cover(g, c, i + 1, j + 1, gt_circle(0.5, 0.5) - l - b + lb);
+}
+
+/*  A line that a program draws.  A smooth one is one pixel wide and
+    solid: linesmooth(3G) asks for that.  (Only in the colour planes.)  */
+static void gt_glline(struct sgi_gt *g, struct gt_cx *c, float ax, float ay,
+	float bx, float by)
+{
+	if ((c->aaline || c->aaline_ci) && !GT_AUX(c) && !GT_WIDS(c))
+		gt_aaline(g, c, ax, ay, bx, by);
+	else
+		gt_line(g, c, ax, ay, bx, by, c->lw);
 }
 
 /*  Fills the polygon (even-odd), sampling pixel centres.  */
@@ -785,6 +972,10 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 		c->zon = c->sh_on = 0;
 		return;
 	}
+	/*  A blend must not draw a pixel twice: the edges go over the
+	    spans below.  */
+	if (c->reg_5 & GT_BLEND_ON)
+		g->once = g->lastonce = g->lastonce % 0xffffffff + 1;
 	thin = ymax - ymin < 1.0;
 	if (ymin < 0) ymin = 0;
 	if (ymax > GT_YSIZE - 1) ymax = GT_YSIZE - 1;
@@ -824,6 +1015,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	if ((spans == 0 && ((thin && fabsf(area2) > 0.02) || flat)) || (flat && k == 0))
 		for (i = 0, j = n - 1; i < n; j = i++)
 			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i], 1);
+	g->once = 0;
 	c->zon = 0;
 	c->sh_on = 0;
 }
@@ -994,7 +1186,7 @@ static void gt_fb_vertex(struct gt_cx *c, const float *v)
 		gt_fb_put(c, gt_fb_byte(v[4]));
 		gt_fb_put(c, gt_fb_byte(v[5]));
 		gt_fb_put(c, gt_fb_byte(v[6]));
-		gt_fb_put(c, c->alpha);
+		gt_fb_put(c, gt_fb_byte(v[7]));
 	}
 }
 
@@ -1095,11 +1287,19 @@ static void gt_feed_poly(struct gt_cx *c)
 	gt_feed(c, FB_POLYGON, (const float (*)[8]) v, c->nh);
 }
 
-/*  The current colour, for a vertex: r, g, b, index.  */
+/*  The current colour, for a vertex: r, g, b, and the index in colour map
+    mode, or alpha.  */
 static void gt_curcol(struct gt_cx *c, float *col)
 {
 	col[0] = c->rgb[0]; col[1] = c->rgb[1]; col[2] = c->rgb[2];
-	col[3] = c->ci;
+	col[3] = c->cimode? c->ci : c->rgb[3];
+}
+
+/*  A vertex (or a clear or text) that is not lit.  */
+static void gt_unlit(struct gt_cx *c)
+{
+	memcpy(c->rgb, c->cur, 3);
+	c->rgb[3] = c->alpha;
 }
 
 /*  How a value that goes from 0 at a to 1 at b changes in x and y on a
@@ -1180,7 +1380,7 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
 		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
 		gt_linez(c, ax, ay, la[2] / la[3], bx, by, lb[2] / lb[3]);
-		gt_line(g, c, ax, ay, bx, by, c->lw);
+		gt_glline(g, c, ax, ay, bx, by);
 		c->sh_on = c->zon = 0;
 	}
 }
@@ -1216,21 +1416,27 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 			e[i] /= e[3];
 		gt_light(c, e);
 	} else
-		memcpy(c->rgb, c->cur, 3);
+		gt_unlit(c);
 	gt_vertex_t(g, c, tx, ty, tz, tw);
 }
 
 /*  An RGB colour command, 0 to 255.  While lighting is on, lmcolor() can
     make it set colours of the material (not clamped to 1.0, says c(3G))
-    instead of the current colour.  Alpha is the caller's.  */
+    instead of the current colour.  v[3] is alpha.  */
 static void gt_color(struct gt_cx *c, const float *v)
 {
+	float a = !(v[3] > 0)? 0 : v[3] > 255? 255 : v[3];
 	int i;
 
 	c->cimode = 0;
+	if (!c->lit || !c->lmc)
+		c->alpha = a;
+	else if (c->lmc_mat[0])
+		c->malpha = a / 255.0;
 	for (i = 0; i < 3; i++) {
 		if (!c->lit || !c->lmc) {
-			c->cur[i] = v[i] < 0? 0 : v[i] > 255? 255 : v[i];
+			c->cur[i] = !(v[i] > 0)? 0 :
+			    v[i] > 255? 255 : v[i];
 			continue;
 		}
 		if (c->lmc_mat[0])
@@ -1350,6 +1556,8 @@ static void gt_light(struct gt_cx *c, const float *eye)
 	for (i = 0; i < 3; i++)
 		c->rgb[i] = !(col[i] > 0.0)? 0 : col[i] >= 1.0? 255 :
 		    (int) (col[i] * 255.0 + 0.5);
+	c->rgb[3] = !(c->malpha > 0.0)? 0 : c->malpha >= 1.0? 255 :
+	    (int) (c->malpha * 255.0 + 0.5);
 	c->cimode = 0;
 }
 
@@ -1395,8 +1603,11 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		if (GT_INZ(tz, tw)) {
 			gt_project(c, tx, ty, tw, &ax, &ay);
 			gt_zplane(c, 0.0, 0.0, tz / tw, tz / tw, tz / tw);
-			gt_span(g, c, (int) (ax + 0.5), (int) (ax + 0.5),
-			    (int) (ay + 0.5));
+			if (c->aapoint && !GT_AUX(c) && !GT_WIDS(c))
+				gt_aapoint(g, c, ax, ay);
+			else
+				gt_span(g, c, (int) (ax + 0.5),
+				    (int) (ax + 0.5), (int) (ay + 0.5));
 			c->zon = 0;
 		}
 		break;
@@ -1636,6 +1847,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (n >= 3)
 			for (i = 0; i < 3; i++)
 				c->mdiff[i] = NUM(i);
+		c->malpha = n > 3? NUM(3) : 1.0;
 		break;
 	case 0x97:		/*  specular  */
 		if (n >= 3)
@@ -1702,8 +1914,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			for (i = 0, j = c->npoly - 1; i < c->npoly; j = i++) {
 				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
 				    c->px[i], c->py[i], c->pcol[i]);
-				gt_line(g, c, c->px[j], c->py[j], c->px[i],
-				    c->py[i], c->lw);
+				gt_glline(g, c, c->px[j], c->py[j], c->px[i],
+				    c->py[i]);
 				c->sh_on = 0;
 			}
 		c->mode = V_MOVE;
@@ -1713,6 +1925,9 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (n != 2)
 			break;
 		switch ((int) NUM(0)) {
+		case 11: c->aaline = NUM(1) > 0; break;
+		case 12: c->aapoint = NUM(1) > 0; break;
+		case 16: c->subpix = NUM(1) > 0; break;
 		case 13: c->cull = NUM(1) > 0; break;
 		case 14: c->cull_front = NUM(1) > 0; break;
 		case 15: c->cull_all = NUM(1) > 0; break;
@@ -1769,7 +1984,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		    c->mode == V_DRAW)) {
 			float d[4][4];
 			memcpy(d, c->m, sizeof(d));
-			memcpy(c->rgb, c->cur, 3);	/*  not lit  */
+			gt_unlit(c);
 			k = (int32_t) w[0];
 			for (i = 0; ; i++) {
 				gt_vertex_t(g, c, d[3][0], d[3][1], d[3][2],
@@ -1839,12 +2054,12 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (fmt == 0xb && n == 4) {
 			for (i = 0; i < 3; i++)
 				t[0][i] = w[i] & 0xff;
-			c->alpha = w[3];
+			t[0][3] = w[3] & 0xff;
 			gt_color(c, t[0]);
 		} else if (fmt == 0xf && n == 1) {	/*  cpack(): 0xAABBGGRR  */
 			for (i = 0; i < 3; i++)
 				t[0][i] = (w[0] >> (8 * i)) & 0xff;
-			c->alpha = w[0] >> 24;
+			t[0][3] = w[0] >> 24;
 			gt_color(c, t[0]);
 		} else
 			c->lcolor = c->cimode = 0;
@@ -1911,7 +2126,9 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 		c->lcolor = c->lit;
 		break;
 	case GT_DMA_COLOR:
-		gt_color(c, v);
+		for (i = 0; i < 4; i++)		/*  c3*(): alpha is 1.0  */
+			t[i] = i < n? v[i] : 255.0;
+		gt_color(c, t);
 		break;
 	case 0x40:
 		c->mode = V_TMESH;
@@ -1950,7 +2167,8 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
  *  for the current context.
  */
 /*  A pixel of the colour planes for a pixel DMA: x, y from the bottom;
-    p is 0xAABBGGRR, big-endian.  */
+    p is 0xAABBGGRR, big-endian.  There are no alpha planes: alpha reads
+    as 1.0, which is also what a blend takes for the destination's.  */
 void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p)
 {
 	int fy = GT_YSIZE - 1 - y;
@@ -1969,7 +2187,7 @@ void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p)
 			return;
 		}
 		uint8_t *e = GT_READB(c)? g->imgb[fy][x] : g->img[fy][x];
-		p[1] = e[2]; p[2] = e[1]; p[3] = e[0];
+		p[0] = 255; p[1] = e[2]; p[2] = e[1]; p[3] = e[0];
 	}
 }
 
@@ -1977,27 +2195,29 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 {
 	struct gt_cx *c = &g->c[g->cx];
 	int fy = GT_YSIZE - 1 - y;
+	uint8_t s[4];
 
 	if (c->pick || x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1 ||
 	    x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
 		return;
 	if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 		return;
+	s[0] = p[3]; s[1] = p[2]; s[2] = p[1]; s[3] = p[0];
+	if (c->reg_5 & GT_BLEND_ON)
+		gt_blend(g, c, x, fy, s);
 	if (c->reg_a & 1) {
-		g->img[fy][x][0] = p[3]; g->img[fy][x][1] = p[2];
-		g->img[fy][x][2] = p[1];
+		memcpy(g->img[fy][x], s, 3);
 		gt_ci_set(g, &g->cia[fy][x], GT_NOCI, fy);
 	}
 	if (c->reg_a & 2) {
-		g->imgb[fy][x][0] = p[3]; g->imgb[fy][x][1] = p[2];
-		g->imgb[fy][x][2] = p[1];
+		memcpy(g->imgb[fy][x], s, 3);
 		gt_ci_set(g, &g->cib[fy][x], GT_NOCI, fy);
 	}
 	gt_dirty(g, x, fy, x, fy);
 }
 
 /*  A colour index from a pixel DMA: drawn like a one-pixel span, with the
-    writemask and the logic op, but no pattern, shading or z.  */
+    writemask, but no pattern, shading or z.  */
 void dev_sgi_gt_writeindex(struct sgi_gt *g, int x, int y, unsigned v)
 {
 	struct gt_cx *c = &g->c[g->cx];
@@ -2097,7 +2317,7 @@ static int gt_readbank(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 }
 
 /*  A pixel for readpixels() (its colour index; 0 where an RGB colour
-    was drawn) or readRGB() (0xAABBGGRR).  */
+    was drawn) or readRGB() (0xAABBGGRR, alpha 1.0).  */
 uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
 {
 	uint8_t *e;
@@ -2106,7 +2326,8 @@ uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
 	if (!gt_readbank(g, &g->c[g->cx], x, GT_YSIZE - 1 - y, &e, &ip))
 		return 0;
 	if (rgb)
-		return e[0] | (e[1] << 8) | ((uint32_t) e[2] << 16);
+		return e[0] | (e[1] << 8) | ((uint32_t) e[2] << 16) |
+		    0xff000000;
 	return *ip == GT_NOCI? 0 : *ip;
 }
 
@@ -2153,6 +2374,14 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 			if (c->wid >= 0 && g->wid[fy][tx] != c->wid)
 				continue;
 			i = y * w + x;
+			/*  (No alpha planes: the source's alpha is 1.0.)  */
+			if (ix[i] == GT_NOCI && (c->reg_5 & GT_BLEND_ON)) {
+				uint8_t s[4];
+				memcpy(s, col + 3 * i, 3);
+				s[3] = 255;
+				gt_blend(g, c, tx, fy, s);
+				memcpy(col + 3 * i, s, 3);
+			}
 			for (b = 0; b < 2; b++) {
 				uint8_t *p = b? g->imgb[fy][tx] : g->img[fy][tx];
 				uint16_t *q = b? &g->cib[fy][tx] : &g->cia[fy][tx];
@@ -2228,7 +2457,7 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 	}
 	if (c->cmov_out)
 		return;
-	memcpy(c->rgb, c->cur, 3);
+	gt_unlit(c);
 	x0 = (int) (c->cmovx + 0.5) + (int16_t) a[0];
 	y0 = (int) (c->cmovy + 0.5) + (int16_t) a[1];
 	for (row = 0; row < h; row++) {
@@ -2304,11 +2533,19 @@ static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
 					g->zbuf[fy][x] = z;
 		}
 	if ((c->reg_a & 3) || GT_AUX(c)) {
+		uint32_t reg_5 = c->reg_5;
 		c->zon = 0;
-		memcpy(c->rgb, c->cur, 3);
+		/*  No blending.  For GM command 0xd libgl has already
+		    turned it off (register 5's bits 14-16 are 5 or 0);
+		    token 0x23 comes without that, but the guide's
+		    examples clear to 0 (alpha 0) with
+		    blendfunction(BF_SA, BF_MSA) on.  */
+		c->reg_5 &= ~GT_BLEND_ON;
+		gt_unlit(c);
 		for (y = y0; y <= y1; y++)
 			gt_span(g, c, x0, x1, y);
 		c->zon = zon;
+		c->reg_5 = reg_5;
 	}
 }
 
@@ -2337,7 +2574,7 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	if ((c->reg_5 & 0x1c000) == 0x14000)
 		x1 = x0 + (x1 - x0) * 64;
 	if (c->clr_set) {
-		/*  Writemask, pattern and logic op don't matter.  */
+		/*  Writemask and pattern don't matter.  */
 		c->cimode = !(c->reg_0 >> 24);
 		c->ci = c->clr & (GT_CMAPSIZE - 1);
 		c->cur[0] = c->clr; c->cur[1] = c->clr >> 8;
@@ -2345,7 +2582,6 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 		c->mask[0] = c->mask[1] = c->mask[2] = 0xff;
 		c->wmask = GT_CMAPSIZE - 1;
 		c->pat_on = 0;
-		c->reg_5 &= ~GT_LOGIC_ON;
 	}
 	c->sh_on = 0;
 	gt_clear(g, c, x0, y0, x1 - 1, y1 - 1,
@@ -2393,6 +2629,9 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 		break;
 	case 0xfa6:		/*  lsrepeat(), less 1  */
 		c->lsrep = (value & 0xff) + 1;
+		break;
+	case 0xfa3:		/*  see gt_aaline()  */
+		c->aaline_ci = value == 0;
 		break;
 	case 0xfaa:		/*  setlinestyle(): the pattern  */
 		c->ls = value & 0xffff;
