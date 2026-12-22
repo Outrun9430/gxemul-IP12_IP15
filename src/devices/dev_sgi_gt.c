@@ -156,6 +156,9 @@ struct gt_cx {
 	int		sh_on;		/*  the primitive's colour varies:  */
 	float		sa[4], sb[4], sc[4];	/*  colour = sa x + sb y + sc  */
 	float		cmovx, cmovy;	/*  the character position  */
+	int		cmov_wrap;	/*  after token 0xd0, before 0xd1: a
+					    0x43 there is a cmov(), not a
+					    point (see token 0x43)  */
 	int		cmov_out;	/*  it was clipped away, beyond the near
 					    or far plane: no characters  */
 	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
@@ -736,6 +739,8 @@ static void gt_pick_poly(struct gt_cx *c, int closed)
 	gt_pick(c, (const float (*)[4]) v, c->nh, closed);
 }
 
+static void gt_feed_poly(struct gt_cx *c);
+
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
 	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY], area2 = 0;
@@ -773,7 +778,10 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 		}
 	}
 	if (c->pick) {
-		gt_pick_poly(c, 0);
+		if (c->feedback)
+			gt_feed_poly(c);
+		else
+			gt_pick_poly(c, 0);
 		c->zon = c->sh_on = 0;
 		return;
 	}
@@ -928,6 +936,165 @@ static int gt_line_clip(float *a, float *b)
 	return 1;
 }
 
+/*
+ *  feedback(): records in the GT's layout (Graphics Library Programming
+ *  Guide, vol. II, 007-1702-020, 17.1): the type, the number of halfwords
+ *  that follow (8 a vertex), and for each vertex x, y + 1024 (screen
+ *  coordinates), z's high and low halfwords, r, g, b and alpha (0 to 255),
+ *  or in colour map mode the index in r.  The GM forwards what the
+ *  polygon processor makes (_feed_host() in gm.u); how it makes it is not
+ *  documented, so what follows is inferred, the simplest choice: one
+ *  record a point, a line segment, a polygon after clipping to the view
+ *  volume, or a triangle of a mesh; nothing for what is clipped away; x
+ *  and y rounded to the nearest pixel; z the value the z-buffer would get
+ *  (lsetdepth()'s range, 0 to GT_ZMAX); the vertices in the order they
+ *  came, a clipped polygon's from the first vertex kept, as the clipping
+ *  below goes.
+ */
+#define	FB_POINT	1
+#define	FB_LINE		2
+#define	FB_POLYGON	3
+#define	FB_CMOV		4
+#define	FB_PASSTHROUGH	5
+
+/*  The view volume's planes, and w > 0: >= 0 inside.  */
+#define	GT_FBPLANES	7
+static float gt_fbplane(int p, const float *v)
+{
+	return p < 6? gt_volume(p, v) : v[3] - GT_WMIN;
+}
+
+static void gt_fb_put(struct gt_cx *c, unsigned v)
+{
+	if (c->nhits < GT_MAXHITS)
+		c->hits[c->nhits++] = v;
+}
+
+static int gt_fb_byte(float v)
+{
+	return !(v > 0.0f)? 0 : v >= 255.0f? 255 : (int) (v + 0.5f);
+}
+
+/*  A vertex (x, y, z, w, r, g, b, index; inside the view volume).  */
+static void gt_fb_vertex(struct gt_cx *c, const float *v)
+{
+	float sx, sy;
+	double zd = c->vz[0] * ((double) v[2] / v[3]) + c->vz[1];
+	uint32_t z = !(zd > 0.0)? 0 : zd >= GT_ZMAX? GT_ZMAX : (uint32_t) zd;
+
+	gt_project(c, v[0], v[1], v[3], &sx, &sy);
+	gt_fb_put(c, (int) floorf(sx + 0.5f));
+	gt_fb_put(c, (int) floorf(sy + 0.5f) + 1024);
+	gt_fb_put(c, z >> 16);
+	gt_fb_put(c, z & 0xffff);
+	if (c->cimode) {
+		gt_fb_put(c, (int) floorf(v[7] + 0.5f) & (GT_CMAPSIZE - 1));
+		gt_fb_put(c, 0); gt_fb_put(c, 0); gt_fb_put(c, 0);
+	} else {
+		gt_fb_put(c, gt_fb_byte(v[4]));
+		gt_fb_put(c, gt_fb_byte(v[5]));
+		gt_fb_put(c, gt_fb_byte(v[6]));
+		gt_fb_put(c, c->alpha);
+	}
+}
+
+/*  A point (n = 1, or cmov: FB_CMOV), a line segment (2) or a polygon:
+    clipped, then a record of what is left, if anything.  */
+static void gt_feed(struct gt_cx *c, int type, const float (*v)[8], int n)
+{
+	float a[GT_MAXPOLY + GT_FBPLANES][8], b[GT_MAXPOLY + GT_FBPLANES][8];
+	float (*in)[8] = a, (*out)[8] = b, (*t)[8];
+	int i, j, k, p, m;
+
+	if (n < 1 || n > GT_MAXPOLY)
+		return;
+	for (i = 0; i < n; i++)
+		for (k = 0; k < 8; k++)
+			if (!isfinite(v[i][k]))
+				return;
+	memcpy(a, v, n * sizeof(a[0]));
+	if (n == 1) {
+		for (p = 0; p < GT_FBPLANES; p++)
+			if (gt_fbplane(p, a[0]) < 0)
+				return;
+	} else if (n == 2) {
+		float t0 = 0, t1 = 1, d[8];
+		for (p = 0; p < GT_FBPLANES; p++) {
+			float da = gt_fbplane(p, a[0]), db = gt_fbplane(p, a[1]);
+			if (da < 0 && db < 0)
+				return;
+			/*  Touching a plane from outside (da = 0, db < 0) leaves
+			    t0 = t1 below: no record, as for a polygon.  */
+			if (da < 0 && da / (da - db) > t0)
+				t0 = da / (da - db);
+			if (db < 0 && da / (da - db) < t1)
+				t1 = da / (da - db);
+		}
+		if (t0 >= t1)
+			return;
+		for (k = 0; k < 8; k++) {
+			d[k] = a[1][k] - a[0][k];
+			a[1][k] = a[0][k] + t1 * d[k];
+			a[0][k] = a[0][k] + t0 * d[k];
+		}
+	} else {
+		for (p = 0; p < GT_FBPLANES && n > 0; p++) {
+			for (m = i = 0; i < n; i++) {
+				float di, dj;
+				j = (i + 1) % n;
+				di = gt_fbplane(p, in[i]);
+				dj = gt_fbplane(p, in[j]);
+				/*  A vertex on the plane is kept, and is
+				    not made again as a crossing: one is
+				    made only for a strict change of side.
+				    Each plane adds at most one vertex to
+				    a convex polygon, so the arrays always
+				    hold one; a concave one that grows
+				    past them makes no record.  */
+				if (di >= 0) {
+					if (m >= GT_MAXPOLY + GT_FBPLANES)
+						return;
+					memcpy(out[m++], in[i], sizeof(in[i]));
+				}
+				if ((di > 0 && dj < 0) || (di < 0 && dj > 0)) {
+					float f = di / (di - dj);
+					if (m >= GT_MAXPOLY + GT_FBPLANES)
+						return;
+					for (k = 0; k < 8; k++)
+						out[m][k] = in[i][k] + f *
+						    (in[j][k] - in[i][k]);
+					m ++;
+				}
+			}
+			t = in; in = out; out = t;
+			n = m;
+		}
+		if (n < 3)
+			return;
+	}
+	gt_fb_put(c, type);
+	gt_fb_put(c, 8 * n);
+	for (i = 0; i < n; i++)
+		gt_fb_vertex(c, in[i]);
+}
+
+/*  The polygon (or mesh triangle) in hx, hy, hz, hw, hcol.  A mesh's
+    triangles keep the way of the first, as they are drawn (see
+    V_TMESH): the two older vertices swap for every other one.  */
+static void gt_feed_poly(struct gt_cx *c)
+{
+	float v[GT_MAXPOLY][8];
+	int i, j;
+
+	for (i = 0; i < c->nh; i++) {
+		j = c->rev && i < 2? 1 - i : i;
+		v[i][0] = c->hx[j]; v[i][1] = c->hy[j];
+		v[i][2] = c->hz[j]; v[i][3] = c->hw[j];
+		memcpy(&v[i][4], c->hcol[j], sizeof(c->hcol[j]));
+	}
+	gt_feed(c, FB_POLYGON, (const float (*)[8]) v, c->nh);
+}
+
 /*  The current colour, for a vertex: r, g, b, index.  */
 static void gt_curcol(struct gt_cx *c, float *col)
 {
@@ -990,6 +1157,15 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
 	la[3] = c->lhw;
 	lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
+	if (c->pick && c->feedback) {
+		float v[2][8];
+		memcpy(v[0], la, 4 * sizeof(float));
+		memcpy(&v[0][4], c->lcol, sizeof(c->lcol));
+		memcpy(v[1], lb, 4 * sizeof(float));
+		gt_curcol(c, &v[1][4]);
+		gt_feed(c, FB_LINE, (const float (*)[8]) v, 2);
+		return;
+	}
 	if (c->pick) {
 		float v[2][4];
 		memcpy(v[0], la, sizeof(v[0]));
@@ -1185,7 +1361,13 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 
 	/*  (cmov() is how text is hit: the polygon processor reports it
 	    (FB_CMOV in feedback mode), but not the characters.)  */
-	if (c->pick && (c->mode == V_POINT || c->mode == V_CMOV)) {
+	if (c->pick && c->feedback &&
+	    (c->mode == V_POINT || c->mode == V_CMOV)) {
+		float v[1][8] = { { tx, ty, tz, tw } };
+		gt_curcol(c, &v[0][4]);
+		gt_feed(c, c->mode == V_POINT? FB_POINT : FB_CMOV,
+		    (const float (*)[8]) v, 1);
+	} else if (c->pick && (c->mode == V_POINT || c->mode == V_CMOV)) {
 		float v[1][4] = { { tx, ty, tz, tw } };
 		gt_pick(c, (const float (*)[4]) v, 1, 0);
 	}
@@ -1497,7 +1679,22 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		c->nh = 0;
 		break;
 	case 0x1d:
-		if (c->mode == V_OUTLINE && c->pick)
+		/*  In feedback, a closed line's segments, the last one back
+		    to the first vertex.  */
+		if (c->mode == V_OUTLINE && c->pick && c->feedback &&
+		    c->nh > 1)
+			for (i = 0; i < c->nh; i++) {
+				float v[2][8];
+				for (k = 0; k < 2; k++) {
+					j = (i + k) % c->nh;
+					v[k][0] = c->hx[j]; v[k][1] = c->hy[j];
+					v[k][2] = c->hz[j]; v[k][3] = c->hw[j];
+					memcpy(&v[k][4], c->hcol[j],
+					    sizeof(c->hcol[j]));
+				}
+				gt_feed(c, FB_LINE, (const float (*)[8]) v, 2);
+			}
+		else if (c->mode == V_OUTLINE && c->pick)
 			gt_pick_poly(c, 1);
 		if (c->mode == V_OUTLINE)
 			gt_poly_project(c);
@@ -1594,7 +1791,20 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		c->mode = V_DRAW;
 		break;
 	case 0x43:
-		c->mode = V_CMOV;
+		/*  bgnpoint (pnt() too: 0x42, 0x43, the vertex, 0x3f);
+		    cmov() is the same between tokens 0xd0 and 0xd1.  Those
+		    also bracket pmv()..pclos() and poly(), polf() and splf(),
+		    so a pnt() after a pmv() with no pclos() yet (not valid
+		    GL) is taken for a cmov().  */
+		c->mode = c->cmov_wrap? V_CMOV : V_POINT;
+		break;
+	case 0x3f:
+		if (c->mode == V_POINT)
+			c->mode = V_MOVE;
+		break;
+	case 0xd0:
+	case 0xd1:
+		c->cmov_wrap = op == 0xd0;
 		break;
 	case 0x19:
 		c->mode = V_POLY;
@@ -2212,6 +2422,18 @@ void dev_sgi_gt_names(struct sgi_gt *g, int fn, unsigned name)
 	    c->nnames, c->nhits);
 	if (fn == GT_FN_FEEDBACK) {
 		c->feedback = 1;
+		return;
+	}
+	/*  passthrough(): only in feedback, the value and 7 halfwords that
+	    are whatever the GM's buffer held (here 0).  */
+	if (fn == GT_FN_PASSTHROUGH) {
+		if (c->feedback) {
+			gt_fb_put(c, FB_PASSTHROUGH);
+			gt_fb_put(c, 8);
+			gt_fb_put(c, name & 0xffff);
+			for (i = 0; i < 7; i++)
+				gt_fb_put(c, 0);
+		}
 		return;
 	}
 	if (c->hit && !c->feedback)

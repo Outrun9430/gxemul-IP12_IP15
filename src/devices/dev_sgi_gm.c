@@ -844,14 +844,26 @@ static uint32_t gm_cxbuf(struct sgi_gm_data *d)
 
 static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 {
+	static const uint8_t zero[GM_CXBUF_HALF - 8];
 	uint32_t buf = gm_cxbuf(d);
+	uint64_t ram = (uint64_t) d->machine->physical_ram_in_mb << 20;
+	size_t len = sizeof(zero);
 
 	if (buf == 0)
 		return;
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "readback 0x%x into 0x%08x",
 	    what, buf);
-	gm_wr32(d, buf + 8, 0);
-	gm_wr32(d, buf + 12, 0);
+	/*  What a readback does not answer reads as zeros, and libgl uses
+	    it: getmatrix (0x10) answers 16 floats here, and libgl's
+	    gl_getnormalmatrix() reads 9 more at +72 as the normal matrix,
+	    which it then sends back (token 0x09 in dev_sgi_gt.c, where all
+	    zero keeps the normals).  Not whatever pick() or feedback()
+	    records gm_fbdata() last left in the buffer.  The first half
+	    only, and no further than RAM (gm_cxbuf() leaves at least the
+	    16 words after the header).  */
+	if ((uint64_t) buf + 8 + len > ram)
+		len = (size_t) (ram - buf - 8);
+	gm_mem(d, buf + 8, (uint8_t *) zero, len, 1);
 	if (what == 0x1e && d->gt != NULL) {
 		/*  getcpos: the character position, screen x and y +
 		    0x400, halfwords.  */
@@ -1042,7 +1054,7 @@ static void gm_pixdma(struct sgi_gm_data *d, uint32_t code)
  *  endpick() and the like (GM function 0x43): the hits, in one or more
  *  messages 61, see gm_fbdata().  (The real GM sends each record when it
  *  is made.)  libgl also ends picking for a moment around functions that
- *  read something back.  feedback()'s data is not emulated: none.
+ *  read something back.  feedback()'s records come the same way.
  */
 static void gm_endpick(struct sgi_gm_data *d)
 {
@@ -1160,7 +1172,8 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 		    d->p->gmarg[0] == GT_FN_LOADNAME ||
 		    d->p->gmarg[0] == GT_FN_PUSHNAME ||
 		    d->p->gmarg[0] == GT_FN_POPNAME ||
-		    d->p->gmarg[0] == GT_FN_FEEDBACK)) {
+		    d->p->gmarg[0] == GT_FN_FEEDBACK ||
+		    d->p->gmarg[0] == GT_FN_PASSTHROUGH)) {
 			if (d->gt != NULL)
 				dev_sgi_gt_names(d->gt, d->p->gmarg[0],
 				    d->p->gmarg_n > 1? d->p->gmarg[1] : 0);

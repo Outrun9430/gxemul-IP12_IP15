@@ -61,7 +61,7 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | GT textport (80×40 on 1280×1024) for the PROM, sash and IRIX | Works |
 | 4Sight and the GL, drawn at a high level | Partial: desktop, shells, menus, popup and overlay planes; demos such as Cube, Insect, Jello, Flip Logo, ButtonFly, Arena, Flight, newave, sview, snoop and ipaint run. Missing: smoothing |
 | GL lighting: specular highlights, local lights with attenuation, local viewer, `lmcolor()` | Partial: highlights can look blocky on four-sided polygons |
-| Pixel and z-buffer reads, image transfers with `rectzoom()`, rectcopy, `mapcolor` recolouring | Works; feedback and some other readbacks are missing |
+| Pixel and z-buffer reads, image transfers with `rectzoom()`, rectcopy, `mapcolor` recolouring | Works; `feedback()` with its record layout partly inferred; some other readbacks are missing |
 | 8254 CPU speed timing: 40 MHz on every CPU, also after a reboot from IRIX | Works |
 | VME boards (bus is empty), VGX graphics, the GT's own GM/GE/RE processors | Not emulated |
 | Data cache contents (the PROM data cache tests pass) | Works |
