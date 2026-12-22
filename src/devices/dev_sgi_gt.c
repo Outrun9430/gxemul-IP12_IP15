@@ -134,6 +134,7 @@ struct gt_cx {
 	float		hcol[GT_MAXPOLY][4], pcol[GT_MAXPOLY][4];
 					/*  each vertex's r, g, b, and index
 					    or alpha (gt_curcol())  */
+	int		pend[GT_MAXPOLY];	/*  see gt_poly_project()  */
 	int		nh;		/*  vertices, homogeneous (before clipping)  */
 	float		lhx, lhy, lhw, lhz;	/*  the last vertex, homogeneous  */
 	float		lcol[4];	/*  and its colour  */
@@ -157,8 +158,10 @@ struct gt_cx {
 	int		gouraud;	/*  shademodel(GOURAUD): token 0x50 -2  */
 	int		cimode;		/*  the colour was last set as an index  */
 	int		sh_on;		/*  the primitive's colour varies:  */
-	float		sa[4], sb[4], sc[4];	/*  colour = sa x + sb y + sc  */
+	float		sa[4], sb[4], sc[4];	/*  colour = sa x + sb y + sc,  */
+	float		smin[4], smax[4];	/*  kept to its vertices' range  */
 	float		cmovx, cmovy;	/*  the character position  */
+	float		cmovz;		/*  and its z / w, for depthcue()  */
 	int		cmov_wrap;	/*  after token 0xd0, before 0xd1: a
 					    0x43 there is a cmov(), not a
 					    point (see token 0x43)  */
@@ -191,6 +194,11 @@ struct gt_cx {
 	int		aaline, aapoint, subpix;	/*  attributes 11,
 					    12 and 16  */
 	int		aaline_ci;	/*  GM variable 0xfa3 is 0  */
+	/*  depthcue(), see gt_cue():  */
+	int		cue;		/*  attribute 0  */
+	float		cuez[2];	/*  token 0x2b: z is kept in this range  */
+	float		cuem[3], cuea[3];	/*  token 0x2c: r (or the index),
+					    g, b = cuem z + cuea  */
 	int		cov;		/*  gt_span() draws a pixel of one,
 					    covered so much: 1 to 255; 0: all
 					    of the pixel, not a smooth one  */
@@ -517,6 +525,18 @@ static inline void gt_ci_put(struct sgi_gt *g, struct gt_cx *c, uint16_t *ip,
 /*  An 8-bit coverage in the 4 bits of a colour index.  */
 #define	GT_COV4(cov)	(((cov) * 15 + 127) / 255)
 
+/*  The primitive's colour i (3: the index, or alpha) at a pixel.  A pixel
+    can be a little outside the vertices (a line's end is moved to a pixel,
+    and see gt_fill()): its colour is kept between theirs, or an index could
+    leave the program's ramp, or wrap at 4096.  (Also for a NaN.)  */
+static int gt_shade(struct gt_cx *c, int i, int x, int y)
+{
+	float v = c->sa[i] * x + c->sb[i] * y + c->sc[i];
+
+	v = !(v > c->smin[i])? c->smin[i] : v > c->smax[i]? c->smax[i] : v;
+	return (int) (v + 0.5);
+}
+
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
 	unsigned char *p, *q, col[4];
@@ -588,8 +608,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			    index, which the colour map shows.  */
 			unsigned ix = c->ci;
 			if (c->sh_on) {
-				int v = (int) (c->sa[3] * x + c->sb[3] * y +
-				    c->sc[3] + 0.5);
+				int v = gt_shade(c, 3, x, y);
 				ix = v < 0? 0 : v;
 			}
 			/*  A smooth line's or point's coverage replaces
@@ -607,8 +626,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		memcpy(col, c->rgb, 4);
 		if (c->sh_on)
 			for (i = 0; i < 4; i++) {
-				int v = (int) (c->sa[i] * x +
-				    c->sb[i] * y + c->sc[i] + 0.5);
+				int v = gt_shade(c, i, x, y);
 				col[i] = v < 0? 0 : v > 255? 255 : v;
 			}
 		if (c->cov > 0)		/*  it scales alpha  */
@@ -785,7 +803,6 @@ static void gt_glline(struct sgi_gt *g, struct gt_cx *c, float ax, float ay,
 		gt_line(g, c, ax, ay, bx, by, c->lw);
 }
 
-/*  Fills the polygon (even-odd), sampling pixel centres.  */
 /*  Fits v = a x + b y + c over the polygon's screen vertices (Newell's
     normal).  0 if the polygon has no area.  */
 static int gt_planefit(struct gt_cx *c, const float *v, int stride,
@@ -928,6 +945,14 @@ static void gt_pick_poly(struct gt_cx *c, int closed)
 
 static void gt_feed_poly(struct gt_cx *c);
 
+static void gt_onecol(struct gt_cx *c, const float *col);
+static void gt_colrange(struct gt_cx *c, const float (*col)[4], int n);
+static void gt_flatcol(struct gt_cx *c, int i, float *col);
+
+/*  Fills the polygon (even-odd).  A row is drawn where its centre crosses
+    the polygon; in x the crossings are rounded, from the pixel nearest to
+    the left one up to the one before the nearest to the right one, so a
+    side edge can be half a pixel off what pixel centres would give.  */
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
 	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY], area2 = 0;
@@ -945,6 +970,13 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 			if (!gt_planefit(c, &c->pcol[0][i], 4, &c->sa[i],
 			    &c->sb[i], &c->sc[i]))
 				c->sh_on = 0;
+	}
+	if (c->sh_on)
+		gt_colrange(c, (const float (*)[4]) c->pcol, n);
+	else if (c->cue) {
+		float col[4];
+		gt_flatcol(c, c->nh - 1, col);
+		gt_onecol(c, col);
 	}
 
 	for (i = 0; i < n; i++) {
@@ -1004,10 +1036,10 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	/*  Polygons with no area (a rectfi of one pixel's width) still
 	    show their edges, as on the hardware, and 2D ones (rectf and
 	    the like) their right and top edges as well; 3D ones fill only
-	    what their pixel centres cover, and nothing if their area is
-	    (nearly) 0: triangle meshes have such triangles.  That also
-	    leaves out a polygon seen edge-on that would be a horizontal
-	    line; what the hardware does with it is not known.  */
+	    the spans above, and nothing if their area is (nearly) 0:
+	    triangle meshes have such triangles.  That also leaves out a
+	    polygon seen edge-on that would be a horizontal line; what the
+	    hardware does with it is not known.  */
 	flat = 1;
 	for (i = 0; i < c->nh; i++)
 		if (c->hw[i] != 1.0 || c->hz[i] != 0.0)
@@ -1026,6 +1058,74 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 
 
 #define	GT_WMIN		1e-5
+
+/*  z / w as the z buffer gets it.  */
+static uint32_t gt_screenz(struct gt_cx *c, double z)
+{
+	z = c->vz[0] * z + c->vz[1];
+	return !(z > 0.0)? 0 : z >= GT_ZMAX? GT_ZMAX : (uint32_t) z;
+}
+
+/*
+ *  depthcue(): a vertex's colour comes from its screen z, instead of from
+ *  the current colour or the lights.  libgl makes a z range (the lower end
+ *  first), slopes and offsets of what lshaderange() and lRGBrange() are
+ *  given; both set the same ones, and lshaderange() sets the slopes and
+ *  offsets of green and blue to 0.  It adds 0.25 to each offset, which
+ *  makes sense if the result is then cut to an integer, as here.  z / w is
+ *  that of a clipped vertex, which is what the guide (vol. II, 13.1.2) and
+ *  the manual's "screen z" suggest: between the vertices the colour is
+ *  interpolated.  Alpha stays the vertex's own.
+ */
+static void gt_cue(struct gt_cx *c, double z, float *col)
+{
+	int i, max = c->cimode? GT_CMAPSIZE - 1 : 255;
+
+	z = gt_screenz(c, z);
+	if (z < c->cuez[0]) z = c->cuez[0];
+	if (z > c->cuez[1]) z = c->cuez[1];
+	for (i = 0; i < (c->cimode? 1 : 3); i++) {
+		double v = c->cuem[i] * z + c->cuea[i];
+		/*  (0 for a NaN: lshaderange() with znear == zfar.)  */
+		col[c->cimode? 3 : i] = !(v > 0.0)? 0 : v >= max? max : (int) v;
+	}
+}
+
+/*  The range of the colours at a primitive's n vertices.  */
+static void gt_colrange(struct gt_cx *c, const float (*col)[4], int n)
+{
+	int i, k;
+
+	for (k = 0; k < 4; k++) {
+		c->smin[k] = c->smax[k] = col[0][k];
+		for (i = 1; i < n; i++) {
+			if (col[i][k] < c->smin[k]) c->smin[k] = col[i][k];
+			if (col[i][k] > c->smax[k]) c->smax[k] = col[i][k];
+		}
+	}
+}
+
+/*  A primitive of one colour that is not the current one.  */
+static void gt_onecol(struct gt_cx *c, const float *col)
+{
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		c->sa[i] = c->sb[i] = 0.0;
+		c->sc[i] = c->smin[i] = c->smax[i] = col[i];
+	}
+	c->sh_on = 1;
+}
+
+/*  shademodel(FLAT): the colour of vertex i of the polygon or outline in
+    hx, hy, hz, hw, hcol, as the program gave it, clipped away or not.
+    (What is not in front of the eye counts as near.)  */
+static void gt_flatcol(struct gt_cx *c, int i, float *col)
+{
+	memcpy(col, c->hcol[i], sizeof(c->hcol[i]));
+	if (c->cue)
+		gt_cue(c, c->hw[i] >= GT_WMIN? c->hz[i] / c->hw[i] : -1.0, col);
+}
 
 /*  Homogeneous x, y, w to the screen.  */
 static void gt_project(struct gt_cx *c, float x, float y, float w,
@@ -1059,17 +1159,19 @@ static float gt_plane(int p, const float *v)
 }
 
 /*  Clips the polygon's vertices to the view volume and puts them on the
-    screen, in px, py, pz and npoly.  */
+    screen, in px, py, pz and npoly.  pend[i] is the vertex, before that,
+    where the edge that ends at i ended.  */
 static void gt_poly_project(struct gt_cx *c)
 {
-	float a[GT_MAXPOLY][8], b[GT_MAXPOLY][8];
-	float (*in)[8] = a, (*out)[8] = b, (*t)[8];
+	float a[GT_MAXPOLY][9], b[GT_MAXPOLY][9];
+	float (*in)[9] = a, (*out)[9] = b, (*t)[9];
 	int i, j, k, p, n = c->nh, m;
 
 	for (i = 0; i < n; i++) {
 		a[i][0] = c->hx[i]; a[i][1] = c->hy[i];
 		a[i][2] = c->hz[i]; a[i][3] = c->hw[i];
 		memcpy(&a[i][4], c->hcol[i], sizeof(c->hcol[i]));
+		a[i][8] = i;
 	}
 	for (p = 0; p < GT_NPLANES && n > 0; p++) {
 		m = 0;
@@ -1084,6 +1186,7 @@ static void gt_poly_project(struct gt_cx *c)
 				float f = di / (di - dj);
 				for (k = 0; k < 8; k++)
 					out[m][k] = in[i][k] + f * (in[j][k] - in[i][k]);
+				out[m][8] = in[j][8];
 				m ++;
 			}
 		}
@@ -1094,6 +1197,9 @@ static void gt_poly_project(struct gt_cx *c)
 		gt_project(c, in[i][0], in[i][1], in[i][3], &c->px[i], &c->py[i]);
 		c->pz[i] = in[i][2] / in[i][3];
 		memcpy(c->pcol[i], &in[i][4], sizeof(c->pcol[i]));
+		c->pend[i] = (int) in[i][8];
+		if (c->cue)
+			gt_cue(c, c->pz[i], c->pcol[i]);
 	}
 	c->npoly = n;
 }
@@ -1170,23 +1276,25 @@ static int gt_fb_byte(float v)
 /*  A vertex (x, y, z, w, r, g, b, index; inside the view volume).  */
 static void gt_fb_vertex(struct gt_cx *c, const float *v)
 {
-	float sx, sy;
-	double zd = c->vz[0] * ((double) v[2] / v[3]) + c->vz[1];
-	uint32_t z = !(zd > 0.0)? 0 : zd >= GT_ZMAX? GT_ZMAX : (uint32_t) zd;
+	float sx, sy, col[4];
+	uint32_t z = gt_screenz(c, (double) v[2] / v[3]);
 
+	memcpy(col, &v[4], sizeof(col));
+	if (c->cue)
+		gt_cue(c, (double) v[2] / v[3], col);
 	gt_project(c, v[0], v[1], v[3], &sx, &sy);
 	gt_fb_put(c, (int) floorf(sx + 0.5f));
 	gt_fb_put(c, (int) floorf(sy + 0.5f) + 1024);
 	gt_fb_put(c, z >> 16);
 	gt_fb_put(c, z & 0xffff);
 	if (c->cimode) {
-		gt_fb_put(c, (int) floorf(v[7] + 0.5f) & (GT_CMAPSIZE - 1));
+		gt_fb_put(c, (int) floorf(col[3] + 0.5f) & (GT_CMAPSIZE - 1));
 		gt_fb_put(c, 0); gt_fb_put(c, 0); gt_fb_put(c, 0);
 	} else {
-		gt_fb_put(c, gt_fb_byte(v[4]));
-		gt_fb_put(c, gt_fb_byte(v[5]));
-		gt_fb_put(c, gt_fb_byte(v[6]));
-		gt_fb_put(c, gt_fb_byte(v[7]));
+		gt_fb_put(c, gt_fb_byte(col[0]));
+		gt_fb_put(c, gt_fb_byte(col[1]));
+		gt_fb_put(c, gt_fb_byte(col[2]));
+		gt_fb_put(c, gt_fb_byte(col[3]));
 	}
 }
 
@@ -1315,17 +1423,26 @@ static void gt_line_grad(double dx, double dy, double *gx, double *gy)
 		*gy = 1.0 / dy;
 }
 
-/*  With Gouraud shading, a line's colour goes from ca at a to cb at b.  */
+/*  With Gouraud shading, a line's colour goes from ca at a to cb at b.
+    A flat one has the current colour, or if it is not NULL, that of its
+    second vertex before clipping, flat.  */
 static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
-	float bx, float by, const float *cb)
+	float bx, float by, const float *cb, const float *flat)
 {
 	double gx, gy;
+	float v[2][4];
 	int i;
 
 	c->sh_on = 0;
 	gt_line_grad(bx - ax, by - ay, &gx, &gy);
-	if (!c->gouraud || (gx == 0.0 && gy == 0.0))
+	if (!c->gouraud || (gx == 0.0 && gy == 0.0)) {
+		if (flat != NULL)
+			gt_onecol(c, c->gouraud? cb : flat);
 		return;
+	}
+	memcpy(v[0], ca, sizeof(v[0]));
+	memcpy(v[1], cb, sizeof(v[1]));
+	gt_colrange(c, (const float (*)[4]) v, 2);
 	for (i = 0; i < 4; i++) {
 		float d = cb[i] - ca[i];
 		c->sa[i] = d * gx; c->sb[i] = d * gy;
@@ -1353,7 +1470,7 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	float tz, float tw)
 {
 	float ax, ay, bx, by;
-	float la[8], lb[8];
+	float la[8], lb[8], flat[4];
 	la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
 	la[3] = c->lhw;
 	lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
@@ -1375,10 +1492,18 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	}
 	memcpy(&la[4], c->lcol, sizeof(c->lcol));
 	gt_curcol(c, &lb[4]);
+	memcpy(flat, &lb[4], sizeof(flat));
+	if (c->cue)
+		gt_cue(c, tw >= GT_WMIN? tz / tw : -1.0, flat);
 	if (gt_line_clip(la, lb)) {
 		gt_project(c, la[0], la[1], la[3], &ax, &ay);
 		gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
-		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
+		if (c->cue) {
+			gt_cue(c, (double) la[2] / la[3], &la[4]);
+			gt_cue(c, (double) lb[2] / lb[3], &lb[4]);
+		}
+		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4],
+		    c->cue? flat : NULL);
 		gt_linez(c, ax, ay, la[2] / la[3], bx, by, lb[2] / lb[3]);
 		gt_glline(g, c, ax, ay, bx, by);
 		c->sh_on = c->zon = 0;
@@ -1603,12 +1728,18 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		if (GT_INZ(tz, tw)) {
 			gt_project(c, tx, ty, tw, &ax, &ay);
 			gt_zplane(c, 0.0, 0.0, tz / tw, tz / tw, tz / tw);
+			if (c->cue) {
+				float col[4];
+				gt_curcol(c, col);
+				gt_cue(c, tz / tw, col);
+				gt_onecol(c, col);
+			}
 			if (c->aapoint && !GT_AUX(c) && !GT_WIDS(c))
 				gt_aapoint(g, c, ax, ay);
 			else
 				gt_span(g, c, (int) (ax + 0.5),
 				    (int) (ax + 0.5), (int) (ay + 0.5));
-			c->zon = 0;
+			c->zon = c->sh_on = 0;
 		}
 		break;
 	case V_TMESH:
@@ -1648,8 +1779,10 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		break;
 	case V_CMOV:
 		c->cmov_out = !GT_INZ(tz, tw);
-		if (!c->cmov_out)
+		if (!c->cmov_out) {
 			gt_project(c, tx, ty, tw, &c->cmovx, &c->cmovy);
+			c->cmovz = tz / tw;
+		}
 		c->mode = V_MOVE;
 		break;
 	}
@@ -1912,8 +2045,11 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			gt_poly_project(c);
 		if (c->mode == V_OUTLINE && c->npoly > 1)
 			for (i = 0, j = c->npoly - 1; i < c->npoly; j = i++) {
+				/*  (Flat: each edge has the colour of the
+				    vertex it ends at, says shademodel(3G).)  */
+				gt_flatcol(c, c->pend[i], t[0]);
 				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
-				    c->px[i], c->py[i], c->pcol[i]);
+				    c->px[i], c->py[i], c->pcol[i], t[0]);
 				gt_glline(g, c, c->px[j], c->py[j], c->px[i],
 				    c->py[i]);
 				c->sh_on = 0;
@@ -1925,6 +2061,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (n != 2)
 			break;
 		switch ((int) NUM(0)) {
+		case 0: c->cue = NUM(1) > 0; break;
 		case 11: c->aaline = NUM(1) > 0; break;
 		case 12: c->aapoint = NUM(1) > 0; break;
 		case 16: c->subpix = NUM(1) > 0; break;
@@ -1932,6 +2069,16 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		case 14: c->cull_front = NUM(1) > 0; break;
 		case 15: c->cull_all = NUM(1) > 0; break;
 		}
+		break;
+	case 0x2b:		/*  depthcue(): address 1, the z range  */
+		if (n == 3 && NUM(0) == 1)
+			for (i = 0; i < 2; i++)
+				c->cuez[i] = NUM(i + 1);
+		break;
+	case 0x2c:		/*  address 3, the slopes; 6, the offsets  */
+		if (n == 4 && (NUM(0) == 3 || NUM(0) == 6))
+			for (i = 0; i < 3; i++)
+				(NUM(0) == 3? c->cuem : c->cuea)[i] = NUM(i + 1);
 		break;
 	case 0x2d:
 		if (fmt == 3 && n == 4)
@@ -2458,6 +2605,12 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 	if (c->cmov_out)
 		return;
 	gt_unlit(c);
+	if (c->cue) {
+		float col[4];
+		gt_curcol(c, col);
+		gt_cue(c, c->cmovz, col);
+		gt_onecol(c, col);
+	}
 	x0 = (int) (c->cmovx + 0.5) + (int16_t) a[0];
 	y0 = (int) (c->cmovy + 0.5) + (int16_t) a[1];
 	for (row = 0; row < h; row++) {
@@ -2471,6 +2624,7 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 				}
 		}
 	}
+	c->sh_on = 0;
 	c->cmovx += (int16_t) a[4];
 	c->cmovy += (int16_t) a[5];
 }
