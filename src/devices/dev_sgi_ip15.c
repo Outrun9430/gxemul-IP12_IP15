@@ -25,7 +25,7 @@
  *  SUCH DAMAGE.
  *
  *
- *  COMMENT: SGI IP15 CPU board and IO3 board (POWER Series 4D/4x0)
+ *  COMMENT: SGI IP15 CPU board and IO3 or IO2 board (POWER Series 4D/4x0)
  *
  *  The CPU board (as in SGI's sys/IP5.h for the IP5, IP7 and IP9):
  *
@@ -48,6 +48,9 @@
  *  sees its first 32 MB at 10000000.  The IO3's boot monitor PROMs are an
  *  image given as the machine's slot 0 (made from sash by
  *  sgi_ip15_mkioprom.py).
+ *
+ *  The older IO2 board can take its place (the configuration's "io_board"):
+ *  see "IO2 board" below.
  *
  *  More than one CPU (the machine's "cpus": a 4D/420 has 2, a 4D/440 4,
  *  up to 8).  Each CPU is on its own board, in sync bus slots 0 to 7, and
@@ -208,6 +211,8 @@
 
 /*  IO3 board  */
 #define	IO_ID_ADDR		0x17fffff0
+#define	IO2_REV1_ID		1
+#define	IO2_REV2_ID		2
 #define	IO3_REV1_ID		3
 #define	A24MAPW_ADDR		0x17fa0000
 #define	A24MAPR_ADDR		0x17fb0000
@@ -252,8 +257,8 @@
  *  packets' buffers.  Its request is bit 2 of level 0's status, and the
  *  IO3's own enable is its level 10.  The status and address PROM: the
  *  status byte is the last of the first word; the address is in byte 2
- *  of each 8 bytes, last byte first.  Bit 0 of mode register 3 low holds
- *  the LANCE reset.
+ *  of each 8 bytes, last byte first.  Bit 0 of mode byte 3 low holds the
+ *  LANCE reset.
  */
 #define	LANCE_RDP_ADDR		0x17fc0000	/*  the last 16 bits  */
 #define	LANCE_RAP_ADDR		0x17fc0008
@@ -269,11 +274,49 @@
 #define	SC1I_ENETPROM		0x20
 #define	SC0I_ENETPROM		0x10
 #define	EBE_ENETPROM		0x04	/*  low: an Ethernet DMA bus error  */
-#define	MODE3_ADDR		0x17f4c000	/*  the last byte  */
-#define	ET_NRESET		0x01
+/*
+ *  The mode bytes 0 to 3, which read back as one word.  Byte 3 has the
+ *  resets.  (IP5.h has the bytes at 17f40000, 17f44001, 17f48002 and
+ *  17f4c003, but the CPU board's PROM, sash and IRIX 3.3.2 write all four at
+ *  17f40000, and read other registers at the other addresses.)
+ */
+#define	MODE_ADDR		0x17f40000
+#define	ET_NRESET		0x01	/*  byte 3: 0 = the LANCE is reset  */
+#define	SCSI0_RESET		0x40	/*  1 = held in reset  */
+#define	SCSI1_RESET		0x80	/*  IO3 only  */
 #define	IO3_PROM_ADDR		0x17e00000	/*  the boot monitor's PROMs  */
 #define	IO3_PROM_LENGTH		0x00080000
 #define	IO3_BANK_SIZE		0x10000
+
+/*
+ *  IO2 board: what differs from the IO3.  The addresses, bits and map
+ *  entries are from SGI's sys/IP5.h; how they are used is from the CPU
+ *  board's PROM (its loader at bfc04f80) and IRIX 3.3.2's kernel (mlreset(),
+ *  lvl0_intr(), dma_mapinit() and the "et" driver):
+ *
+ *    o  The board ID is 1 or 2, for revision 1 or 2.  Their only known
+ *	 difference is where the SCSI channel's entries of the mapper are.
+ *    o  There is one SCSI controller, and no level 8 to 10 interrupts: all
+ *	 of the board's own requests are level 0, whose status bits are active
+ *	 low.  An interrupt with all of them high is the PROM DMA's.
+ *    o  The Ethernet's LANCE has 1 MB of DRAM on the board, where the IO3
+ *	 has its PROMs, and doesn't reach main memory.
+ *    o  The boot monitor's PROMs can't be read: they share the SCSI channel's
+ *	 DMA.  Mode byte 3's PROM bit chooses them and holds the SCSI
+ *	 controller in reset; a write to the SCSI counter with the read flag
+ *	 then copies all 256 KB to the channel's 64 pages, and level 0
+ *	 interrupts.  When the bit is cleared, the controller comes out of
+ *	 reset, with its own interrupt.  (That the counter's write starts it,
+ *	 and that the PROMs come one after another, is inferred: the CPU's
+ *	 PROM does nothing else in between, and wants the same 256 KB in
+ *	 memory as from an IO3.)
+ */
+#define	M3_PROM			SCSI0_RESET	/*  0: SCSI, 1: PROM  */
+#define	IO2_REV1_SCSI_MAPREG	3868
+#define	IO2_ENET_MEM_ADDR	0x17e00000
+#define	IO2_ENET_MEM_SIZE	0x00100000
+#define	IO2_LEVELS_MASK		0xff000000	/*  levels 0 to 7 only  */
+#define	ENETERR_MASK		0x02	/*  level 0's status: parity error  */
 
 /*
  *  The NVRAM: 2 KB, a byte in the first byte of each 8.  Its last byte is
@@ -364,7 +407,10 @@ struct ip15_data {
 
 	struct scn2681_data *duart[2];	/*  the first CPU's  */
 
+	int		io_id;		/*  IO2_REV1_ID, .., IO3_REV1_ID  */
 	uint32_t	io_mask;	/*  IO3: levels 0-7 in bits 24-31  */
+	int		prom_irq;	/*  IO2: the PROM DMA is done  */
+	uint8_t		*io2_enet_mem;	/*  IO2: big-endian  */
 
 	uint8_t		switches;
 	uint8_t		*locks;		/*  a bit for each word  */
@@ -429,6 +475,12 @@ static struct ip15_reg *ip15_store(struct ip15_data *d, uint32_t addr,
 		}
 	}
 	return NULL;
+}
+
+
+static int is_io2(struct ip15_data *d)
+{
+	return d->io_id != IO3_REV1_ID;
 }
 
 
@@ -1021,7 +1073,8 @@ static void ip15_scsi_dma(void *extra, struct cpu *cpu, unsigned char *buf,
 {
 	struct ip15_scsi *sc = (struct ip15_scsi *) extra;
 	struct ip15_data *d = sc->d;
-	int base = sc->nr == 0? SCSI0_MAPREG : SCSI1_MAPREG;
+	int base = sc->nr != 0? SCSI1_MAPREG :
+	    d->io_id == IO2_REV1_ID? IO2_REV1_SCSI_MAPREG : SCSI0_MAPREG;
 
 	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_DEBUG,
 	    "SCSI%i DMA: %i bytes %s memory, counter 0x%08x, offset 0x%x",
@@ -1160,7 +1213,8 @@ static struct ip15_board *io_dest(struct ip15_data *d, int level)
  *  enable for each (its levels 8 to 10, which IRIX uses), besides level
  *  0's.  When a request comes that is enabled, or is enabled when it is
  *  there, the board sends the interrupt over the sync bus to the CPU in
- *  that level's vector: it is pending at level 0 of ID F there.
+ *  that level's vector: it is pending at level 0 of ID F there.  (The IO2
+ *  has only level 0, also for its PROM DMA.)
  */
 static void io_update(struct ip15_data *d)
 {
@@ -1169,7 +1223,7 @@ static void io_update(struct ip15_data *d)
 	int l0 = d->io_mask & IO_LEVEL0_MASK;
 	int req[3], i, sent = 0;
 
-	req[0] = d->scsi[0].irq;
+	req[0] = d->scsi[0].irq | d->prom_irq;
 	req[1] = d->scsi[1].irq;
 	req[2] = d->enet_irq;
 
@@ -1238,6 +1292,19 @@ static void ip15_enet_mem(void *extra, uint32_t addr, unsigned char *buf,
 	struct cpu *cpu = d->machine->cpus[d->machine->bootstrap_cpu];
 
 	while (len > 0) {
+		if (is_io2(d)) {
+			uint8_t *p = d->io2_enet_mem +
+			    (addr & (IO2_ENET_MEM_SIZE - 1));
+			if (writeflag)
+				*p = *buf;
+			else
+				*buf = *p;
+			addr ++;
+			buf ++;
+			len --;
+			continue;
+		}
+
 		uint32_t offset = addr & 0xfff;
 		uint32_t paddr = ((uint32_t)
 		    d->map[ENET_MAPREG + ((addr >> 12) & 0xff)] << 12) | offset;
@@ -1356,9 +1423,149 @@ static void ip15_unknown_write(struct cpu *cpu, struct ip15_data *d,
 }
 
 
+/*  The IO2's PROM DMA: all of the PROMs, to the SCSI channel's pages.  */
+static void io2_prom_dma(struct cpu *cpu, struct ip15_data *d)
+{
+	unsigned char *buf;
+
+	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_INFO,
+	    "IO2: PROM DMA, counter 0x%08x", d->scsi[0].cntr);
+
+	/*  (Without an image, zeroes.)  */
+	CHECK_ALLOCATION(buf = (unsigned char *) calloc(4, IO3_BANK_SIZE));
+	if (d->ioprom != NULL)
+		memcpy(buf, d->ioprom, 4 * IO3_BANK_SIZE);
+	ip15_scsi_dma(&d->scsi[0], cpu, buf, 4 * IO3_BANK_SIZE, 1);
+	free(buf);
+
+	d->prom_irq = 1;
+	io_update(d);
+}
+
+/*
+ *  A SCSI controller's reset, from a mode byte.  It interrupts when it comes
+ *  out of reset, at once: the PROM looks for that sooner than a tick, when
+ *  the other controller's reset interrupt (from its test of the mode bytes)
+ *  is still pending.
+ */
+static void scsi_reset(struct ip15_scsi *sc, int asserted)
+{
+	dev_wd33c93_reset_line(sc->wd, asserted);
+	if (!asserted)
+		dev_wd33c93_irq_now(sc->wd);
+}
+
+/*  A write to the mode bytes: the resets.  */
+static void mode_write(struct cpu *cpu, struct ip15_data *d,
+	uint32_t word, uint32_t mask)
+{
+	struct ip15_reg *r = ip15_store(d, MODE_ADDR, 1);
+	uint32_t old, changed;
+
+	if (r == NULL)
+		return;
+	old = r->value;
+	r->value = (old & ~mask) | (word & mask);
+	changed = old ^ r->value;
+
+	if (changed & ET_NRESET && !(r->value & ET_NRESET)) {
+		/*  The LANCE is reset: it stops.  */
+		dev_le_reg_access(cpu, d->enet, 1, MEM_WRITE, 0);
+		dev_le_reg_access(cpu, d->enet, 0, MEM_WRITE, 0x0004);
+	}
+	if (changed & SCSI0_RESET) {
+		d->prom_irq = 0;
+		scsi_reset(&d->scsi[0], (r->value & SCSI0_RESET) != 0);
+	}
+	if (changed & SCSI1_RESET && !is_io2(d))
+		scsi_reset(&d->scsi[1], (r->value & SCSI1_RESET) != 0);
+}
+
+/*
+ *  The IO2's registers that the IO3 has not, or that differ: these return
+ *  0 for the others, which are the same on both boards.
+ */
+static int io2_read(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
+	uint32_t *valuep)
+{
+	struct ip15_reg *r;
+
+	if (addr >= IO2_ENET_MEM_ADDR &&
+	    addr < IO2_ENET_MEM_ADDR + IO2_ENET_MEM_SIZE) {
+		uint8_t *p = d->io2_enet_mem + (addr - IO2_ENET_MEM_ADDR);
+		*valuep = ((uint32_t) p[0] << 24) | (p[1] << 16) |
+		    (p[2] << 8) | p[3];
+		return 1;
+	}
+
+	/*  The IO3's Ethernet memory:  */
+	if (addr >= ENET_MEM_ADDR && addr < ENET_MEM_ADDR + ENET_MEM_SIZE * 4) {
+		*valuep = ip15_unknown_read(cpu, d, addr);
+		return 1;
+	}
+
+	switch (addr) {
+	case SCSI1A_ADDR:
+	case SCSI1D_ADDR:
+	case SCSI1CNTR_ADDR:
+		*valuep = ip15_unknown_read(cpu, d, addr);
+		return 1;
+	case IOINTVECTOR:
+		r = ip15_store(d, addr, 1);
+		*valuep = ((r == NULL? 0 : r->value) & ~(SCSI0REQ_MASK |
+		    ENETREQ_MASK)) | INTSTAT_OK | ENETERR_MASK |
+		    (d->scsi[0].irq? 0 : SCSI0REQ_MASK) |
+		    (d->enet_irq? 0 : ENETREQ_MASK);
+		return 1;
+	}
+	return 0;
+}
+
+static int io2_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
+	uint32_t word, uint32_t mask)
+{
+	struct ip15_reg *r;
+	int i;
+
+	if (addr >= IO2_ENET_MEM_ADDR &&
+	    addr < IO2_ENET_MEM_ADDR + IO2_ENET_MEM_SIZE) {
+		uint8_t *p = d->io2_enet_mem + (addr - IO2_ENET_MEM_ADDR);
+		for (i = 0; i < 4; i++)
+			if ((mask >> (24 - 8 * i)) & 0xff)
+				p[i] = word >> (24 - 8 * i);
+		return 1;
+	}
+
+	if (addr >= ENET_MEM_ADDR && addr < ENET_MEM_ADDR + ENET_MEM_SIZE * 4) {
+		ip15_unknown_write(cpu, d, addr, word, mask);
+		return 1;
+	}
+
+	switch (addr) {
+	case SCSI1A_ADDR:
+	case SCSI1D_ADDR:
+	case SCSI1CNTR_ADDR:
+		ip15_unknown_write(cpu, d, addr, word, mask);
+		return 1;
+	case SCSI0CNTR_ADDR:
+		r = ip15_store(d, MODE_ADDR, 1);
+		if (r == NULL || !(r->value & M3_PROM) ||
+		    !(word & mask & DMA_READFLAG))
+			return 0;
+		d->scsi[0].cntr = (d->scsi[0].cntr & ~mask) | (word & mask);
+		d->scsi[0].offset = d->scsi[0].cntr & 0xfff;
+		d->scsi[0].buserr = 0;
+		io2_prom_dma(cpu, d);
+		return 1;
+	}
+	return 0;
+}
+
+
 static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 	uint32_t addr, uint32_t mask)
 {
+	uint32_t io2_value;
 	struct ip15_board *b = ip15_board(d, cpu);
 	uint32_t base = addr & 0xffe00000;
 
@@ -1390,6 +1597,9 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 		}
 		return v;
 	}
+
+	if (is_io2(d) && io2_read(cpu, d, addr, &io2_value))
+		return io2_value;
 
 	if (addr >= LOGRAM_ADDR && addr < LOGRAM_ADDR + LOGRAM_SIZE * 8)
 		return (addr & 4)? 0 :
@@ -1470,7 +1680,7 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 		return (sc->cntr & ~DMA_BUSERR) | (sc->buserr? 0 : DMA_BUSERR);
 	    }
 	case IO_ID_ADDR:
-		return IO3_REV1_ID << 24;
+		return d->io_id << 24;
 	case INTMASK_ADDR:
 		return d->io_mask;
 	case IOLED_ADDR: {
@@ -1539,6 +1749,13 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 		return;
 	}
 
+	if (is_io2(d)) {
+		if (addr == INTMASK_ADDR || addr == SETMASK_ADDR)
+			mask &= IO2_LEVELS_MASK;
+		if (io2_write(cpu, d, addr, word, mask))
+			return;
+	}
+
 	if (addr >= LOGRAM_ADDR && addr < LOGRAM_ADDR + LOGRAM_SIZE * 8) {
 		if (!(addr & 4) && (mask & 0xff000000))
 			d->logram[(addr - LOGRAM_ADDR) / 8] = word >> 24;
@@ -1593,20 +1810,9 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 			dev_le_reg_access(cpu, d->enet,
 			    addr == LANCE_RAP_ADDR, MEM_WRITE, word & 0xffff);
 		return;
-	case MODE3_ADDR:
-	    {
-		struct ip15_reg *r = ip15_store(d, addr, 1);
-		if (r == NULL)
-			return;
-		if ((mask & 0xff) && !(word & ET_NRESET) &&
-		    (r->value & ET_NRESET)) {
-			/*  The LANCE is reset: it stops.  */
-			dev_le_reg_access(cpu, d->enet, 1, MEM_WRITE, 0);
-			dev_le_reg_access(cpu, d->enet, 0, MEM_WRITE, 0x0004);
-		}
-		r->value = (r->value & ~mask) | (word & mask);
+	case MODE_ADDR:
+		mode_write(cpu, d, word, mask);
 		return;
-	    }
 	case SCSI0A_ADDR:
 	case SCSI1A_ADDR:
 		if (mask & 0xff)
@@ -1952,12 +2158,18 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	CHECK_ALLOCATION(d->lock_cpu = (struct cpu **) calloc(LOCK_LENGTH / 4,
 	    sizeof(struct cpu *)));
 
-	/*  The IO3's monitor (see mkioprom.py in the IP15 notes):  */
+	d->io_id = machine->sgi_io_board != 0? machine->sgi_io_board :
+	    IO3_REV1_ID;
+	if (is_io2(d))
+		CHECK_ALLOCATION(d->io2_enet_mem = (uint8_t *) calloc(1,
+		    IO2_ENET_MEM_SIZE));
+
+	/*  The IO board's monitor (see mkioprom.py in the IP15 notes):  */
 	if (machine->tc_rom_filename[0] != NULL) {
 		FILE *f = fopen(machine->tc_rom_filename[0], "rb");
 		size_t n = 0;
 		if (f == NULL) {
-			fprintf(stderr, "IO3 PROM image %s: %s\n",
+			fprintf(stderr, "IO board PROM image %s: %s\n",
 			    machine->tc_rom_filename[0], strerror(errno));
 			exit(1);
 		}
@@ -1966,7 +2178,7 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 		n = fread(d->ioprom, 1, 4 * IO3_BANK_SIZE, f);
 		fclose(f);
 		debugmsg(d->subsys, "", VERBOSITY_INFO,
-		    "IO3 PROMs: %s (%i bytes)", machine->tc_rom_filename[0],
+		    "IO board PROMs: %s (%i bytes)", machine->tc_rom_filename[0],
 		    (int) n);
 	}
 
@@ -2020,7 +2232,8 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	    IP15_VME32_LENGTH, dev_sgi_ip15_buserr_access, d, DM_DEFAULT,
 	    NULL);
 
-	/*  The SCSI controllers; the second one's disks are IDs 8 to 15:  */
+	/*  The SCSI controllers; the second one's disks are IDs 8 to 15 (the
+	    IO2 has no second one: nothing reaches it):  */
 	for (i = 0; i < 2; i++) {
 		struct interrupt templ;
 		struct ip15_scsi *sc = &d->scsi[i];

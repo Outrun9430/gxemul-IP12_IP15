@@ -512,6 +512,8 @@ def make_config(a, path, cpus, nvram, slot, fwd, display):
 	}
 	if P["model"] == "ip15":
 		cfg["machine"]["cpus"] = cpus
+		if a.io_board:
+			cfg["machine"]["io_board"] = a.io_board
 	if slot:
 		cfg["slots"] = {"0": slot}
 	with open(path, "w") as f:
@@ -830,6 +832,8 @@ def main(argv=None):
 	p.add_argument("--cpus", default=None,
 	    help="CPU counts to test, comma-separated (ip15: 1,2,4)")
 	p.add_argument("--display-cpus", type=int, default=1)
+	p.add_argument("--io-board", choices=["io3", "io2"], default=None,
+	    help="ip15: the IO board (default: the emulator's, an IO3)")
 	p.add_argument("--no-display", action="store_true")
 	p.add_argument("--port", type=int, default=2380,
 	    help="first control port; NAT forwards use PORT+10 and up (all "

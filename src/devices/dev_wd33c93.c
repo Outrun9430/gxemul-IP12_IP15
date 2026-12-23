@@ -735,7 +735,16 @@ static void wd_command(struct cpu *cpu, struct wd33c93_data *d, uint8_t cmd)
 		}
 	}
 
-	/*  A command while an interrupt waits is ignored:  */
+	/*
+	 *  A command while an interrupt waits is ignored, but the command
+	 *  register holds it: the driver of IRIX 3.3 then reads it back,
+	 *  takes the interrupt, and writes the same command again (Negate
+	 *  ACK, after the answer to a synchronous request).  So the register
+	 *  shows every command, also Abort, Assert ATN, Negate ACK and
+	 *  Disconnect; only after Reset it is 0.  (This is inferred from that
+	 *  driver, not checked against the data sheet.)
+	 */
+	d->reg[WD_COMMAND] = cmd;
 	if (d->aux & AUX_INT) {
 		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
 		    "command 0x%02x while an interrupt is pending", cmd);
@@ -769,7 +778,6 @@ static void wd_command(struct cpu *cpu, struct wd33c93_data *d, uint8_t cmd)
 		return;
 	}
 
-	d->reg[WD_COMMAND] = cmd;
 	d->cmd = cmd;
 	d->active = 1;
 	d->aux |= AUX_BSY;
@@ -934,6 +942,18 @@ void dev_wd33c93_reset_line(struct wd33c93_data *d, int asserted)
 	memset(d->reg, 0, sizeof(d->reg));
 	if (!asserted)
 		wd_irq_push(d, ST_RESET);
+}
+
+
+/*
+ *  dev_wd33c93_irq_now():
+ *
+ *  Raises an interrupt that waits for the next tick at once, for a host that
+ *  looks for it sooner than that.
+ */
+void dev_wd33c93_irq_now(struct wd33c93_data *d)
+{
+	wd_irq_next(d);
 }
 
 

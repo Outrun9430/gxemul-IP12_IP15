@@ -228,6 +228,7 @@ struct machine {
 	char	*nvram_filename;	/*  the RTC NVRAM is kept here  */
 	char	*boot_kernel_filename;
 	char	*boot_string_argument;
+	int	sgi_io_board;	/*  IP15: the IO board's ID (0 = IO3)  */
 	int	n_gfx_cards;
 
 	/*  TURBOchannel option ROM image filenames, per slot. NULL

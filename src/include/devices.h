@@ -706,6 +706,7 @@ uint8_t dev_wd33c93_reg_r(struct cpu *cpu, struct wd33c93_data *d);
 void dev_wd33c93_reg_w(struct cpu *cpu, struct wd33c93_data *d,
 	uint8_t idata);
 void dev_wd33c93_reset_line(struct wd33c93_data *d, int asserted);
+void dev_wd33c93_irq_now(struct wd33c93_data *d);
 void dev_wd33c93_set_id_base(struct wd33c93_data *d, int id_base);
 
 /*  dev_sgi_ip6.c:  */

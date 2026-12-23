@@ -750,10 +750,25 @@ int get_default_disk_type_for_machine(struct machine *machine)
 
 
 /*
+ *  diskimage_max_scsi_id():
+ *
+ *  The highest SCSI ID that can be asked for: 7, or 15 on the SGI IP15,
+ *  where IDs 8 to 15 are on the second controller, which an IO2 board
+ *  (sgi_io_board, see machine.h, is not 0) does not have.
+ */
+int diskimage_max_scsi_id(int machine_type, int machine_subtype,
+	int sgi_io_board)
+{
+	return machine_type == MACHINE_SGI && machine_subtype == 15 &&
+	    sgi_io_board == 0? 15 : 7;
+}
+
+
+/*
  *  assign_id():
  *
  *  Gives a new disk image an ID: prefix_id, or (if that is -1) the first
- *  free one.  Returns the ID.
+ *  free one.  Returns the ID, or -1 if the IP15 has no controller for it.
  */
 static int assign_id(struct machine *machine, struct diskimage *d,
 	int prefix_id)
@@ -812,6 +827,18 @@ static int assign_id(struct machine *machine, struct diskimage *d,
 				    "already in use", id);
 			}
 			d2 = d2->next;
+		}
+	}
+
+	if (machine->machine_type == MACHINE_SGI &&
+	    machine->machine_subtype == 15 && d->type == DISKIMAGE_SCSI) {
+		int max_id = diskimage_max_scsi_id(machine->machine_type,
+		    machine->machine_subtype, machine->sgi_io_board);
+		if (id > max_id) {
+			fatal_error(SUBSYS_DISK, "diskimage", "disk image ID "
+			    "%i: this machine's SCSI IDs are 0 to %i", id,
+			    max_id);
+			return -1;
 		}
 	}
 
@@ -881,7 +908,8 @@ static bool add_temp_overlay(struct diskimage *d)
  *	t	tape
  *	R	read-only, with a temporary overlay for writes
  *	V	add an overlay to a disk image
- *	0-7	force a specific SCSI ID number
+ *	0-7	force a specific SCSI ID number (0-15 on the SGI IP15,
+ *		where "12" is ID 12; elsewhere the last digit counts)
  *
  *  A CD-ROM or tape drive with an empty filename (e.g. "4c:") starts
  *  without a medium.
@@ -901,6 +929,11 @@ int diskimage_add(struct machine *machine, char *fname)
 	int prefix_i=0, prefix_r=0, prefix_s=0, prefix_t=0, prefix_id=-1;
 	int prefix_o=0, prefix_V=0;
 	bool prefix_R = false;
+	const int max_id = diskimage_max_scsi_id(machine->machine_type,
+	    machine->machine_subtype, machine->sgi_io_board);
+	/*  An IP15's IDs can have two digits, with either IO board:  */
+	const bool long_id = diskimage_max_scsi_id(machine->machine_type,
+	    machine->machine_subtype, 0) > 7;
 
 	if (fname == NULL) {
 		debugmsg(SUBSYS_DISK, "diskimage_add()", VERBOSITY_ERROR,
@@ -922,7 +955,26 @@ int diskimage_add(struct machine *machine, char *fname)
 			case '5':
 			case '6':
 			case '7':
+			case '8':
+			case '9':
+				/*  One digit, except where IDs go above 7:  */
+				if (!long_id && c > '7') {
+					fatal_error(SUBSYS_DISK, "diskimage",
+					    "diskimage_add(): invalid prefix "
+					    "char '%c'", c);
+					return -1;
+				}
 				prefix_id = c - '0';
+				while (long_id && *fname >= '0' &&
+				    *fname <= '9' && prefix_id <= max_id)
+					prefix_id = prefix_id * 10 +
+					    *fname++ - '0';
+				if (prefix_id > max_id) {
+					fatal_error(SUBSYS_DISK, "diskimage",
+					    "the disk image ID must be 0 to %i",
+					    max_id);
+					return -1;
+				}
 				break;
 			case 'b':
 				prefix_b = 1;
@@ -997,6 +1049,12 @@ int diskimage_add(struct machine *machine, char *fname)
 				return -1;
 			}
 		}
+	}
+
+	if (prefix_id > 7 && (prefix_f || prefix_i)) {
+		fatal_error(SUBSYS_DISK, "diskimage", "ID %i is only for SCSI "
+		    "drives", prefix_id);
+		return -1;
 	}
 
 	/*  Allocate a new diskimage struct:  */

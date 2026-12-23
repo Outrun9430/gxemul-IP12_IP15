@@ -95,6 +95,8 @@ struct machine_config {
 	bool		random_memory;
 	bool		random_bootstrap_cpu;
 	int		serial_nr;	/*  0 = automatic  */
+	char		*io_board;	/*  SGI IP15: "" = "io3", "io2" or
+					    "io2-rev1"  */
 
 	/*  Boot:  */
 	bool		prom_emulation;

@@ -190,6 +190,8 @@ bool diskimage_add_overlay(struct diskimage *d, char *overlay_basename,
 	bool remove_after_open);
 bool diskimage_recalc_size(struct diskimage *d);
 int diskimage_exist(struct machine *machine, int id, int type);
+int diskimage_max_scsi_id(int machine_type, int machine_subtype,
+	int sgi_io_board);
 int diskimage_bootdev(struct machine *machine, int *typep);
 int diskimage_add(struct machine *machine, char *fname);
 int diskimage_default_type(int machine_type);

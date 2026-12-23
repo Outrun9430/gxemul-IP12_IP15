@@ -280,7 +280,8 @@ shown here, except for the machine type:
     "byte_order": "",           <font color="#2020cf">"", "big", or "little"</font>
     "random_memory": false,
     "random_bootstrap_cpu": false,
-    "serial_nr": 0              <font color="#2020cf">0 = automatic</font>
+    "serial_nr": 0,             <font color="#2020cf">0 = automatic</font>
+    "io_board": ""              <font color="#2020cf">SGI IP15 only: "" = "io3", "io2", or "io2-rev1" (which can't boot IRIX 3.3.2)</font>
   },
   "boot": {
     "prom_emulation": true,     <font color="#2020cf">false = run a real ROM (as -Q)</font>
@@ -298,7 +299,7 @@ shown here, except for the machine type:
     { "file": "disk.img",       <font color="#2020cf">"" for a CD-ROM or tape drive without a medium</font>
       "kind": "disk",           <font color="#2020cf">"disk", "cdrom", "tape", or "floppy"</font>
       "bus": "default",         <font color="#2020cf">"default", "scsi", or "ide"</font>
-      "id": -1,                 <font color="#2020cf">the SCSI ID, -1 = the next free one</font>
+      "id": -1,                 <font color="#2020cf">the SCSI ID (0 to 7; 0 to 15 on the SGI IP15 with an IO3), -1 = the next free one</font>
       "readonly": false,
       "overlay": false,         <font color="#2020cf">writes go to a temporary overlay (as the R prefix of -d)</font>
       "boot": false,

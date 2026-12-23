@@ -36,7 +36,8 @@
  *	  "machine": { "type": "dec", "model": "3min", "cpu": "",
  *	               "cpus": 0, "memory_mb": 0, "emulated_hz": 0,
  *	               "byte_order": "", "random_memory": false,
- *	               "random_bootstrap_cpu": false, "serial_nr": 0 },
+ *	               "random_bootstrap_cpu": false, "serial_nr": 0,
+ *	               "io_board": "" },
  *	  "boot": { "prom_emulation": true, "rom": "", "load": [],
  *	            "bootname": "", "bootarg": null, "netboot": false,
  *	            "start_paused": false, "nvram": "",
@@ -207,6 +208,7 @@ struct machine_config *machine_config_new(void)
 	c->model = xstrdup("");
 	c->cpu = xstrdup("");
 	c->byte_order = xstrdup("");
+	c->io_board = xstrdup("");
 	c->prom_emulation = true;
 	c->rom = xstrdup("");
 	c->populate_ecu = true;
@@ -261,6 +263,7 @@ void machine_config_free(struct machine_config *c)
 
 	free(c->path); free(c->dir); free(c->name);
 	free(c->type); free(c->model); free(c->cpu); free(c->byte_order);
+	free(c->io_board);
 	free(c->rom); free(c->bootname); free(c->bootarg); free(c->nvram);
 	for (i = 0; i < c->n_load; i++)
 		free(c->load[i]);
@@ -299,6 +302,7 @@ struct machine_config *machine_config_copy(const struct machine_config *src)
 	c->model = xstrdup(src->model);
 	c->cpu = xstrdup(src->cpu);
 	c->byte_order = xstrdup(src->byte_order);
+	c->io_board = xstrdup(src->io_board);
 	c->rom = xstrdup(src->rom);
 	c->bootname = xstrdup(src->bootname);
 	c->bootarg = src->bootarg ? xstrdup(src->bootarg) : NULL;
@@ -1165,7 +1169,7 @@ static const struct key_alias root_aliases[] = {
 };
 
 static const char *machine_keys[] = {
-	"byte_order", "cpu", "cpus", "emulated_hz", "memory_mb",
+	"byte_order", "cpu", "cpus", "emulated_hz", "io_board", "memory_mb",
 	"model", "random_bootstrap_cpu", "random_memory", "serial_nr", "type"
 };
 static const struct key_alias machine_aliases[] = {
@@ -1735,6 +1739,7 @@ struct machine_config *machine_config_parse(const char *text,
 		get_bool(o, "machine", "random_bootstrap_cpu",
 		    &c->random_bootstrap_cpu, &err);
 		get_int(o, "machine", "serial_nr", &c->serial_nr, &err);
+		get_str(o, "machine", "io_board", &c->io_board, &err);
 	}
 
 	if ((o = section(root, "boot", &err)) != NULL) {
@@ -1954,6 +1959,8 @@ bool machine_config_save(struct machine_config *c, const char *path,
 	cJSON_AddBoolToObject(o, "random_bootstrap_cpu",
 	    c->random_bootstrap_cpu);
 	cJSON_AddNumberToObject(o, "serial_nr", c->serial_nr);
+	if (c->io_board[0])
+		cJSON_AddStringToObject(o, "io_board", c->io_board);
 
 	o = cJSON_AddObjectToObject(root, "boot");
 	cJSON_AddBoolToObject(o, "prom_emulation", c->prom_emulation);
@@ -2279,6 +2286,22 @@ int machine_config_max_gfx_cards(const struct machine_config *c)
 
 
 /*
+ *  The SGI IP15's "io_board": the ID that the board has (dev_sgi_ip15.c), 0
+ *  for the default, an IO3, or -1 if there is no such board.
+ */
+static int sgi_io_board_id(const char *s)
+{
+	if (s[0] == '\0' || strcasecmp(s, "io3") == 0)
+		return 0;
+	if (strcasecmp(s, "io2") == 0)
+		return 2;
+	if (strcasecmp(s, "io2-rev1") == 0)
+		return 1;
+	return -1;
+}
+
+
+/*
  *  machine_config_slots():
  *
  *  Lists the TURBOchannel slots that have a card in them, which can be
@@ -2287,7 +2310,7 @@ int machine_config_max_gfx_cards(const struct machine_config *c)
  *  "cards", with the framebuffer on), and on the 5000/200, the SCSI and
  *  Ethernet interfaces.  On the Jensen, the EISA slot of the QVision
  *  (with the display on).  On the SGI POWER Series (IP15), "slot" 0 is the
- *  IO3 board, whose PROMs have the boot monitor.
+ *  IO board (IO3 or IO2), whose PROMs have the boot monitor.
  *  Returns how many there are (at most MC_MAX_SLOTS), or -1 if the machine
  *  has no such slots.
  */
@@ -2311,9 +2334,11 @@ int machine_config_slots(const struct machine_config *c,
 		return n;
 	}
 	if (type == MACHINE_SGI && subtype == 15) {
-		/*  The IO3 board's boot monitor PROMs (dev_sgi_ip15.c):  */
+		/*  The IO board's boot monitor PROMs (dev_sgi_ip15.c):  */
 		slots[n].slot = 0;
-		slots[n++].device = "IO3 board (boot monitor PROMs)";
+		slots[n++].device = sgi_io_board_id(c->io_board) > 0?
+		    "IO2 board (boot monitor PROMs)" :
+		    "IO3 board (boot monitor PROMs)";
 		return n;
 	}
 	if (type != MACHINE_PMAX && type != MACHINE_DEC3000)
@@ -2475,7 +2500,7 @@ char *machine_config_check_ex(const struct machine_config *c,
 	bool missing_disks_ok)
 {
 	char *err = NULL, *f;
-	int t, st, i, j;
+	int t, st, i, j, max_scsi_id;
 
 	if (!lookup_machine(c->type, c->model, &t, &st, &err))
 		return err;
@@ -2485,6 +2510,15 @@ char *machine_config_check_ex(const struct machine_config *c,
 	    strcasecmp(c->byte_order, "little") != 0)
 		return xprintf("unknown byte order \"%s\" (valid options: big, little)",
 		    c->byte_order);
+
+	if (sgi_io_board_id(c->io_board) < 0)
+		return xprintf("unknown IO board \"%s\" (valid options: io3, io2, io2-rev1)",
+		    c->io_board);
+	if (c->io_board[0] != '\0' && (t != MACHINE_SGI || st != 15))
+		return xstrdup("\"io_board\" is only for the SGI IP15");
+
+	max_scsi_id = diskimage_max_scsi_id(t, st,
+	    sgi_io_board_id(c->io_board));
 
 	if (c->memory_mb < 0)
 		return xstrdup("the memory size can't be negative");
@@ -2555,8 +2589,11 @@ char *machine_config_check_ex(const struct machine_config *c,
 			}
 			free(f);
 		}
-		if (d->id < -1 || d->id > 7)
-			return xprintf("drive %i: ID must be 0..7 or -1 (automatic)", i + 1);
+		j = d->kind == MC_DRIVE_FLOPPY || d->bus == MC_BUS_IDE? 7 :
+		    max_scsi_id;
+		if (d->id < -1 || d->id > j)
+			return xprintf("drive %i: ID must be 0..%i or -1 "
+			    "(automatic)", i + 1, j);
 		if (d->bus == MC_BUS_IDE && d->id > 1)
 			return xprintf("drive %i: IDE drive ID must be 0 or 1", i + 1);
 		for (j = 0; j < i; j++)
@@ -3554,6 +3591,8 @@ bool machine_config_apply(struct machine_config *c, struct emul *emul,
 		m->serial_nr = c->serial_nr;
 		emul->next_serial_nr = c->serial_nr + 1;
 	}
+
+	m->sgi_io_board = sgi_io_board_id(c->io_board);
 
 	m->prom_emulation = c->prom_emulation;
 	m->force_netboot = c->force_netboot && !machine_config_uses_rom(c);
