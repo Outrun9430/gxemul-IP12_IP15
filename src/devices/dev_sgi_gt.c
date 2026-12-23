@@ -46,7 +46,7 @@
  *	0x19	   a filled polygon starts; 0x4c fills it (rectfi is a
  *		   polygon of four vertices)
  *	0x1f	   colour index; 0x20 (4 integers) RGB colour
- *	0x7a	   writemask; 0x7b (4 integers) RGB writemask
+ *	0x7a	   writemask; 0x7b (4 integers, or one packed) RGB writemask
  *
  *  Each of the GM's 16 graphics contexts (IRIX switches them with the
  *  token at 0xc4) has its own state.  Pixels are 24-bit RGB, in the
@@ -161,7 +161,8 @@ struct gt_cx {
 	float		sa[4], sb[4], sc[4];	/*  colour = sa x + sb y + sc,  */
 	float		smin[4], smax[4];	/*  kept to its vertices' range  */
 	float		cmovx, cmovy;	/*  the character position  */
-	float		cmovz;		/*  and its z / w, for depthcue()  */
+	float		cmovz;		/*  and its z / w, for the z buffer
+					    and depthcue()  */
 	int		cmov_wrap;	/*  after token 0xd0, before 0xd1: a
 					    0x43 there is a cmov(), not a
 					    point (see token 0x43)  */
@@ -226,8 +227,10 @@ struct gt_cx {
     no such board it uses register 0xf's bits 0x1e0 instead).  */
 #define	GT_AUX(c)	(((c)->reg_a & 0xf) == 8)
 #define	GT_WIDS(c)	((c)->reg_5 & 0x200)
-/*  It reads bank B.  */
-#define	GT_READB(c)	(((c)->reg_a & 0x300) == 0x100)
+/*  What it reads (register 0xa's bits 0x300, setreadbank() in libgl):
+    bank A, bank B, the z buffer, or the aux planes.  */
+#define	GT_READSRC(c)	(((c)->reg_a >> 8) & 3)
+enum { GT_READA, GT_READB, GT_READZ, GT_READAUX };
 
 #define	GT_CURSOR	64
 
@@ -392,7 +395,7 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb, int subsys)
 
 static void gt_setauxmode(struct sgi_gt *g, struct gt_cx *c);
 static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
-	int x1, int y1, uint32_t z);
+	int x1, int y1);
 
 static void gt_dirty(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 {
@@ -466,11 +469,12 @@ static inline unsigned gt_factor(unsigned f, unsigned sa, unsigned other)
 static void gt_blend_dst(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 	uint8_t *d)
 {
-	if ((c->reg_a & 0x300) == 0x200) {
+	if (GT_READSRC(c) == GT_READZ) {
 		uint32_t z = g->zbuf[fy][x];
 		d[0] = z; d[1] = z >> 8; d[2] = z >> 16;
 	} else
-		memcpy(d, GT_READB(c)? g->imgb[fy][x] : g->img[fy][x], 3);
+		memcpy(d, GT_READSRC(c) == GT_READB? g->imgb[fy][x] :
+		    g->img[fy][x], 3);
 }
 
 /*  Blends s (r, g, b, alpha) into the pixel x, row fy: the result, still
@@ -520,6 +524,20 @@ static inline void gt_ci_put(struct sgi_gt *g, struct gt_cx *c, uint16_t *ip,
 
 	gt_ci_set(g, ip, v, fy);
 	memcpy(p, g->cmap[v], 3);
+}
+
+/*  zdraw(): the z buffer is a third bank of colour planes (register 0xa
+    bit 4).  v is 0xBBGGRR or, in colour map mode, an index with 0 above its
+    12 bits (color(2) writes 2s, says the guide), or a pixel's bits as they
+    are.  The current writemask applies, not zwritemask().  */
+static inline void gt_zput(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
+	uint32_t v)
+{
+	uint32_t m = c->cimode? c->wmask | ~(GT_CMAPSIZE - 1) :
+	    c->mask[0] | c->mask[1] << 8 | (uint32_t) c->mask[2] << 16;
+	uint32_t *z = &g->zbuf[fy][x];
+
+	*z = ((*z & ~m) | (v & m)) & GT_ZMAX;
 }
 
 /*  An 8-bit coverage in the 4 bits of a colour index.  */
@@ -619,6 +637,8 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 				gt_ci_put(g, c, ia, p, ix, fy);
 			if (c->reg_a & 2)
 				gt_ci_put(g, c, ib, q, ix, fy);
+			if (c->reg_a & 4)
+				gt_zput(g, c, x, fy, ix & (GT_CMAPSIZE - 1));
 			continue;
 		}
 		if (c->reg_a & 1) gt_ci_set(g, ia, GT_NOCI, fy);
@@ -641,6 +661,9 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 				q[i] = (q[i] & ~c->mask[i]) |
 				    (c->mask[i] & col[i]);
 		}
+		if (c->reg_a & 4)
+			gt_zput(g, c, x, fy, col[0] | col[1] << 8 |
+			    (uint32_t) col[2] << 16);
 	}
 	gt_dirty(g, x0, fy, x1, fy);
 }
@@ -1819,7 +1842,7 @@ static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
 	}
 	if (GT_WIDS(c) || (c->reg_f & 0x50) != 0x10)
 		return;
-	gt_clear(g, c, x0, y0, x1, y1, GT_ZMAX);
+	gt_clear(g, c, x0, y0, x1, y1);
 }
 
 #define	NUM(i)	((intmask & (1 << (i)))? (float) (int32_t) w[i] : f32(w[i]))
@@ -2217,6 +2240,10 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			for (i = 0; i < 3; i++)
 				c->mask[i] = w[i];
 			c->amask = w[3];
+		} else if (fmt == 0xf && n == 1) {	/*  wmpack()  */
+			for (i = 0; i < 3; i++)
+				c->mask[i] = w[0] >> (8 * i);
+			c->amask = w[0] >> 24;
 		}
 		break;
 	case 0x23:	/*  clear(), or the start of charstr()  */
@@ -2306,6 +2333,20 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 	}
 }
 
+/*  What a program that reads the z buffer (readsource(SRC_ZBUFFER)) or the
+    aux planes (drawmode() of the popup, overlay or underlay planes, which
+    ignores readsource()) gets: all their bits, so a popup colour is times
+    4.  0 if it reads a colour bank.  */
+static int gt_readraw(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
+	uint32_t *v)
+{
+	switch (GT_READSRC(c)) {
+	case GT_READZ: *v = g->zbuf[fy][x]; return 1;
+	case GT_READAUX: *v = g->ovl[fy][x]; return 1;
+	}
+	return 0;
+}
+
 /*
  *  The screen mask (the GM's command 0xf; y comes with 0x400 added),
  *  for the current context.
@@ -2322,15 +2363,13 @@ void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p)
 		return;
 	{
 		struct gt_cx *c = &g->c[g->cx];
-		/*  Register 0xa's bits 0x300 say what is read (that is
-		    readsource()): 0 bank A, 0x100 bank B, 0x200 the z
-		    buffer.  */
-		if ((c->reg_a & 0x300) == 0x200) {
-			uint32_t z = g->zbuf[fy][x];
-			p[0] = z >> 24; p[1] = z >> 16; p[2] = z >> 8; p[3] = z;
+		uint32_t v;
+		if (gt_readraw(g, c, x, fy, &v)) {
+			p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
 			return;
 		}
-		uint8_t *e = GT_READB(c)? g->imgb[fy][x] : g->img[fy][x];
+		uint8_t *e = GT_READSRC(c) == GT_READB? g->imgb[fy][x] :
+		    g->img[fy][x];
 		p[0] = 255; p[1] = e[2]; p[2] = e[1]; p[3] = e[0];
 	}
 }
@@ -2340,6 +2379,7 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 	struct gt_cx *c = &g->c[g->cx];
 	int fy = GT_YSIZE - 1 - y;
 	uint8_t s[4];
+	int i;
 
 	if (c->pick || x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1 ||
 	    x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
@@ -2349,19 +2389,27 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 	s[0] = p[3]; s[1] = p[2]; s[2] = p[1]; s[3] = p[0];
 	if (c->reg_5 & GT_BLEND_ON)
 		gt_blend(g, c, x, fy, s);
-	if (c->reg_a & 1) {
-		memcpy(g->img[fy][x], s, 3);
-		gt_ci_set(g, &g->cia[fy][x], GT_NOCI, fy);
+	for (i = 0; i < 2; i++) {
+		uint8_t *e = i? g->imgb[fy][x] : g->img[fy][x];
+		int k;
+		if (!(c->reg_a & (1 << i)))
+			continue;
+		/*  (The RGB writemask is an RGB program's.)  */
+		for (k = 0; k < 3; k++) {
+			unsigned m = c->cimode? 0xff : c->mask[k];
+			e[k] = (e[k] & ~m) | (s[k] & m);
+		}
+		gt_ci_set(g, i? &g->cib[fy][x] : &g->cia[fy][x], GT_NOCI, fy);
 	}
-	if (c->reg_a & 2) {
-		memcpy(g->imgb[fy][x], s, 3);
-		gt_ci_set(g, &g->cib[fy][x], GT_NOCI, fy);
-	}
+	if (c->reg_a & 4)
+		gt_zput(g, c, x, fy, s[0] | s[1] << 8 | (uint32_t) s[2] << 16);
 	gt_dirty(g, x, fy, x, fy);
 }
 
 /*  A colour index from a pixel DMA: drawn like a one-pixel span, with the
-    writemask, but no pattern, shading or z.  */
+    writemask, but no pattern, shading or z.  It doesn't pass the GE, which
+    multiplies the popup planes' colours by 4, and the GM doesn't either
+    (_writerect_int() in gm.u): rectwrite() leaves it to the program.  */
 void dev_sgi_gt_writeindex(struct sgi_gt *g, int x, int y, unsigned v)
 {
 	struct gt_cx *c = &g->c[g->cx];
@@ -2372,7 +2420,7 @@ void dev_sgi_gt_writeindex(struct sgi_gt *g, int x, int y, unsigned v)
 		return;
 	c->cimode = 1;
 	c->pat_on = c->sh_on = c->zon = 0;
-	c->ci = v;
+	c->ci = GT_AUX(c)? v >> c->auxsh : v;
 	gt_span(g, c, x, x, y);
 	c->ci = ci; c->cimode = cimode; c->pat_on = pat_on;
 	c->sh_on = sh_on; c->zon = zon;
@@ -2451,7 +2499,7 @@ void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx)
 static int gt_readbank(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 	uint8_t **e, uint16_t **ip)
 {
-	int b = GT_READB(c);
+	int b = GT_READSRC(c) == GT_READB;
 
 	if (x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
 		return 0;
@@ -2460,15 +2508,19 @@ static int gt_readbank(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 	return 1;
 }
 
-/*  A pixel for readpixels() (its colour index; 0 where an RGB colour
-    was drawn) or readRGB() (0xAABBGGRR, alpha 1.0).  */
+/*  A pixel for readpixels() and rectread() (its colour index; 0 where an
+    RGB colour was drawn) or readRGB() (0xAABBGGRR, alpha 1.0).  Of z, the
+    16-bit reads get the low bits.  */
 uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
 {
 	uint8_t *e;
 	uint16_t *ip;
+	uint32_t v;
 
 	if (!gt_readbank(g, &g->c[g->cx], x, GT_YSIZE - 1 - y, &e, &ip))
 		return 0;
+	if (gt_readraw(g, &g->c[g->cx], x, GT_YSIZE - 1 - y, &v))
+		return rgb? v : v & 0xffff;
 	if (rgb)
 		return e[0] | (e[1] << 8) | ((uint32_t) e[2] << 16) |
 		    0xff000000;
@@ -2479,7 +2531,8 @@ uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
  *  rectcopy() (GM command 9): w x h pixels from sx, sy to dx, dy, screen
  *  coordinates from the bottom, from the bank read to the banks drawn,
  *  through the screen mask, the window IDs and the writemasks.  The
- *  rectangles may overlap.
+ *  rectangles may overlap.  The bits are copied as they are (BUGS in
+ *  rectcopy(3G)): z becomes a colour, or an index in a colour map program.
  */
 void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 	int dx, int dy)
@@ -2487,6 +2540,7 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 	struct gt_cx *c = &g->c[g->cx];
 	uint8_t *col, *e;
 	uint16_t *ix, *ip;
+	uint32_t raw;
 	int x, y, i, n;
 
 	if (c->pick || w <= 0 || h <= 0 || w > GT_XSIZE || h > GT_YSIZE)
@@ -2501,6 +2555,13 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 			    &e, &ip)) {
 				memcpy(col + 3 * i, e, 3);
 				ix[i] = *ip;
+				if (gt_readraw(g, c, sx + x,
+				    GT_YSIZE - 1 - (sy + y), &raw)) {
+					col[3 * i] = raw;
+					col[3 * i + 1] = raw >> 8;
+					col[3 * i + 2] = raw >> 16;
+					ix[i] = GT_NOCI;
+				}
 			} else {
 				memset(col + 3 * i, 0, 3);
 				ix[i] = GT_NOCI;
@@ -2515,9 +2576,22 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 			if (tx < c->mx0 || tx > c->mx1 || tx < 0 ||
 			    tx >= GT_XSIZE)
 				continue;
+			i = y * w + x;
+			if (GT_AUX(c)) {
+				unsigned wm = (c->wmask << c->auxsh) & 0xf;
+				if (!(c->reg_f & 0x10) || c->wid < 0 ||
+				    g->wid[fy][tx] == c->wid)
+					g->ovl[fy][tx] = (g->ovl[fy][tx] &
+					    ~wm) | (col[3 * i] & wm);
+				continue;
+			}
 			if (c->wid >= 0 && g->wid[fy][tx] != c->wid)
 				continue;
-			i = y * w + x;
+			raw = ix[i] != GT_NOCI? ix[i] : col[3 * i] |
+			    col[3 * i + 1] << 8 |
+			    (uint32_t) col[3 * i + 2] << 16;
+			if (GT_READSRC(c) == GT_READZ && c->cimode)
+				ix[i] = raw & (GT_CMAPSIZE - 1);
 			/*  (No alpha planes: the source's alpha is 1.0.)  */
 			if (ix[i] == GT_NOCI && (c->reg_5 & GT_BLEND_ON)) {
 				uint8_t s[4];
@@ -2525,7 +2599,10 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 				s[3] = 255;
 				gt_blend(g, c, tx, fy, s);
 				memcpy(col + 3 * i, s, 3);
+				raw = s[0] | s[1] << 8 | (uint32_t) s[2] << 16;
 			}
+			if (c->reg_a & 4)
+				gt_zput(g, c, tx, fy, raw);
 			for (b = 0; b < 2; b++) {
 				uint8_t *p = b? g->imgb[fy][tx] : g->img[fy][tx];
 				uint16_t *q = b? &g->cib[fy][tx] : &g->cia[fy][tx];
@@ -2608,6 +2685,8 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 		gt_cue(c, c->cmovz, col);
 		gt_onecol(c, col);
 	}
+	/*  All of it has the z of the cmov().  */
+	gt_zplane(c, 0.0, 0.0, c->cmovz, c->cmovz, c->cmovz);
 	x0 = (int) (c->cmovx + 0.5) + (int16_t) a[0];
 	y0 = (int) (c->cmovy + 0.5) + (int16_t) a[1];
 	for (row = 0; row < h; row++) {
@@ -2621,7 +2700,7 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 				}
 		}
 	}
-	c->sh_on = 0;
+	c->sh_on = c->zon = 0;
 	c->cmovx += (int16_t) a[4];
 	c->cmovy += (int16_t) a[5];
 }
@@ -2654,12 +2733,14 @@ void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode, int bank)
 }
 
 /*  Clears a rectangle (screen coordinates from the bottom, inclusive) in
-    the buffers that register 0xa says: colour planes in the current
-    colour, z to the value z.  */
+    the buffers that register 0xa says, in the current colour, z too
+    (clear() with zdraw() on); or for zclear() and czclear(), z to their
+    value.  */
 static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
-	int x1, int y1, uint32_t z)
+	int x1, int y1)
 {
 	int x, y, zon = c->zon;
+	uint32_t reg_a = c->reg_a;
 
 	/*  The viewport comes from guest floats: keep the loops short.  */
 	if (x0 < 0) x0 = 0;
@@ -2673,7 +2754,9 @@ static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
 		debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i, with no "
 		    "WID, clears %i,%i to %i,%i (register 0xa 0x%x)", g->cx,
 		    x0, y0, x1, y1, (unsigned) c->reg_a);
-	if (c->reg_a & 4)
+	/*  (Not stopped by zwritemask(), register 0xa's bit 0x40: libgl sends
+	    just 4 for zclear() and for czclear()'s z, whatever the mask.)  */
+	if (c->clr_set && (c->reg_a & 4)) {
 		for (y = y0; y <= y1; y++) {
 			int fy = GT_YSIZE - 1 - y;
 			if (y < c->my0 || y > c->my1)
@@ -2681,9 +2764,11 @@ static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
 			for (x = x0 < c->mx0? c->mx0 : x0;
 			    x <= x1 && x <= c->mx1; x++)
 				if (c->wid < 0 || g->wid[fy][x] == c->wid)
-					g->zbuf[fy][x] = z;
+					g->zbuf[fy][x] = c->clr & GT_ZMAX;
 		}
-	if ((c->reg_a & 3) || GT_AUX(c)) {
+		c->reg_a &= ~4;		/*  done  */
+	}
+	if ((c->reg_a & 7) || GT_AUX(c)) {
 		uint32_t reg_5 = c->reg_5;
 		c->zon = 0;
 		/*  No blending.  For GM command 0xd libgl has already
@@ -2698,6 +2783,7 @@ static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
 		c->zon = zon;
 		c->reg_5 = reg_5;
 	}
+	c->reg_a = reg_a;
 }
 
 /*  GM command 0x10, the value that zclear() and czclear() clear to, until
@@ -2735,8 +2821,7 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 		c->pat_on = 0;
 	}
 	c->sh_on = 0;
-	gt_clear(g, c, x0, y0, x1 - 1, y1 - 1,
-	    c->clr_set? c->clr & GT_ZMAX : GT_ZMAX);
+	gt_clear(g, c, x0, y0, x1 - 1, y1 - 1);
 	*c = old;
 }
 
