@@ -2630,7 +2630,9 @@ X(sc)
 		}
 	}
 
-	reg(ic->arg[0]) = 1;
+	/*  The success flag, unless rt is $zero (the store is still done):  */
+	if (ic->arg[0] != (size_t)&cpu->cd.mips.gpr[MIPS_GPR_ZERO])
+		reg(ic->arg[0]) = 1;
 	cpu->cd.mips.rmw = 0;
 }
 X(scd)
@@ -2689,7 +2691,9 @@ X(scd)
 		}
 	}
 
-	reg(ic->arg[0]) = 1;
+	/*  The success flag, unless rt is $zero (the store is still done):  */
+	if (ic->arg[0] != (size_t)&cpu->cd.mips.gpr[MIPS_GPR_ZERO])
+		reg(ic->arg[0]) = 1;
 	cpu->cd.mips.rmw = 0;
 }
 
@@ -5024,6 +5028,9 @@ X(to_be_translated)
 				break;
 			default:goto bad;
 			}
+			/*  rd is the destination:  */
+			if (rd == MIPS_GPR_ZERO)
+				ic->f = instr(nop);
 			break;
 
 		case SPECIAL3_DBSHFL:
@@ -5038,6 +5045,9 @@ X(to_be_translated)
 				break;
 			default:goto bad;
 			}
+			/*  rd is the destination:  */
+			if (rd == MIPS_GPR_ZERO)
+				ic->f = instr(nop);
 			break;
 
 		case SPECIAL3_RDHWR:
