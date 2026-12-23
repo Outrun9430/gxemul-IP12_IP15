@@ -134,7 +134,6 @@ struct gt_cx {
 	float		hcol[GT_MAXPOLY][4], pcol[GT_MAXPOLY][4];
 					/*  each vertex's r, g, b, and index
 					    or alpha (gt_curcol())  */
-	int		pend[GT_MAXPOLY];	/*  see gt_poly_project()  */
 	int		nh;		/*  vertices, homogeneous (before clipping)  */
 	float		lhx, lhy, lhw, lhz;	/*  the last vertex, homogeneous  */
 	float		lcol[4];	/*  and its colour  */
@@ -155,7 +154,8 @@ struct gt_cx {
 					    (not cmov, not a curve's steps);
 					    rmv and rdr add to it  */
 	float		nrm[3];		/*  the current normal (n3f)  */
-	int		gouraud;	/*  shademodel(GOURAUD): token 0x50 -2  */
+	int		gouraud;	/*  shademodel(GOURAUD): token 0x50 -2;
+					    for meshes only, see gt_fill()  */
 	int		cimode;		/*  the colour was last set as an index  */
 	int		sh_on;		/*  the primitive's colour varies:  */
 	float		sa[4], sb[4], sc[4];	/*  colour = sa x + sb y + sc,  */
@@ -947,12 +947,16 @@ static void gt_feed_poly(struct gt_cx *c);
 
 static void gt_onecol(struct gt_cx *c, const float *col);
 static void gt_colrange(struct gt_cx *c, const float (*col)[4], int n);
-static void gt_flatcol(struct gt_cx *c, int i, float *col);
+static void gt_flatcue(struct gt_cx *c, float z, float w, const float *col);
 
 /*  Fills the polygon (even-odd).  A row is drawn where its centre crosses
     the polygon; in x the crossings are rounded, from the pixel nearest to
     the left one up to the one before the nearest to the right one, so a
-    side edge can be half a pixel off what pixel centres would give.  */
+    side edge can be half a pixel off what pixel centres would give.
+    Shading: shademodel(3G) (April 1990) says that the GT follows the shade
+    model for triangle meshes only, that independent polygons and lines drawn
+    with v commands are always Gouraud shaded, and that lines drawn with
+    move and draw are always flat (see gt_draw_to()).  */
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 {
 	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY], area2 = 0;
@@ -964,7 +968,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	/*  The polygon's z plane, and with Gouraud shading its colours'.  */
 	gt_polyz(c);
 	c->sh_on = 0;
-	if (c->gouraud) {
+	if (c->gouraud || c->mode != V_TMESH) {
 		c->sh_on = 1;
 		for (i = 0; i < 4; i++)
 			if (!gt_planefit(c, &c->pcol[0][i], 4, &c->sa[i],
@@ -973,11 +977,9 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	}
 	if (c->sh_on)
 		gt_colrange(c, (const float (*)[4]) c->pcol, n);
-	else if (c->cue) {
-		float col[4];
-		gt_flatcol(c, c->nh - 1, col);
-		gt_onecol(c, col);
-	}
+	else if (c->cue)
+		gt_flatcue(c, c->hz[c->nh - 1], c->hw[c->nh - 1],
+		    c->hcol[c->nh - 1]);
 
 	for (i = 0; i < n; i++) {
 		if (c->py[i] < ymin) ymin = c->py[i];
@@ -1117,14 +1119,16 @@ static void gt_onecol(struct gt_cx *c, const float *col)
 	c->sh_on = 1;
 }
 
-/*  shademodel(FLAT): the colour of vertex i of the polygon or outline in
-    hx, hy, hz, hw, hcol, as the program gave it, clipped away or not.
-    (What is not in front of the eye counts as near.)  */
-static void gt_flatcol(struct gt_cx *c, int i, float *col)
+/*  The depth-cued colour of a flat primitive: that of its last vertex,
+    with the colour col, as the program gave it, clipped away or not.  (What
+    is not in front of the eye counts as near.)  */
+static void gt_flatcue(struct gt_cx *c, float z, float w, const float *col)
 {
-	memcpy(col, c->hcol[i], sizeof(c->hcol[i]));
-	if (c->cue)
-		gt_cue(c, c->hw[i] >= GT_WMIN? c->hz[i] / c->hw[i] : -1.0, col);
+	float v[4];
+
+	memcpy(v, col, sizeof(v));
+	gt_cue(c, w >= GT_WMIN? z / w : -1.0, v);
+	gt_onecol(c, v);
 }
 
 /*  Homogeneous x, y, w to the screen.  */
@@ -1159,19 +1163,17 @@ static float gt_plane(int p, const float *v)
 }
 
 /*  Clips the polygon's vertices to the view volume and puts them on the
-    screen, in px, py, pz and npoly.  pend[i] is the vertex, before that,
-    where the edge that ends at i ended.  */
+    screen, in px, py, pz and npoly.  */
 static void gt_poly_project(struct gt_cx *c)
 {
-	float a[GT_MAXPOLY][9], b[GT_MAXPOLY][9];
-	float (*in)[9] = a, (*out)[9] = b, (*t)[9];
+	float a[GT_MAXPOLY][8], b[GT_MAXPOLY][8];
+	float (*in)[8] = a, (*out)[8] = b, (*t)[8];
 	int i, j, k, p, n = c->nh, m;
 
 	for (i = 0; i < n; i++) {
 		a[i][0] = c->hx[i]; a[i][1] = c->hy[i];
 		a[i][2] = c->hz[i]; a[i][3] = c->hw[i];
 		memcpy(&a[i][4], c->hcol[i], sizeof(c->hcol[i]));
-		a[i][8] = i;
 	}
 	for (p = 0; p < GT_NPLANES && n > 0; p++) {
 		m = 0;
@@ -1186,7 +1188,6 @@ static void gt_poly_project(struct gt_cx *c)
 				float f = di / (di - dj);
 				for (k = 0; k < 8; k++)
 					out[m][k] = in[i][k] + f * (in[j][k] - in[i][k]);
-				out[m][8] = in[j][8];
 				m ++;
 			}
 		}
@@ -1197,7 +1198,6 @@ static void gt_poly_project(struct gt_cx *c)
 		gt_project(c, in[i][0], in[i][1], in[i][3], &c->px[i], &c->py[i]);
 		c->pz[i] = in[i][2] / in[i][3];
 		memcpy(c->pcol[i], &in[i][4], sizeof(c->pcol[i]));
-		c->pend[i] = (int) in[i][8];
 		if (c->cue)
 			gt_cue(c, c->pz[i], c->pcol[i]);
 	}
@@ -1423,21 +1423,17 @@ static void gt_line_grad(double dx, double dy, double *gx, double *gy)
 		*gy = 1.0 / dy;
 }
 
-/*  With Gouraud shading, a line's colour goes from ca at a to cb at b.
-    A flat one has the current colour, or if it is not NULL, that of its
-    second vertex before clipping, flat.  */
+/*  A Gouraud shaded line's colour goes from ca at a to cb at b.  */
 static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
-	float bx, float by, const float *cb, const float *flat)
+	float bx, float by, const float *cb)
 {
 	double gx, gy;
 	float v[2][4];
 	int i;
 
-	c->sh_on = 0;
 	gt_line_grad(bx - ax, by - ay, &gx, &gy);
-	if (!c->gouraud || (gx == 0.0 && gy == 0.0)) {
-		if (flat != NULL)
-			gt_onecol(c, c->gouraud? cb : flat);
+	if (gx == 0.0 && gy == 0.0) {
+		gt_onecol(c, cb);
 		return;
 	}
 	memcpy(v[0], ca, sizeof(v[0]));
@@ -1470,7 +1466,7 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	float tz, float tw)
 {
 	float ax, ay, bx, by;
-	float la[8], lb[8], flat[4];
+	float la[8], lb[8];
 	la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
 	la[3] = c->lhw;
 	lb[0] = tx; lb[1] = ty; lb[2] = tz; lb[3] = tw;
@@ -1492,18 +1488,22 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	}
 	memcpy(&la[4], c->lcol, sizeof(c->lcol));
 	gt_curcol(c, &lb[4]);
-	memcpy(flat, &lb[4], sizeof(flat));
-	if (c->cue)
-		gt_cue(c, tw >= GT_WMIN? tz / tw : -1.0, flat);
 	if (gt_line_clip(la, lb)) {
 		gt_project(c, la[0], la[1], la[3], &ax, &ay);
 		gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
-		if (c->cue) {
-			gt_cue(c, (double) la[2] / la[3], &la[4]);
-			gt_cue(c, (double) lb[2] / lb[3], &lb[4]);
+		/*  move() and draw(), rmv() and rdr(): flat, in the colour
+		    at the draw(), whatever the shade model is.  */
+		if (c->mode == V_DRAW) {
+			c->sh_on = 0;
+			if (c->cue)
+				gt_flatcue(c, tz, tw, &lb[4]);
+		} else {
+			if (c->cue) {
+				gt_cue(c, (double) la[2] / la[3], &la[4]);
+				gt_cue(c, (double) lb[2] / lb[3], &lb[4]);
+			}
+			gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
 		}
-		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4],
-		    c->cue? flat : NULL);
 		gt_linez(c, ax, ay, la[2] / la[3], bx, by, lb[2] / lb[3]);
 		gt_glline(g, c, ax, ay, bx, by);
 		c->sh_on = c->zon = 0;
@@ -2045,11 +2045,8 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			gt_poly_project(c);
 		if (c->mode == V_OUTLINE && c->npoly > 1)
 			for (i = 0, j = c->npoly - 1; i < c->npoly; j = i++) {
-				/*  (Flat: each edge has the colour of the
-				    vertex it ends at, says shademodel(3G).)  */
-				gt_flatcol(c, c->pend[i], t[0]);
 				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
-				    c->px[i], c->py[i], c->pcol[i], t[0]);
+				    c->px[i], c->py[i], c->pcol[i]);
 				gt_glline(g, c, c->px[j], c->py[j], c->px[i],
 				    c->py[i]);
 				c->sh_on = 0;
