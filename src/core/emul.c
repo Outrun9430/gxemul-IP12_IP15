@@ -1026,11 +1026,15 @@ void emul_run(struct emul *emul)
 		}
 
 		/*
-		 *  A subsystem breakpoint fired during machine_run():
-		 *  enter the debugger before running any more instructions:
+		 *  A subsystem breakpoint or a fatal_error() during
+		 *  machine_run(): enter the debugger (interactively) before
+		 *  running any more instructions. This is the only place it is
+		 *  entered for them: entering it a second time, after a step
+		 *  has returned from it, would make that step run nothing.
 		 */
-		if (subsys_bp_dropped) {
+		if (subsys_bp_dropped || fatal_error_dropped) {
 			subsys_bp_dropped = false;
+			fatal_error_dropped = false;
 			debugger_reset();
 			single_step = true;
 		}
@@ -1041,19 +1045,6 @@ void emul_run(struct emul *emul)
 		if (emul_shutdown)
 			break;
 
-		/*
-		 *  A fatal_error() during machine_run() drops to the
-		 *  debugger console before running any more instructions:
-		 */
-		if (fatal_error_dropped) {
-			fatal_error_dropped = false;
-			debugger_reset();
-			single_step = true;
-			debugger();
-			if (emul_shutdown)
-				break;
-		}
-
 		emul_executing = true;
 
 
@@ -1063,29 +1054,19 @@ void emul_run(struct emul *emul)
 
 		emul_executing = false;
 
-		if (subsys_bp_dropped) {
-			subsys_bp_dropped = false;
-			emul_executing = true;
-			debugger_reset();
-			single_step = true;
-			debugger();
-			emul_executing = false;
-			if (emul_shutdown)
-				break;
-		}
+		/*
+		 *  A subsystem breakpoint or a fatal_error() during
+		 *  machine_run() is handled at the top of the loop, as a pause
+		 *  is. (Entering the debugger here would make a step after it
+		 *  run nothing: the loop would go back to the top and enter it
+		 *  again first.)
+		 */
 
-		if (fatal_error_dropped) {
-			fatal_error_dropped = false;
-			emul_executing = true;
-			debugger_reset();
-			single_step = true;
-			debugger();
-			emul_executing = false;
-			if (emul_shutdown)
-				break;
-		}
-
-		if (!any_machine_still_running) {
+		/*  (Not while a drop to the debugger is pending: a fatal
+		    error that halted the last running CPU must still stop
+		    there first.)  */
+		if (!any_machine_still_running && !fatal_error_dropped &&
+		    !subsys_bp_dropped) {
 			if (debugger_enter_at_end_of_run) {
 				debugmsg(SUBSYS_EMUL, NULL, VERBOSITY_WARNING, "All machines stopped.");
 				debugger_reset();

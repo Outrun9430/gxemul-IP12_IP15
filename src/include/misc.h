@@ -248,6 +248,7 @@ int decstation_prom_emul(struct cpu *cpu);
 extern int debugmsg_active_verbosity;
 extern int debugmsg_destinations;
 extern int *debugmsg_current_verbosity;
+extern int *debugmsg_bp_verbosity;
 extern size_t debugmsg_nr_of_subsystems;
 
 /*  Lets the compiler check debugmsg() etc. arguments like printf's:  */
@@ -281,6 +282,7 @@ const char *debugmsg_get_logfile(void);
 void debugmsg_set_destinations(int dest_mask);
 int debugmsg_get_destinations(void);
 void debugmsg_recompute_active(void);
+void debugmsg_set_bp_verbosity(int subsys, int level);
 
 void (debugmsg)(int subsystem, const char *name, int verbosity_required,
 	const char *fmt, ...) GXEMUL_PRINTF(4, 5);
@@ -293,6 +295,7 @@ static inline bool debugmsg_is_active(int subsys, int reqverb)
 	extern int control_log_level;
 	extern int debugmsg_destinations;
 	extern int *debugmsg_current_verbosity;
+	extern int *debugmsg_bp_verbosity;
 	extern size_t debugmsg_nr_of_subsystems;
 	extern bool single_step;
 	extern bool about_to_enter_single_step;
@@ -305,6 +308,11 @@ static inline bool debugmsg_is_active(int subsys, int reqverb)
 		return false;
 
 	if (control_log_level >= reqverb)
+		return true;
+
+	/*  A subsystem breakpoint must see the message:  */
+	if (subsys >= 0 && (size_t)subsys < debugmsg_nr_of_subsystems &&
+	    debugmsg_bp_verbosity[subsys] >= reqverb)
 		return true;
 
 	if ((single_step || about_to_enter_single_step) && subsys == SUBSYS_CPU)

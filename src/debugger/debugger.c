@@ -261,6 +261,30 @@ void debugger_breakpoint_delete(struct machine *m, int i)
 
 
 /*
+ *  subsys_bp_sync():
+ *
+ *  Tells debugmsg the highest breakpoint level on subsystem 'subsys', over
+ *  all machines, so that the debugmsg() macros let those messages through.
+ */
+static void subsys_bp_sync(struct machine *m, int subsys)
+{
+	int level = -1;
+	int nm = debugger_emul != NULL? debugger_emul->n_machines : 1;
+
+	for (int k = 0; k < nm; k++) {
+		struct machine *mm = debugger_emul != NULL?
+		    debugger_emul->machines[k] : m;
+		for (int i = 0; i < mm->breakpoints.n_subsys; i++)
+			if (mm->breakpoints.subsys_id[i] == subsys &&
+			    mm->breakpoints.subsys_level[i] > level)
+				level = mm->breakpoints.subsys_level[i];
+	}
+
+	debugmsg_set_bp_verbosity(subsys, level);
+}
+
+
+/*
  *  debugger_subsys_breakpoint_add():
  *
  *  Adds a breakpoint that triggers when a debugmsg() for subsystem
@@ -289,6 +313,7 @@ int debugger_subsys_breakpoint_add(struct machine *m, const char *subsys_name,
 	m->breakpoints.subsys_hits[i] = 0;
 	m->breakpoints.n_subsys ++;
 
+	subsys_bp_sync(m, subsys);
 	return i;
 }
 
@@ -301,12 +326,16 @@ void debugger_subsys_breakpoint_delete(struct machine *m, int i)
 	if (i < 0 || i >= m->breakpoints.n_subsys)
 		return;
 
+	int subsys = m->breakpoints.subsys_id[i];
+
 	for (; i<m->breakpoints.n_subsys-1; i++) {
 		m->breakpoints.subsys_id[i]    = m->breakpoints.subsys_id[i+1];
 		m->breakpoints.subsys_level[i] = m->breakpoints.subsys_level[i+1];
 		m->breakpoints.subsys_hits[i]  = m->breakpoints.subsys_hits[i+1];
 	}
 	m->breakpoints.n_subsys --;
+
+	subsys_bp_sync(m, subsys);
 }
 
 
@@ -315,12 +344,19 @@ void debugger_subsys_breakpoint_delete(struct machine *m, int i)
  *
  *  Called from debugmsg_va() for every message.  If any subsystem
  *  breakpoint matches (subsystem id and verbosity <= level), count the
- *  hit and, if a CPU context is available, ask the emulation to stop and
- *  drop into the debugger.  Returns true if a breakpoint triggered.
+ *  hit and, while the emulation runs, ask it to stop and drop into the
+ *  debugger, the way a pause does: the CPUs stop within a few instructions
+ *  (the one that sent the message finishes the instruction it is in), and
+ *  none is halted, so step and continue go on as after a pause.  The CPU
+ *  that sent the message (if it was given) becomes the debugger's current
+ *  CPU.  A message sent without a CPU (debugmsg() rather than
+ *  debugmsg_cpu()) counts for the debugger's machine, as the message
+ *  doesn't say which machine sent it: with several machines (a config file with more than one) it can
+ *  count for the wrong one.  Returns true if a breakpoint triggered.
  */
 bool debugger_subsys_breakpoint_check(struct cpu *cpu, int subsystem, int verbosity)
 {
-	struct machine *m = cpu != NULL ? cpu->machine : NULL;
+	struct machine *m = cpu != NULL ? cpu->machine : debugger_machine;
 	if (m == NULL)
 		return false;
 
@@ -332,11 +368,10 @@ bool debugger_subsys_breakpoint_check(struct cpu *cpu, int subsystem, int verbos
 
 		m->breakpoints.subsys_hits[i] ++;
 
-		if (cpu != NULL && emul_executing && !single_step) {
-			debugger_set_stop_reason("subsystem breakpoint");
-			single_step_breakpoint = 2;	/*  not an address bp  */
-			single_step_breakpoint_cpu = cpu->cpu_id;
-			fatal_error_cpu_stop(cpu);
+		if (emul_executing && !single_step) {
+			if (cpu != NULL && m == debugger_machine &&
+			    !subsys_bp_dropped)
+				debugger_cur_cpu = cpu->cpu_id;
 			subsys_bp_dropped = true;
 			debugger_ctl_stop("subsystem breakpoint");
 		}

@@ -86,6 +86,11 @@ size_t debugmsg_nr_of_subsystems = 0;
 static const char **debugmsg_subsystem_name = NULL;
 int *debugmsg_current_verbosity = NULL;
 
+/*  Per subsystem: the highest level of a subsystem breakpoint on it, or -1.
+    The debugmsg() macros let a message through at that level even when
+    nothing would print it, so that the breakpoint sees it:  */
+int *debugmsg_bp_verbosity = NULL;
+
 int debugmsg_active_verbosity = -1;
 int debugmsg_destinations = DEBUG_DEST_NONE;
 static char *debugmsg_logfile_path = NULL;
@@ -411,6 +416,8 @@ void fatal_error_cpu_halt(struct cpu *cpu)
 		fatal_error_cpu_stop(cpu);
 		fatal_error_dropped = true;
 		debugger_ctl_stop("fatal error");
+	} else if (debugger_is_stopped()) {
+		/*  From a debugger command: back to the prompt.  */
 	} else {
 		exit(1);
 	}
@@ -432,6 +439,9 @@ void fatal_error(int subsystem, const char *name, const char *fmt, ...)
 		 */
 		fatal_error_dropped = true;
 		debugger_ctl_stop("fatal error");
+	} else if (debugger_is_stopped()) {
+		/*  From a debugger command (the machine is already
+		    stopped at the prompt): report it and go back there.  */
 	} else {
 		/*  Not emulating yet: behave like the legacy fatal()+exit():  */
 		exit(1);
@@ -479,6 +489,10 @@ void debugmsg_recompute_active(void)
 				active = debugmsg_current_verbosity[i];
 		}
 	}
+
+	for (size_t i = 0; i < debugmsg_nr_of_subsystems; ++i)
+		if (debugmsg_bp_verbosity[i] > active)
+			active = debugmsg_bp_verbosity[i];
 
 	debugmsg_active_verbosity = active;
 }
@@ -610,6 +624,21 @@ int debugmsg_subsystem_lookup(const char *name)
 }
 
 
+/*
+ *  debugmsg_set_bp_verbosity():
+ *
+ *  Sets the highest level of the subsystem breakpoints on a subsystem
+ *  (-1 for none), so that messages up to that level reach them.
+ */
+void debugmsg_set_bp_verbosity(int subsys, int level)
+{
+	if (subsys >= 0 && (size_t)subsys < debugmsg_nr_of_subsystems) {
+		debugmsg_bp_verbosity[subsys] = level;
+		debugmsg_recompute_active();
+	}
+}
+
+
 const char *debugmsg_subsystem_name_by_id(int subsys)
 {
 	if (subsys >= 0 && (size_t)subsys < debugmsg_nr_of_subsystems)
@@ -672,9 +701,12 @@ int debugmsg_register_subsystem(const char* name)
 	    sizeof(char*) * debugmsg_nr_of_subsystems);
 	debugmsg_current_verbosity = realloc(debugmsg_current_verbosity,
 	    sizeof(int) * debugmsg_nr_of_subsystems);
+	debugmsg_bp_verbosity = realloc(debugmsg_bp_verbosity,
+	    sizeof(int) * debugmsg_nr_of_subsystems);
 
 	debugmsg_subsystem_name[subsys] = strdup(name);
 	debugmsg_current_verbosity[subsys] = default_verbosity;
+	debugmsg_bp_verbosity[subsys] = -1;
 
 	debugmsg_recompute_active();
 	return (int)subsys;
@@ -771,6 +803,7 @@ void debugmsg_init(void)
 	debugmsg_nr_of_subsystems = 11;
 	debugmsg_subsystem_name = malloc(sizeof(char*) * debugmsg_nr_of_subsystems);
 	debugmsg_current_verbosity = malloc(sizeof(int) * debugmsg_nr_of_subsystems);
+	debugmsg_bp_verbosity = malloc(sizeof(int) * debugmsg_nr_of_subsystems);
 
 	debugmsg_subsystem_name[SUBSYS_STARTUP]   = "";
 	debugmsg_subsystem_name[SUBSYS_EMUL]      = "emul";
@@ -785,8 +818,10 @@ void debugmsg_init(void)
 	debugmsg_subsystem_name[SUBSYS_DISPLAY]   = "display";
 
 	// Default verbosity levels.
-	for (size_t i = 0; i < debugmsg_nr_of_subsystems; ++i)
+	for (size_t i = 0; i < debugmsg_nr_of_subsystems; ++i) {
 		debugmsg_current_verbosity[i] = default_verbosity;
+		debugmsg_bp_verbosity[i] = -1;
+	}
 
 	/* Environment variable overrides: */
 	const char *logfile = getenv("GXEMUL_LOGFILE");
