@@ -230,7 +230,7 @@ X(beq_samepage_addiu)
 	MODE_uint_t rs = reg(ic->arg[0]), rt = reg(ic->arg[1]);
 	cpu->n_translated_instrs ++;
 	reg(ic[1].arg[1]) = (int32_t)
-	    ((int32_t)reg(ic[1].arg[0]) + (int32_t)ic[1].arg[2]);
+	    ((uint32_t)reg(ic[1].arg[0]) + (uint32_t)ic[1].arg[2]);
 	if (rs == rt)
 		cpu->cd.mips.next_ic = (struct mips_instr_call *) ic->arg[2];
 	else
@@ -287,7 +287,7 @@ X(bne_samepage_addiu)
 	MODE_uint_t rs = reg(ic->arg[0]), rt = reg(ic->arg[1]);
 	cpu->n_translated_instrs ++;
 	reg(ic[1].arg[1]) = (int32_t)
-	    ((int32_t)reg(ic[1].arg[0]) + (int32_t)ic[1].arg[2]);
+	    ((uint32_t)reg(ic[1].arg[0]) + (uint32_t)ic[1].arg[2]);
 	if (rs != rt)
 		cpu->cd.mips.next_ic = (struct mips_instr_call *) ic->arg[2];
 	else
@@ -1058,7 +1058,7 @@ X(jr_ra_addiu)
 	/*  jr ra, followed by an addiu  */
 	MODE_int_t rs = cpu->cd.mips.gpr[MIPS_GPR_RA];
 	reg(ic[1].arg[1]) = (int32_t)
-	    ((int32_t)reg(ic[1].arg[0]) + (int32_t)ic[1].arg[2]);
+	    ((uint32_t)reg(ic[1].arg[0]) + (uint32_t)ic[1].arg[2]);
 	cpu->pc = rs;
 	quick_pc_to_pointers(cpu);
 	cpu->n_translated_instrs ++;
@@ -1413,7 +1413,7 @@ X(div)
 	if (b == 0)
 		res = 0, rem = a;
 	else if (a == (int32_t)0x80000000U && b == -1)
-		res = 0, rem = 0;
+		res = a, rem = 0;	/*  overflows: LO = INT_MIN, HI = 0, as on an R3000  */
 	else
 		res = a / b, rem = a - b*res;
 	cpu->cd.mips.lo = (int32_t)res;
@@ -1435,12 +1435,11 @@ X(ddiv)
 	int64_t a = reg(ic->arg[0]), b = reg(ic->arg[1]);
 	int64_t res, rem;
 	if (b == 0)
-		res = 0;
+		res = 0, rem = a;
 	else if (a == (int64_t)0x8000000000000000ULL && b == -1)
-		res = 0;
+		res = a, rem = 0;	/*  overflows: as div does  */
 	else
-		res = a / b;
-	rem = a - b*res;
+		res = a / b, rem = a - b*res;
 	cpu->cd.mips.lo = res;
 	cpu->cd.mips.hi = rem;
 }
@@ -1624,12 +1623,21 @@ X(tne)
  *  arg[2] = ptr to rd
  */
 X(addu) { reg(ic->arg[2]) = (int32_t)(reg(ic->arg[0]) + reg(ic->arg[1])); }
+/*
+ *  The trapping add/sub instructions compute in unsigned arithmetic: a signed
+ *  overflow is undefined in C, and the compiler may then drop the check (gcc
+ *  -O3 did, so they never trapped). Overflow is when the operands' signs say
+ *  the result's sign is wrong:
+ */
+#define	ADD_OVERFLOWS(a,b,r)	((((a) ^ (r)) & ((b) ^ (r))) < 0)
+#define	SUB_OVERFLOWS(a,b,r)	((((a) ^ (b)) & ((a) ^ (r))) < 0)
+
 X(add)
 {
 	int32_t rs = reg(ic->arg[0]), rt = reg(ic->arg[1]);
-	int32_t rd = rs + rt;
+	int32_t rd = (int32_t)((uint32_t)rs + (uint32_t)rt);
 
-	if (unlikely((rs >= 0 && rt >= 0 && rd < 0) || (rs < 0 && rt < 0 && rd >= 0))) {
+	if (unlikely(ADD_OVERFLOWS(rs, rt, rd))) {
 		/*  Synch. PC and cause an exception:  */
 		int low_pc = ((size_t)ic - (size_t)cpu->cd.mips.cur_ic_page)
 		    / sizeof(struct mips_instr_call);
@@ -1644,9 +1652,9 @@ X(daddu){ reg(ic->arg[2]) = reg(ic->arg[0]) + reg(ic->arg[1]); }
 X(dadd)
 {
 	int64_t rs = reg(ic->arg[0]), rt = reg(ic->arg[1]);
-	int64_t rd = rs + rt;
+	int64_t rd = (int64_t)((uint64_t)rs + (uint64_t)rt);
 
-	if (unlikely((rs >= 0 && rt >= 0 && rd < 0) || (rs < 0 && rt < 0 && rd >= 0))) {
+	if (unlikely(ADD_OVERFLOWS(rs, rt, rd))) {
 		/*  Synch. PC and cause an exception:  */
 		int low_pc = ((size_t)ic - (size_t)cpu->cd.mips.cur_ic_page)
 		    / sizeof(struct mips_instr_call);
@@ -1660,11 +1668,10 @@ X(dadd)
 X(subu) { reg(ic->arg[2]) = (int32_t)(reg(ic->arg[0]) - reg(ic->arg[1])); }
 X(sub)
 {
-	/*  NOTE: Negating rt and using addition. TODO: Is this correct?  */
-	int32_t rs = reg(ic->arg[0]), rt = - reg(ic->arg[1]);
-	int32_t rd = rs + rt;
+	int32_t rs = reg(ic->arg[0]), rt = reg(ic->arg[1]);
+	int32_t rd = (int32_t)((uint32_t)rs - (uint32_t)rt);
 
-	if (unlikely((rs >= 0 && rt >= 0 && rd < 0) || (rs < 0 && rt < 0 && rd >= 0))) {
+	if (unlikely(SUB_OVERFLOWS(rs, rt, rd))) {
 		/*  Synch. PC and cause an exception:  */
 		int low_pc = ((size_t)ic - (size_t)cpu->cd.mips.cur_ic_page)
 		    / sizeof(struct mips_instr_call);
@@ -1678,11 +1685,10 @@ X(sub)
 X(dsubu){ reg(ic->arg[2]) = reg(ic->arg[0]) - reg(ic->arg[1]); }
 X(dsub)
 {
-	/*  NOTE: Negating rt and using addition. TODO: Is this correct?  */
-	int64_t rs = reg(ic->arg[0]), rt = - reg(ic->arg[1]);
-	int64_t rd = rs + rt;
+	int64_t rs = reg(ic->arg[0]), rt = reg(ic->arg[1]);
+	int64_t rd = (int64_t)((uint64_t)rs - (uint64_t)rt);
 
-	if (unlikely((rs >= 0 && rt >= 0 && rd < 0) || (rs < 0 && rt < 0 && rd >= 0))) {
+	if (unlikely(SUB_OVERFLOWS(rs, rt, rd))) {
 		/*  Synch. PC and cause an exception:  */
 		int low_pc = ((size_t)ic - (size_t)cpu->cd.mips.cur_ic_page)
 		    / sizeof(struct mips_instr_call);
@@ -1725,16 +1731,18 @@ X(dsra) { reg(ic->arg[2]) = (int64_t)reg(ic->arg[0]) >> (int64_t)ic->arg[1]; }
 X(dsrav){ int64_t sa = reg(ic->arg[1]) & 63;
 	 reg(ic->arg[2]) = (int64_t)reg(ic->arg[0]) >> sa; }
 X(mul) { reg(ic->arg[2]) = (int32_t)
-	( (int32_t)reg(ic->arg[0]) * (int32_t)reg(ic->arg[1]) ); }
+	( (uint32_t)reg(ic->arg[0]) * (uint32_t)reg(ic->arg[1]) ); }
 X(movn) { if (reg(ic->arg[1])) reg(ic->arg[2]) = reg(ic->arg[0]); }
 X(movz) { if (!reg(ic->arg[1])) reg(ic->arg[2]) = reg(ic->arg[0]); }
 
 X(ror)
 {
 	uint32_t result = reg(ic->arg[0]);
-	int sa = ic->arg[1];
+	int sa = ic->arg[1] & 31;
 
-	result = (result >> sa) | (result << (32-sa));
+	/*  (A shift by 32 is undefined in C.)  */
+	if (sa != 0)
+		result = (result >> sa) | (result << (32-sa));
 
 	reg(ic->arg[2]) = (int32_t) result;
 }
@@ -1742,9 +1750,11 @@ X(ror)
 X(rorv)
 {
 	uint32_t result = reg(ic->arg[0]);
-	int sa = reg(ic->arg[1]);
+	int sa = reg(ic->arg[1]) & 31;
 
-	result = (result >> sa) | (result << (32-sa));
+	/*  (A shift by 32 is undefined in C.)  */
+	if (sa != 0)
+		result = (result >> sa) | (result << (32-sa));
 
 	reg(ic->arg[2]) = (int32_t) result;
 }
@@ -1789,7 +1799,7 @@ X(pextlw)
 X(madd)
 {
 	int64_t rs = (int32_t)reg(ic->arg[0]), rt = (int32_t)reg(ic->arg[1]);
-	int64_t sum = rs * rt,
+	uint64_t sum = (uint64_t)rs * (uint64_t)rt,
 	    hilo = (cpu->cd.mips.hi << 32) | (uint32_t)(cpu->cd.mips.lo);
 	hilo += sum;
 	cpu->cd.mips.hi = (int32_t)(hilo>>32); cpu->cd.mips.lo = (int32_t)hilo;
@@ -1797,7 +1807,7 @@ X(madd)
 X(madd_rd)
 {
 	int64_t rs = (int32_t)reg(ic->arg[0]), rt = (int32_t)reg(ic->arg[1]);
-	int64_t sum = rs * rt,
+	uint64_t sum = (uint64_t)rs * (uint64_t)rt,
 	    hilo = (cpu->cd.mips.hi << 32) | (uint32_t)(cpu->cd.mips.lo);
 	hilo += sum;
 	cpu->cd.mips.hi = (int32_t)(hilo>>32); cpu->cd.mips.lo = (int32_t)hilo;
@@ -1806,7 +1816,7 @@ X(madd_rd)
 X(msub)
 {
 	int64_t rs = (int32_t)reg(ic->arg[0]), rt = (int32_t)reg(ic->arg[1]);
-	int64_t sum = rs * rt,
+	uint64_t sum = (uint64_t)rs * (uint64_t)rt,
 	    hilo = (cpu->cd.mips.hi << 32) | (uint32_t)(cpu->cd.mips.lo);
 	hilo -= sum;
 	cpu->cd.mips.hi = (int32_t)(hilo>>32); cpu->cd.mips.lo = (int32_t)hilo;
@@ -1814,7 +1824,7 @@ X(msub)
 X(maddu)
 {
 	int64_t rs = (uint32_t)reg(ic->arg[0]), rt = (uint32_t)reg(ic->arg[1]);
-	int64_t sum = rs * rt,
+	uint64_t sum = (uint64_t)rs * (uint64_t)rt,
 	    hilo = (cpu->cd.mips.hi << 32) | (uint32_t)(cpu->cd.mips.lo);
 	hilo += sum;
 	cpu->cd.mips.hi = (int32_t)(hilo>>32); cpu->cd.mips.lo = (int32_t)hilo;
@@ -1822,7 +1832,7 @@ X(maddu)
 X(maddu_rd)
 {
 	int64_t rs = (uint32_t)reg(ic->arg[0]), rt = (uint32_t)reg(ic->arg[1]);
-	int64_t sum = rs * rt,
+	uint64_t sum = (uint64_t)rs * (uint64_t)rt,
 	    hilo = (cpu->cd.mips.hi << 32) | (uint32_t)(cpu->cd.mips.lo);
 	hilo += sum;
 	cpu->cd.mips.hi = (int32_t)(hilo>>32); cpu->cd.mips.lo = (int32_t)hilo;
@@ -1831,7 +1841,7 @@ X(maddu_rd)
 X(msubu)
 {
 	int64_t rs = (uint32_t)reg(ic->arg[0]), rt = (uint32_t)reg(ic->arg[1]);
-	int64_t sum = rs * rt,
+	uint64_t sum = (uint64_t)rs * (uint64_t)rt,
 	    hilo = (cpu->cd.mips.hi << 32) | (uint32_t)(cpu->cd.mips.lo);
 	hilo -= sum;
 	cpu->cd.mips.hi = (int32_t)(hilo>>32); cpu->cd.mips.lo = (int32_t)hilo;
@@ -1912,9 +1922,9 @@ X(dclo)
 X(addi)
 {
 	int32_t rs = reg(ic->arg[0]), imm = (int32_t)ic->arg[2];
-	int32_t rt = rs + imm;
+	int32_t rt = (int32_t)((uint32_t)rs + (uint32_t)imm);
 
-	if (unlikely((rs >= 0 && imm >= 0 && rt < 0) || (rs < 0 && imm < 0 && rt >= 0))) {
+	if (unlikely(ADD_OVERFLOWS(rs, imm, rt))) {
 		/*  Synch. PC and cause an exception:  */
 		int low_pc = ((size_t)ic - (size_t)cpu->cd.mips.cur_ic_page)
 		    / sizeof(struct mips_instr_call);
@@ -1928,14 +1938,14 @@ X(addi)
 X(addiu)
 {
 	reg(ic->arg[1]) = (int32_t)
-	    ((int32_t)reg(ic->arg[0]) + (int32_t)ic->arg[2]);
+	    ((uint32_t)reg(ic->arg[0]) + (uint32_t)ic->arg[2]);
 }
 X(daddi)
 {
 	int64_t rs = reg(ic->arg[0]), imm = (int32_t)ic->arg[2];
-	int64_t rt = rs + imm;
+	int64_t rt = (int64_t)((uint64_t)rs + (uint64_t)imm);
 
-	if (unlikely((rs >= 0 && imm >= 0 && rt < 0) || (rs < 0 && imm < 0 && rt >= 0))) {
+	if (unlikely(ADD_OVERFLOWS(rs, imm, rt))) {
 		/*  Synch. PC and cause an exception:  */
 		int low_pc = ((size_t)ic - (size_t)cpu->cd.mips.cur_ic_page)
 		    / sizeof(struct mips_instr_call);
@@ -3126,11 +3136,11 @@ X(addiu_bne_samepage_addiu)
 
 	cpu->n_translated_instrs += 2;
 	reg(ic[0].arg[1]) = (int32_t)
-	    ((int32_t)reg(ic[0].arg[0]) + (int32_t)ic[0].arg[2]);
+	    ((uint32_t)reg(ic[0].arg[0]) + (uint32_t)ic[0].arg[2]);
 	rs = reg(ic[1].arg[0]);
 	rt = reg(ic[1].arg[1]);
 	reg(ic[2].arg[1]) = (int32_t)
-	    ((int32_t)reg(ic[2].arg[0]) + (int32_t)ic[2].arg[2]);
+	    ((uint32_t)reg(ic[2].arg[0]) + (uint32_t)ic[2].arg[2]);
 	if (rs != rt)
 		cpu->cd.mips.next_ic = (struct mips_instr_call *) ic[1].arg[2];
 	else
@@ -3209,7 +3219,7 @@ X(lui_addiu)
 
 	reg(ic[0].arg[0]) = (int32_t)ic[0].arg[1];
 	reg(ic[1].arg[1]) = (int32_t)
-	    ((int32_t)reg(ic[1].arg[0]) + (int32_t)ic[1].arg[2]);
+	    ((uint32_t)reg(ic[1].arg[0]) + (uint32_t)ic[1].arg[2]);
 
 	cpu->n_translated_instrs ++;
 	cpu->cd.mips.next_ic = ic + 2;
@@ -3224,7 +3234,7 @@ X(lui_addiu)
 X(b_samepage_addiu)
 {
 	reg(ic[1].arg[1]) = (int32_t)
-	    ( (int32_t)reg(ic[1].arg[0]) + (int32_t)ic[1].arg[2] );
+	    ((uint32_t)reg(ic[1].arg[0]) + (uint32_t)ic[1].arg[2]);
 	cpu->n_translated_instrs ++;
 	cpu->cd.mips.next_ic = (struct mips_instr_call *) ic->arg[2];
 }
@@ -3910,6 +3920,8 @@ X(to_be_translated)
 					break;
 				default:goto bad;
 				}
+				if (rd == MIPS_GPR_ZERO)
+					ic->f = instr(nop);
 				break;
 			}
 
@@ -4052,6 +4064,15 @@ X(to_be_translated)
 			case SPECIAL_TNE:
 				/*  In these instructions, rd is a 'code',
 				    only read by trap handling software.  */
+				break;
+			case SPECIAL_ADD:
+			case SPECIAL_SUB:
+			case SPECIAL_DADD:
+			case SPECIAL_DSUB:
+				/*  Still trap on overflow when rd is $zero;
+				    the result goes to the scratch register:  */
+				if (rd == MIPS_GPR_ZERO)
+					ic->arg[2] = (size_t)&cpu->cd.mips.scratch;
 				break;
 			default:if (rd == MIPS_GPR_ZERO)
 					ic->f = instr(nop);
@@ -4237,8 +4258,14 @@ X(to_be_translated)
 			}
 		}
 
-		if (rt == MIPS_GPR_ZERO)
-			ic->f = instr(nop);
+		if (rt == MIPS_GPR_ZERO) {
+			/*  addi and daddi still trap on overflow; the
+			    result goes to the scratch register:  */
+			if (ic->f == instr(addi) || ic->f == instr(daddi))
+				ic->arg[1] = (size_t)&cpu->cd.mips.scratch;
+			else
+				ic->f = instr(nop);
+		}
 
 		if (ic->f == instr(ori))
 			cpu->cd.mips.combination_check = COMBINE(ori);
