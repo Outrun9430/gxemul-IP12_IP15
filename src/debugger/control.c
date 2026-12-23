@@ -85,6 +85,7 @@ extern bool emul_shutdown;
 extern int debugger_cur_cpu;
 extern int debugger_cur_machine;
 extern volatile int single_step_breakpoint;
+extern volatile int single_step_breakpoint_cpu;
 
 static struct emul *ctl_emul;
 static int listen_fd = -1;
@@ -500,9 +501,13 @@ void control_note_stop(struct machine *m, const char *reason)
 		cpu = 0;
 
 	/*  Which CPU, at which breakpoint? (Compared as in cpu_dyntrans.c,
-	    in 32 bits for 32-bit CPUs.)  */
+	    in 32 bits for 32-bit CPUs.)  The one that stopped first, then
+	    any other:  */
 	if (strcmp(reason, "breakpoint") == 0)
-		for (int j = 0; j < m->ncpus && bp == 0; j++) {
+		for (int k = -1; k < m->ncpus && bp == 0; k++) {
+			int j = k < 0? single_step_breakpoint_cpu : k;
+			if (j < 0 || j >= m->ncpus)
+				continue;
 			uint64_t mask = m->cpus[j]->is_32bit?
 			    0xffffffffULL : ~0ULL;
 			for (int i = 0; i < m->breakpoints.n; i++)
@@ -646,6 +651,8 @@ CTL_HANDLER(cmd_status)
 		cJSON_AddNumberToObject(co, "id", j);
 		add_addr(co, "pc", m->cpus[j], CPU_ARCH_PC(m->cpus[j]));
 		cJSON_AddBoolToObject(co, "halted", !m->cpus[j]->running);
+		cJSON_AddNumberToObject(co, "ninstrs",
+		    (double) m->cpus[j]->ninstrs);
 		cJSON_AddItemToArray(cpus, co);
 	}
 
@@ -1283,8 +1290,11 @@ CTL_HANDLER(cmd_reg_set)
 		    name->valuestring);
 
 	/*  A new pc leaves the breakpoint we were stopped at:  */
-	if (cpu->pc != old_pc)
-		single_step_breakpoint = 0;
+	if (cpu->pc != old_pc) {
+		cpu->past_breakpoint = cpu->at_breakpoint = false;
+		if (cpu->cpu_id == single_step_breakpoint_cpu)
+			single_step_breakpoint = 0;
+	}
 
 	settings_entry(cpu->settings, i, &ename, &type, &format, &v);
 	char buf[24];

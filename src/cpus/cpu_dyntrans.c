@@ -1879,9 +1879,11 @@ void DYNTRANS_UPDATE_TRANSLATION_TABLE(struct cpu *cpu, uint64_t vaddr_page,
 
 #ifdef DYNTRANS_TO_BE_TRANSLATED_HEAD
 	/*
-	 *  Check for breakpoints.
+	 *  Check for breakpoints.  (Not on a CPU that is to get past the
+	 *  one it stopped at; the others still stop at theirs.)
 	 */
-	if (!single_step_breakpoint && !cpu->translation_readahead) {
+	bool bp_waiting = false;
+	if (!cpu->past_breakpoint && !cpu->translation_readahead) {
 #ifdef DYNTRANS_ALPHA
 		MODE_uint_t curpc = alpha_pc_to_arch(cpu, cpu->pc);
 #else
@@ -1907,10 +1909,46 @@ void DYNTRANS_UPDATE_TRANSLATION_TABLE(struct cpu *cpu, uint64_t vaddr_page,
 					debugmsg_cpu(cpu, SUBSYS_CPU, "cpu", VERBOSITY_ERROR, "ERROR! Breakpoint in a delay"
 					    " slot! Not yet supported.\n");
 #endif
-				single_step_breakpoint = 1;
+				/*
+				 *  A stop is named for one CPU, which becomes
+				 *  the debugger's current CPU and gets past
+				 *  its breakpoint when the machine goes on
+				 *  (debugger_resume_breakpoint(); not before,
+				 *  even if it runs later in this round).
+				 *  Others that come to one meanwhile wait at
+				 *  theirs, and later stops are named for them
+				 *  in turn, the next after the CPU named last
+				 *  (so that one which loops back to its
+				 *  breakpoint at once can't keep them waiting).
+				 *  While stepping, only the debugger's current
+				 *  CPU is named; the others wait.
+				 */
+				cpu->at_breakpoint = true;
+				if (single_step_breakpoint != 1 &&
+				    (!single_step ||
+				    cpu->cpu_id == debugger_cur_cpu)) {
+					struct machine *m = cpu->machine;
+					int k, named = cpu->cpu_id;
+					for (k = 1; !single_step &&
+					    k <= m->ncpus; k++) {
+						int j = (single_step_breakpoint_cpu
+						    + k) % m->ncpus;
+						if (m->cpus[j]->at_breakpoint &&
+						    cpu_at_breakpoint(m->cpus[j])) {
+							named = j;
+							break;
+						}
+					}
+					m->cpus[named]->at_breakpoint = false;
+					single_step_breakpoint = 1;
+					single_step_breakpoint_cpu = named;
+					debugger_cur_cpu = named;
+				} else
+					bp_waiting = true;
 				single_step = true;
 				goto stop_running_translated;
 			}
+		cpu->at_breakpoint = false;
 	}
 #endif	/*  DYNTRANS_TO_BE_TRANSLATED_HEAD  */
 
@@ -1999,14 +2037,15 @@ void DYNTRANS_UPDATE_TRANSLATION_TABLE(struct cpu *cpu, uint64_t vaddr_page,
 	/*
 	 *  Special case when single-stepping: Execute the translated
 	 *  instruction, but then replace it with a "to be translated"
-	 *  directly afterwards.
+	 *  directly afterwards.  (Only on the CPU that a breakpoint
+	 *  stopped: the others translate as usual, and they may run first.)
 	 */
-	if ((single_step_breakpoint && cpu->delay_slot == NOT_DELAYED)
+	if ((cpu->past_breakpoint && cpu->delay_slot == NOT_DELAYED)
 #ifdef DYNTRANS_DELAYSLOT
 	    || in_crosspage_delayslot
 #endif
 	    ) {
-		single_step_breakpoint = 0;
+		cpu->past_breakpoint = false;
 		ic->f(cpu, ic);
 		ic->f = TO_BE_TRANSLATED;
 		return;
@@ -2119,8 +2158,11 @@ bad:	/*
 stop_running_translated:
 
 	// This makes sure that we stop in the debugger, even if e.g.
-	// "step 100" was executing and 50 steps remained.
-	debugger_reset();
+	// "step 100" was executing and 50 steps remained.  (Not for a CPU
+	// that only waits at its breakpoint while another is stepped: the
+	// step goes on.)
+	if (!bp_waiting)
+		debugger_reset();
 
 	ic = cpu->cd.DYNTRANS_ARCH.next_ic = &nothing_call;
 	cpu->cd.DYNTRANS_ARCH.next_ic ++;

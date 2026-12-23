@@ -73,6 +73,8 @@ volatile bool subsys_bp_dropped = false;
 bool about_to_enter_single_step = false;
 bool debugger_enter_at_end_of_run = false;
 volatile int single_step_breakpoint = 0;
+/*  The CPU that the stop is named for (see cpu_dyntrans.c).  */
+volatile int single_step_breakpoint_cpu = 0;
 
 extern bool emul_shutdown;
 extern bool emul_executing;
@@ -333,6 +335,7 @@ bool debugger_subsys_breakpoint_check(struct cpu *cpu, int subsystem, int verbos
 		if (cpu != NULL && emul_executing && !single_step) {
 			debugger_set_stop_reason("subsystem breakpoint");
 			single_step_breakpoint = 2;	/*  not an address bp  */
+			single_step_breakpoint_cpu = cpu->cpu_id;
 			fatal_error_cpu_stop(cpu);
 			subsys_bp_dropped = true;
 			debugger_ctl_stop("subsystem breakpoint");
@@ -369,6 +372,24 @@ bool debugger_is_stopped(void)
 void debugger_ctl_continue(void)
 {
 	exit_debugger = true;
+}
+
+/*
+ *  debugger_resume_breakpoint():
+ *
+ *  Called when the machine goes on after a stop (or a step of several):
+ *  the CPU that the stop at a breakpoint was named for gets past it, and
+ *  the next CPU to come to one is named.
+ */
+static void debugger_resume_breakpoint(void)
+{
+	int c = single_step_breakpoint_cpu;
+
+	if (single_step_breakpoint && c >= 0 && c < debugger_machine->ncpus) {
+		debugger_machine->cpus[c]->past_breakpoint = true;
+		debugger_machine->cpus[c]->at_breakpoint = false;
+	}
+	single_step_breakpoint = 0;
 }
 
 void debugger_ctl_step(int n)
@@ -420,7 +441,13 @@ void debugger_assignment(struct machine *m, char *cmd)
 	char *left, *right;
 	int res_left, res_right;
 	uint64_t tmp;
-	uint64_t old_pc = m->cpus[0]->pc;	/*  TODO: multiple cpus?  */
+	uint64_t *old_pc;
+	int i;
+
+	CHECK_ALLOCATION(old_pc = (uint64_t *) malloc(sizeof(uint64_t) *
+	    m->ncpus));
+	for (i = 0; i < m->ncpus; i++)
+		old_pc[i] = m->cpus[i]->pc;
 
 	CHECK_ALLOCATION(left = (char *) malloc(MAX_CMD_BUFLEN));
 	strlcpy(left, cmd, MAX_CMD_BUFLEN);
@@ -467,13 +494,17 @@ void debugger_assignment(struct machine *m, char *cmd)
 	}
 
 	/*
-	 *  If the PC has changed, then release any breakpoint we were
-	 *  currently stopped at.
-	 *
-	 *  TODO: multiple cpus?
+	 *  A CPU whose PC has changed is no longer at the breakpoint it
+	 *  stopped at.
 	 */
-	if (old_pc != m->cpus[0]->pc)
-		single_step_breakpoint = 0;
+	for (i = 0; i < m->ncpus; i++)
+		if (old_pc[i] != m->cpus[i]->pc) {
+			m->cpus[i]->past_breakpoint = false;
+			m->cpus[i]->at_breakpoint = false;
+			if (i == single_step_breakpoint_cpu)
+				single_step_breakpoint = 0;
+		}
+	free(old_pc);
 
 	free(left);
 }
@@ -931,6 +962,7 @@ void debugger(void)
 
 	if (debugger_n_steps_left_before_interaction > 0) {
 		debugger_n_steps_left_before_interaction --;
+		debugger_resume_breakpoint();
 		return;
 	}
 
@@ -969,6 +1001,7 @@ void debugger(void)
 			printf("\n");
 			if (exit_debugger_to_continue_single_stepping) {
 				debugger_interactive = false;
+				debugger_resume_breakpoint();
 				return;
 			}
 			break;
@@ -1002,6 +1035,7 @@ void debugger(void)
 		/*  Special hack for the "step" command:  */
 		if (exit_debugger_to_continue_single_stepping) {
 			debugger_interactive = false;
+			debugger_resume_breakpoint();
 			return;
 		}
 	}
@@ -1019,6 +1053,8 @@ void debugger(void)
 	}
 
 	single_step = false;
+
+	debugger_resume_breakpoint();
 }
 
 

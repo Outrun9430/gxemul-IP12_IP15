@@ -470,6 +470,15 @@ struct cpu {
 	    instructions more.  */
 	int		locks_held;
 
+	/*  Stopped at a breakpoint: run that instruction (once) before
+	    looking for breakpoints again.  Each CPU has its own, so that
+	    several can be at breakpoints at once.  */
+	bool		past_breakpoint;
+
+	/*  Came to a breakpoint that another CPU's stop was named for: it
+	    waits there, without running, until a stop is named for it.  */
+	bool		at_breakpoint;
+
 	/*  Until ninstrs reaches this, run one instruction at a time, so
 	    that ninstrs + n_translated_instrs is exact at any device access
 	    (a device's timer that counts instructions can ask for it).  */
@@ -523,6 +532,7 @@ void cpu_functioncall_trace(struct cpu *cpu, uint64_t f);
 void cpu_functioncall_trace_return(struct cpu *cpu);
 
 void cpu_create_or_reset_tc(struct cpu *cpu);
+bool cpu_at_breakpoint(struct cpu *cpu);
 void cpu_invalidate_code_all_cpus(struct cpu *cpu, uint64_t paddr);
 void cpu_mark_nonwritable_all_cpus(struct cpu *cpu, uint64_t paddr);
 

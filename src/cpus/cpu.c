@@ -301,6 +301,24 @@ void cpu_functioncall_trace_return(struct cpu *cpu)
 
 
 /*
+ *  cpu_at_breakpoint():
+ *
+ *  Is the CPU's pc at one of the machine's breakpoints? (Compared in 32
+ *  bits for a 32-bit CPU, as in cpu_dyntrans.c.)
+ */
+bool cpu_at_breakpoint(struct cpu *cpu)
+{
+	uint64_t mask = cpu->is_32bit? 0xffffffffULL : ~0ULL;
+	struct breakpoints *b = &cpu->machine->breakpoints;
+
+	for (int i = 0; i < b->n; i++)
+		if ((CPU_ARCH_PC(cpu) & mask) == (b->addr[i] & mask))
+			return true;
+	return false;
+}
+
+
+/*
  *  cpu_create_or_reset_tc():
  *
  *  Create the translation cache in memory (ie allocate memory for it), if
