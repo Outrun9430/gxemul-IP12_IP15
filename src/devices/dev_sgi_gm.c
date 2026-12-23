@@ -206,9 +206,19 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMCMD_PIXDMA_W		0x61	/*  host memory to screen  */
 #define	GMCMD_READPIX		0x0a	/*  readpixels(), readRGB(): n, 0/1,
 					    bytes, 12 (indices) or 20 (RGB)  */
-#define	GMCMD_RECTCOPY		0x09	/*  rectcopy(): x, y, rows, width,
-					    1, to x, y + 0x400, 0, width,
-					    1, rows  */
+#define	GMCMD_RECTCOPY		0x09	/*  rectcopy(): x, y, rows, width, y
+					    zoom, to x, y + 0x400, 0: from
+					    the top row down (1: up), the
+					    zoomed width, x zoom, the zoomed
+					    height  */
+#define	GMCMD_WRITEPIX		0x5d	/*  writepixels(), writeRGB(): n, 0,
+					    then a word (two halfwords) for
+					    each pixel  */
+#define	GMFN_WRITEPIX		0x8c	/*  the same, longer rows: n, bytes;
+					    the pixels are in the readback
+					    buffer, 2 (indices) or 4 bytes  */
+#define	GMOP_PIXELS		0x4b	/*  writepixels(): 4 pixels, packed as
+					    halfwords in 2 words  */
 /*
  *  The context readback buffers: IRIX's gm.o sets up 16 of them 0x3000
  *  bytes apart (its init loop adds 12288 per context while it fills the
@@ -945,6 +955,46 @@ static void gm_readpix(struct sgi_gm_data *d)
 }
 
 /*
+ *  writepixels() and writeRGB(): n pixels from the character position to the
+ *  right, which then moves past them.
+ */
+static void gm_writepix(struct sgi_gm_data *d, int dma)
+{
+	uint16_t *a = d->p->gmarg + (dma? 1 : 0);
+	uint32_t buf = gm_cxbuf(d), v;
+	uint64_t ram = (uint64_t) d->machine->physical_ram_in_mb << 20;
+	uint8_t b[4];
+	int i, x, y, sz = 4, n = a[0];
+
+	if (d->gt == NULL)
+		return;
+	if (dma) {
+		if (n > 0 && a[1] < 4 * n)
+			sz = 2;
+		if (n * sz > a[1])
+			n = a[1] / sz;
+		if (n * sz > GM_CXBUF_HALF - 8)
+			n = (GM_CXBUF_HALF - 8) / sz;
+		if (buf == 0 || (uint64_t) buf + 8 + n * sz > ram)
+			return;
+	} else if (n > (d->p->gmarg_n - 2) / 2)
+		n = (d->p->gmarg_n - 2) / 2;
+	if (!dev_sgi_gt_getcpos(d->gt, &x, &y))
+		return;
+	for (i = 0; i < n; i++) {
+		if (dma) {
+			gm_mem(d, buf + 8 + i * sz, b, sz, 0);
+			v = sz == 2? (uint32_t) (b[0] << 8) | b[1] : ((uint32_t) b[0] << 24) |
+			    (b[1] << 16) | (b[2] << 8) | b[3];
+		} else
+			v = ((uint32_t) a[2 + 2 * i] << 16) | a[3 + 2 * i];
+		if (x + i < GM_XSIZE)
+			dev_sgi_gt_writeraw(d->gt, x + i, y, v);
+	}
+	dev_sgi_gt_movecpos(d->gt, n);
+}
+
+/*
  *  A pixel DMA (lrectwrite(), rectwrite(), lrectread() ...): the arguments
  *  are a list of halfwords, made by IRIX's gt_rectop().  The header, 8: x,
  *  y + 0x400 (from the bottom), rows a band and pixels a row (both on the
@@ -1179,7 +1229,13 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 				    d->p->gmarg_n > 1? d->p->gmarg[1] : 0);
 			break;		/*  libgl doesn't wait  */
 		}
+		if (d->p->gmarg_n >= 3 && d->p->gmarg[0] == GMFN_WRITEPIX)
+			gm_writepix(d, 1);
 		gm_readback(d, d->p->gmarg_n > 0? d->p->gmarg[0] : 0);
+		break;
+	case GMCMD_WRITEPIX:
+		if (d->p->gmarg_n >= 2)
+			gm_writepix(d, 0);
 		break;
 	case GMCMD_REGISTER:
 		if (d->p->gmarg_n >= 4 && d->gt != NULL)
@@ -1230,7 +1286,11 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 			dev_sgi_gt_rectcopy(d->gt, (int16_t) d->p->gmarg[0],
 			    (int16_t) d->p->gmarg[1], (int16_t) d->p->gmarg[3],
 			    (int16_t) d->p->gmarg[2], (int16_t) d->p->gmarg[5],
-			    (int16_t) d->p->gmarg[6] - 0x400);
+			    (int16_t) d->p->gmarg[6] - 0x400,
+			    d->p->gmarg_n >= 11? (int16_t) d->p->gmarg[9] : 1,
+			    d->p->gmarg_n >= 11? (int16_t) d->p->gmarg[4] : 1,
+			    d->p->gmarg_n >= 11? (int16_t) d->p->gmarg[10] : 0,
+			    d->p->gmarg_n >= 11 && d->p->gmarg[7] == 0);
 		break;
 	case GMCMD_PIXDMA_W:
 	case GMCMD_PIXDMA_R:
@@ -1309,6 +1369,18 @@ static void gm_token(struct sgi_gm_data *d, uint32_t op, uint32_t fmt,
 			if ((fmt >> 2) == 3)
 				d->p->gmarg[d->p->gmarg_n++] = w[i] >> 16;
 			d->p->gmarg[d->p->gmarg_n++] = w[i];
+		}
+		return;
+	}
+
+	/*  The GE makes a word of each pixel (inferred: writepixels() sends
+	    the ones left over as words, and nothing else in the GM's command
+	    tells writepixels() and writeRGB() apart).  */
+	if (op == GMOP_PIXELS && fmt == 0xe) {
+		for (i = 0; i < 2 * n && d->p->gmarg_n < GM_GMARGMAX - 1; i++) {
+			d->p->gmarg[d->p->gmarg_n++] = 0;
+			d->p->gmarg[d->p->gmarg_n++] = w[i / 2] >>
+			    (i & 1? 0 : 16);
 		}
 		return;
 	}

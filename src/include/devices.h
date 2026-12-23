@@ -642,6 +642,7 @@ void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n);
 void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p);
 void dev_sgi_gt_writeindex(struct sgi_gt *g, int x, int y, unsigned v);
 void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p);
+void dev_sgi_gt_writeraw(struct sgi_gt *g, int x, int y, uint32_t v);
 void dev_sgi_gt_swap(struct sgi_gt *g, uint32_t mode, int bank);
 void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1);
 /*  GM functions of pick(), gselect() and feedback():  */
@@ -654,13 +655,13 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1);
 #define	GT_FN_PASSTHROUGH	0x4b
 void dev_sgi_gt_names(struct sgi_gt *g, int fn, unsigned name);
 int dev_sgi_gt_takehits(struct sgi_gt *g, int cx, uint8_t *p, int max, int *left);
-void dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y);
+int dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y);
 void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx);
 void dev_sgi_gt_getstate(struct sgi_gt *g, uint16_t *h);
 void dev_sgi_gt_getgpos(struct sgi_gt *g, uint32_t *f);
 uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb);
 void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
-	int dx, int dy);
+	int dx, int dy, int xz, int yz, int dh, int down);
 void dev_sgi_gt_clearvalue(struct sgi_gt *g, uint32_t value);
 #define	GT_DMA_VERTEX		0x100
 #define	GT_DMA_POLYVERTEX	0x101

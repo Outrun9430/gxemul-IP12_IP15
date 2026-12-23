@@ -178,6 +178,8 @@ struct gt_cx {
 					    where the WID is the context's  */
 	int		wid;		/*  draws where the WID is this; -1: all  */
 	int		pat_on;		/*  a 16 x 16 pattern (GM command 0xc)  */
+	int		zcol;		/*  gt_span() compares colours, not z:
+					    see gt_zcolor()  */
 	int		zsrc_depth;	/*  zsource() == ZSRC_DEPTH: GM variable
 					    0xfa2 is 0 (zbuffer(TRUE) sends it
 					    too; zbuffer(FALSE) and winopen()
@@ -555,6 +557,40 @@ static int gt_shade(struct gt_cx *c, int i, int x, int y)
 	return (int) (v + 0.5);
 }
 
+/*  The z test of a pixel, row fy, and the write to the z buffer if it
+    passes.  */
+static int gt_zpass(struct sgi_gt *g, struct gt_cx *c, int x, int y, int fy)
+{
+	double zd;
+	uint32_t z;
+
+	if (!(c->zsrc_depth || (c->reg_7 & 0x20000)) || !c->zon)
+		return 1;
+	zd = c->za * x + c->zb * y + c->zc;
+	if (zd < c->zmin) zd = c->zmin;
+	if (zd > c->zmax) zd = c->zmax;
+	z = !(zd > 0.0)? 0 : zd >= GT_ZMAX? GT_ZMAX : (uint32_t) zd;
+	if (!gt_ztest(c, z, g->zbuf[fy][x]))
+		return 0;
+	/*  0x40 is zwritemask()'s bit.  */
+	if ((c->reg_7 & 0x20000) && (c->reg_a & 0x40))
+		g->zbuf[fy][x] = z;
+	return 1;
+}
+
+/*
+ *  zsource(ZSRC_COLOR) with zbuffer(TRUE): GM variable 0xfa2 is 1, and
+ *  register 0xa's bits 0xc00 say what the new pixel is compared with, bank
+ *  A (0) or B (0x400), not z (0x800).  BUGS in linesmooth(3G): on the GT
+ *  only for smooth lines in colour map mode without subpixel().  The z
+ *  buffer is not changed.
+ */
+static int gt_zcolor(struct gt_cx *c)
+{
+	return c->cimode && c->aaline_ci && (c->reg_7 & 0x20000) &&
+	    !c->zsrc_depth && !(c->reg_a & 0x800);
+}
+
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
 	unsigned char *p, *q, col[4];
@@ -578,7 +614,10 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			if ((c->reg_f & 0x10) && c->wid >= 0 &&
 			    g->wid[fy][x] != c->wid)
 				continue;
-			if (!c->pat_on || (c->pat[y & 15] & (0x8000 >> (x & 15))))
+			/*  (Tested with the normal z buffer: BUG in
+			    zbuffer(3G).)  */
+			if ((!c->pat_on || (c->pat[y & 15] &
+			    (0x8000 >> (x & 15)))) && gt_zpass(g, c, x, y, fy))
 				g->ovl[fy][x] = (old & ~wm) |
 				    ((c->ci << c->auxsh) & wm);
 		}
@@ -608,19 +647,8 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 				continue;
 			g->onceid[fy][x] = g->once;
 		}
-		if ((c->zsrc_depth || (c->reg_7 & 0x20000)) && c->zon) {
-			double zd = c->za * x + c->zb * y + c->zc;
-			uint32_t z;
-			if (zd < c->zmin) zd = c->zmin;
-			if (zd > c->zmax) zd = c->zmax;
-			z = !(zd > 0.0)? 0 : zd >= GT_ZMAX?
-			    GT_ZMAX : (uint32_t) zd;
-			if (!gt_ztest(c, z, g->zbuf[fy][x]))
-				continue;
-			/*  0x40 is zwritemask()'s bit.  */
-			if ((c->reg_7 & 0x20000) && (c->reg_a & 0x40))
-				g->zbuf[fy][x] = z;
-		}
+		if (!c->zcol && !gt_zpass(g, c, x, y, fy))
+			continue;
 		if (c->cimode) {
 			/*  A colour index: the writemask works on the
 			    index, which the colour map shows.  */
@@ -633,6 +661,16 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			    the index's low 4 bits.  */
 			if (c->cov > 0)
 				ix = (ix & ~15) | GT_COV4(c->cov);
+			/*  All 24 planes are compared: an RGB colour in
+			    the way counts with all its bits.  */
+			if (c->zcol) {
+				uint16_t old = c->reg_a & 0x400? *ib : *ia;
+				uint8_t *e = c->reg_a & 0x400? q : p;
+				if (!gt_ztest(c, ix & (GT_CMAPSIZE - 1),
+				    old != GT_NOCI? old : e[0] | e[1] << 8 |
+				    (uint32_t) e[2] << 16))
+					continue;
+			}
 			if (c->reg_a & 1)
 				gt_ci_put(g, c, ia, p, ix, fy);
 			if (c->reg_a & 2)
@@ -767,6 +805,7 @@ static void gt_aaline(struct sgi_gt *g, struct gt_cx *c, double ax, double ay,
 	if (!(bx > ax) || !(bx >= lo) || !(ax <= hi + 1))
 		return;
 	slope = (by - ay) / (bx - ax);
+	c->zcol = gt_zcolor(c);
 	i = ax < lo? lo : (int) floor(ax + 0.5);
 	i1 = bx > hi + 1? hi + 1 : (int) floor(bx + 0.5);
 	for (; i < i1; i++) {
@@ -780,6 +819,7 @@ static void gt_aaline(struct sgi_gt *g, struct gt_cx *c, double ax, double ay,
 			gt_cover(g, c, j + 1, i, m - f);
 		}
 	}
+	c->zcol = 0;
 }
 
 /*  The area of a circle one pixel across, centred on 0, 0, where x <= u
@@ -2384,6 +2424,11 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 	if (c->pick || x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1 ||
 	    x < 0 || x >= GT_XSIZE || fy < 0 || fy >= GT_YSIZE)
 		return;
+	/*  lrectwrite() in the aux planes: the low 4 bits, as rectwrite().  */
+	if (GT_AUX(c)) {
+		dev_sgi_gt_writeindex(g, x, y, p[3]);
+		return;
+	}
 	if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 		return;
 	s[0] = p[3]; s[1] = p[2]; s[2] = p[1]; s[3] = p[0];
@@ -2426,6 +2471,26 @@ void dev_sgi_gt_writeindex(struct sgi_gt *g, int x, int y, unsigned v)
 	c->sh_on = sh_on; c->zon = zon;
 }
 
+/*  A pixel of writepixels() or writeRGB(), 0x00BBGGRR or an index: which it
+    is, only the program's colour mode says.  It goes "directly into the
+    bitplanes" (writeRGB(3G)): through the writemask, but no blend (its
+    alpha is 0).  */
+void dev_sgi_gt_writeraw(struct sgi_gt *g, int x, int y, uint32_t v)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	uint32_t reg_5 = c->reg_5;
+	uint8_t p[4];
+
+	if (c->cimode || GT_AUX(c)) {
+		dev_sgi_gt_writeindex(g, x, y, v);
+		return;
+	}
+	p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+	c->reg_5 &= ~GT_BLEND_ON;
+	dev_sgi_gt_writepixel(g, x, y, p);
+	c->reg_5 = reg_5;
+}
+
 /*  The current context's matrix, as getmatrix() reads it.  */
 void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
 {
@@ -2440,13 +2505,14 @@ void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
 }
 
 /*  The current character position, as getcpos() reads it: screen
-    coordinates, y from the bottom.  */
-void dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y)
+    coordinates, y from the bottom.  Returns 0 if it was clipped away.  */
+int dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y)
 {
 	struct gt_cx *c = &g->c[g->cx];
 
 	*x = (int) (c->cmovx + 0.5);
 	*y = (int) (c->cmovy + 0.5);
+	return !c->cmov_out;
 }
 
 /*
@@ -2488,7 +2554,8 @@ void dev_sgi_gt_getgpos(struct sgi_gt *g, uint32_t *f)
 	}
 }
 
-/*  readpixels() moves the character position past what it read.  */
+/*  readpixels(), writepixels() and the like move the character position
+    past what they read or wrote.  */
 void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx)
 {
 	g->c[g->cx].cmovx += dx;
@@ -2533,17 +2600,35 @@ uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
  *  through the screen mask, the window IDs and the writemasks.  The
  *  rectangles may overlap.  The bits are copied as they are (BUGS in
  *  rectcopy(3G)): z becomes a colour, or an index in a colour map program.
+ *
+ *  rectzoom(): each pixel becomes xz x yz pixels (libgl keeps both between
+ *  1 and 256).  With down the rows go from the top one down, to dy + dh - 1
+ *  and below: when a zoomed copy overlaps its source, libgl sends it in two
+ *  parts, the lower rows up from dy, then the upper ones down from the top.
  */
 void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
-	int dx, int dy)
+	int dx, int dy, int xz, int yz, int dh, int down)
 {
 	struct gt_cx *c = &g->c[g->cx];
-	uint8_t *col, *e;
-	uint16_t *ix, *ip;
+	uint8_t *col, *e, s[4];
+	uint16_t *ix, *ip, idx;
 	uint32_t raw;
-	int x, y, i, n;
+	int x, y, i, n, x0, x1, y0, y1, tx, ty;
 
-	if (c->pick || w <= 0 || h <= 0 || w > GT_XSIZE || h > GT_YSIZE)
+	if (c->pick || w <= 0 || h <= 0 || w > GT_XSIZE || h > GT_YSIZE ||
+	    xz <= 0 || yz <= 0)
+		return;
+	/*  Where it goes, inclusive, inside the screen mask.  (The products
+	    of guest halfwords fit in an int: w, h <= 1280.)  */
+	if (down)
+		dy += dh - h * yz;
+	x0 = dx; x1 = dx + w * xz - 1;
+	y0 = dy; y1 = dy + h * yz - 1;
+	if (x0 < c->mx0) x0 = c->mx0;
+	if (y0 < c->my0) y0 = c->my0;
+	if (x1 > c->mx1) x1 = c->mx1;
+	if (y1 > c->my1) y1 = c->my1;
+	if (x0 > x1 || y0 > y1)
 		return;
 	n = w * h;
 	CHECK_ALLOCATION(col = (uint8_t *) malloc(n * 3));
@@ -2567,16 +2652,11 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 				ix[i] = GT_NOCI;
 			}
 		}
-	for (y = 0; y < h; y++) {
-		int ty = dy + y, fy = GT_YSIZE - 1 - ty;
-		if (ty < c->my0 || ty > c->my1 || fy < 0 || fy >= GT_YSIZE)
-			continue;
-		for (x = 0; x < w; x++) {
-			int tx = dx + x, b;
-			if (tx < c->mx0 || tx > c->mx1 || tx < 0 ||
-			    tx >= GT_XSIZE)
-				continue;
-			i = y * w + x;
+	for (ty = y0; ty <= y1; ty++) {
+		int fy = GT_YSIZE - 1 - ty;
+		for (tx = x0; tx <= x1; tx++) {
+			int b;
+			i = (ty - dy) / yz * w + (tx - dx) / xz;
 			if (GT_AUX(c)) {
 				unsigned wm = (c->wmask << c->auxsh) & 0xf;
 				if (!(c->reg_f & 0x10) || c->wid < 0 ||
@@ -2587,18 +2667,15 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 			}
 			if (c->wid >= 0 && g->wid[fy][tx] != c->wid)
 				continue;
-			raw = ix[i] != GT_NOCI? ix[i] : col[3 * i] |
-			    col[3 * i + 1] << 8 |
-			    (uint32_t) col[3 * i + 2] << 16;
+			idx = ix[i];
+			memcpy(s, col + 3 * i, 3);
+			s[3] = 255;	/*  (no alpha planes)  */
+			raw = idx != GT_NOCI? idx : s[0] | s[1] << 8 |
+			    (uint32_t) s[2] << 16;
 			if (GT_READSRC(c) == GT_READZ && c->cimode)
-				ix[i] = raw & (GT_CMAPSIZE - 1);
-			/*  (No alpha planes: the source's alpha is 1.0.)  */
-			if (ix[i] == GT_NOCI && (c->reg_5 & GT_BLEND_ON)) {
-				uint8_t s[4];
-				memcpy(s, col + 3 * i, 3);
-				s[3] = 255;
+				idx = raw & (GT_CMAPSIZE - 1);
+			if (idx == GT_NOCI && (c->reg_5 & GT_BLEND_ON)) {
 				gt_blend(g, c, tx, fy, s);
-				memcpy(col + 3 * i, s, 3);
 				raw = s[0] | s[1] << 8 | (uint32_t) s[2] << 16;
 			}
 			if (c->reg_a & 4)
@@ -2609,22 +2686,21 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 				int k;
 				if (!(c->reg_a & (1 << b)))
 					continue;
-				if (ix[i] != GT_NOCI) {
+				if (idx != GT_NOCI) {
 					unsigned old = *q == GT_NOCI? 0 : *q;
 					gt_ci_set(g, q, ((old & ~c->wmask) |
-					    (ix[i] & c->wmask)) &
+					    (idx & c->wmask)) &
 					    (GT_CMAPSIZE - 1), fy);
 					memcpy(p, g->cmap[*q], 3);
 				} else {
 					gt_ci_set(g, q, GT_NOCI, fy);
 					for (k = 0; k < 3; k++)
 						p[k] = (p[k] & ~c->mask[k]) |
-						    (col[3 * i + k] & c->mask[k]);
+						    (s[k] & c->mask[k]);
 				}
 			}
 		}
-		gt_dirty(g, dx < 0? 0 : dx, fy, dx + w - 1 >= GT_XSIZE?
-		    GT_XSIZE - 1 : dx + w - 1, fy);
+		gt_dirty(g, x0, fy, x1, fy);
 	}
 	free(col);
 	free(ix);
