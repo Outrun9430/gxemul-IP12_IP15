@@ -172,6 +172,7 @@ void mips32_pc_to_pointers(struct cpu *);
  *  (gt_* in IRIX, and libgl's readbacks).
  */
 #define	GM_TOKMAX		4
+#define	GM_BOXMAX		128	/*  halfwords of a box  */
 #define	GM_GMARGMAX		4096	/*  a pixel DMA list: up to 4090  */
 #define	GM_NCX			16	/*  contexts with their own pipe state  */
 #define	GMOP_NEWCX		0xc2	/*  pipe token: context n created  */
@@ -1125,6 +1126,30 @@ static void gm_endpick(struct sgi_gm_data *d)
 	gm_msg_deliver(d);
 }
 
+/*
+ *  bbox2()'s answer (GM function 0x45; see gt_bbox() in dev_sgi_gt.c): the
+ *  byte count at +4, the box's corners from +8, then the word at 0 that
+ *  libgl spins on.
+ */
+static void gm_box(struct sgi_gm_data *d)
+{
+	uint32_t buf = gm_cxbuf(d);
+	uint16_t h[GM_BOXMAX];
+	uint64_t ram = (uint64_t) d->machine->physical_ram_in_mb << 20;
+	int i, n;
+
+	if (buf == 0 || (uint64_t) buf + 8 > ram)
+		return;
+	n = d->gt != NULL? dev_sgi_gt_box(d->gt, h, GM_BOXMAX) : 0;
+	/*  No room: no corners, but an answer, since libgl waits for one.  */
+	if ((uint64_t) buf + 8 + 2 * GM_BOXMAX > ram)
+		n = 0;
+	for (i = 0; i + 1 < n; i += 2)
+		gm_wr32(d, buf + 8 + 2 * i, (uint32_t) h[i] << 16 | h[i + 1]);
+	gm_wr32(d, buf + 4, 2 * n);
+	gm_wr32(d, buf, 1);
+}
+
 /*  A GM command (opcode 0x37), with the halfwords sent before it.  */
 static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 {
@@ -1211,6 +1236,17 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 			if (d->gt != NULL)
 				dev_sgi_gt_mapcolor(d->gt, d->p->gmarg[1],
 				    (d->p->gmarg[2] << 16) | d->p->gmarg[3]);
+			break;
+		}
+		/*  (No readback for the first one: libgl would take that for
+		    the answer.)  */
+		if (d->p->gmarg_n > 0 && d->p->gmarg[0] == GT_FN_BOX) {
+			if (d->gt != NULL)
+				dev_sgi_gt_box(d->gt, NULL, 0);
+			break;
+		}
+		if (d->p->gmarg_n > 0 && d->p->gmarg[0] == GT_FN_ENDBOX) {
+			gm_box(d);
 			break;
 		}
 		if (d->p->gmarg_n > 0 && d->p->gmarg[0] == GT_FN_ENDPICK) {

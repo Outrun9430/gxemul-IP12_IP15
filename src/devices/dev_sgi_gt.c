@@ -45,7 +45,8 @@
  *	0x43	   the next vertex sets the character position (cmov)
  *	0x19	   a filled polygon starts; 0x4c fills it (rectfi is a
  *		   polygon of four vertices), endpolygon()'s 0x1c too
- *	0x1f	   colour index; 0x20 (4 integers) RGB colour
+ *	0x1f	   colour index: an integer (format 8, color()) or a float
+ *		   (format 0, colorf()); 0x20 (4 integers) RGB colour
  *	0x7a	   writemask; 0x7b (4 integers, or one packed) RGB writemask
  *
  *  Each of the GM's 16 graphics contexts (IRIX switches them with the
@@ -79,6 +80,8 @@ enum { V_MOVE, V_DRAW, V_POLY, V_CMOV, V_OUTLINE, V_TMESH, V_LINE, V_POINT };
 #define	GT_MAXHITS	32769		/*  halfwords: one more than IRIX's
 					    largest buffer, so that it sees
 					    when more did not fit  */
+#define	GT_MAXBOX	11		/*  4 corners, and one more from each of
+					    the clipping planes  */
 
 struct gt_cx {
 	float		m[4][4];
@@ -87,6 +90,9 @@ struct gt_cx {
 	float		nm[3][3];	/*  the normal matrix  */
 	float		nr[3][3];	/*  rows of one to multiply by  */
 	float		nstack[GT_MSTACK][3][3];
+	int		renorm;		/*  nm changes a normal's length: make it 1
+					    again (token 0xf)  */
+	int		rstack[GT_MSTACK];
 	/*  Lighting.  The host keeps the bound lights in entries 0 to
 	    nlights - 1 of the GE's table (entry n is at address 113 +
 	    16 n): the direction in eye coordinates of a light at
@@ -118,12 +124,18 @@ struct gt_cx {
 	int		auxsh;		/*  aux planes drawn: 2 popup (token
 					    0x41 is 4), 0 over/underlay (1)  */
 	int		auxmode;	/*  its window's auxmode[]  */
-	uint8_t		cur[3], alpha;	/*  the current colour: clear(), text
-					    and what is not lit  */
-	uint8_t		rgb[4];		/*  what is drawn now: cur and alpha,
-					    or a lit vertex's colour  */
+	uint8_t		cur[3], alpha;	/*  the current colour  */
+	float		curf[4];	/*  the same, r, g, b, alpha, but can be
+					    above 255: see gt_clampcol()  */
+	float		vcol[4];	/*  the last vertex's colour, lit or not:
+					    r, g, b (can be above 255), and the
+					    index or alpha  */
 	float		malpha;		/*  the diffuse colour's alpha, which
 					    is a lit vertex's  */
+	int		lci;		/*  light colour indices, not RGB:  */
+	float		cidx[4];	/*  the material's ambient index, from there
+					    to the diffuse one, from that to the
+					    specular one, and the specular one  */
 	uint8_t		mask[3], amask;
 	int		mode;
 	float		lx, ly;		/*  the last vertex, on the screen  */
@@ -166,6 +178,9 @@ struct gt_cx {
 	float		cmovx, cmovy;	/*  the character position  */
 	float		cmovz;		/*  and its z / w, for the z buffer
 					    and depthcue()  */
+	float		cmovw;		/*  and w, for the lights  */
+	int		str;		/*  in a charstr(), whose colour is  */
+	float		strcol[4];
 	int		cmov_wrap;	/*  after token 0xd0, before 0xd1: a
 					    0x43 there is a cmov(), not a
 					    point (see token 0x43)  */
@@ -180,7 +195,9 @@ struct gt_cx {
 	uint32_t	reg_f;		/*  register 0xf: 0x10, draws only
 					    where the WID is the context's  */
 	int		wid;		/*  draws where the WID is this; -1: all  */
-	int		pat_on;		/*  a 16 x 16 pattern (GM command 0xc)  */
+	int		pat_on;		/*  a fill pattern (GM command 0xc)  */
+	int		filling;	/*  a polygon or clear(): the pattern
+					    counts  */
 	int		zcol;		/*  gt_span() compares colours, not z:
 					    see gt_zcolor()  */
 	int		zsrc_depth;	/*  zsource() == ZSRC_DEPTH: GM variable
@@ -217,7 +234,7 @@ struct gt_cx {
 	int		clr_set;	/*  GM command 0xd fills with clr, not
 					    with the current colour:  */
 	uint32_t	clr;		/*  GM command 0x10's value  */
-	uint16_t	pat[16];	/*  see GT_PATTERN()  */
+	uint32_t	pat[32];	/*  see GT_PATTERN()  */
 	/*  pick(), gselect() and feedback(), see dev_sgi_gt_names():  */
 	int		pick;		/*  one of them is on (GM variable
 					    0xfa1 is 0): nothing is drawn  */
@@ -226,6 +243,10 @@ struct gt_cx {
 	int		nnames, nhits;
 	uint16_t	names[GT_MAXNAMES];
 	uint16_t	hits[GT_MAXHITS];	/*  the records so far  */
+	/*  bbox2(), see gt_bbox():  */
+	int		bbox;		/*  GM variable 0xfa5 is 0  */
+	int		nbox;
+	uint16_t	box[8 * GT_MAXBOX];	/*  8 halfwords a corner  */
 };
 
 /*  Where a context draws, as libgl sets it for the GT's raster board (with
@@ -243,7 +264,6 @@ struct sgi_gt {
 	double		cv[GT_XSIZE][2][5];	/*  gt_columns(): for a column,
 					    r, g, b, index or alpha, and z at
 					    y = 0, and their slopes in y  */
-	int		warned_1c;	/*  see token 0x1c  */
 	struct vfb_data	*fb;
 	/*  The colour planes: two banks, A and B.  Register 0xa's bits 0
 	    and 1 say which a context draws to; each window ID shows one
@@ -601,12 +621,12 @@ static int gt_zcolor(struct gt_cx *c)
 	    !c->zsrc_depth && !(c->reg_a & 0x800);
 }
 
-/*  setpattern(): is the pixel drawn?  libgl turns defpattern()'s rows, whose
-    left pixel is bit 15, into columns, whose bottom pixel is bit 0.  They
-    start at the lower left corner of the screen (Programming Guide, 1992,
-    2.1.4).  */
-#define	GT_PATTERN(c,x,y) (!(c)->pat_on || \
-	(((c)->pat[(x) & 15] >> ((y) & 15)) & 1))
+/*  setpattern(): is the pixel drawn?  pat has 32 columns, whose bottom pixel
+    is bit 0; they start at the lower left corner of the screen.  Patterns are
+    for polygons, not for points, lines, characters or pixels (defpattern(3G)),
+    and for clear() (clear(3G)).  */
+#define	GT_PATTERN(c,x,y) (!(c)->pat_on || !(c)->filling || \
+	(((c)->pat[(x) & 31] >> ((y) & 31)) & 1))
 
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
@@ -697,7 +717,8 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		}
 		if (c->reg_a & 1) gt_ci_set(g, ia, GT_NOCI, fy);
 		if (c->reg_a & 2) gt_ci_set(g, ib, GT_NOCI, fy);
-		memcpy(col, c->rgb, 4);
+		memcpy(col, c->cur, 3);
+		col[3] = c->alpha;
 		if (c->sh_on)
 			for (i = 0; i < 4; i++) {
 				int v = gt_shade(c, i, x, y);
@@ -1040,7 +1061,7 @@ static void gt_feed_poly(struct gt_cx *c);
 
 static void gt_onecol(struct gt_cx *c, const float *col);
 static void gt_colrange(struct gt_cx *c, const float (*col)[4], int n);
-static void gt_flatcue(struct gt_cx *c, float z, float w, const float *col);
+static void gt_flat(struct gt_cx *c, float z, float w, const float *col);
 static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
 	float bx, float by, const float *cb);
 static void gt_linez(struct gt_cx *c, float ax, float ay, float az,
@@ -1172,6 +1193,37 @@ static int gt_planar(struct gt_cx *c)
 	return 1;
 }
 
+/*  Which way the polygon's corners run on the screen, in whole pixels: > 0
+    counterclockwise, < 0 clockwise, 0 all in one line (it is drawn).  By
+    _backface() in gm.u (0x9805f332; _findThree() at 0x9805f014): the turn at
+    the top corner, which is never a concave polygon's inner one, from the
+    nearest corner before it that isn't in one line with it and the next one.
+    (Inferred: that the polygon processor does likewise with the polygons that
+    it doesn't leave to the GM.)  */
+static int64_t gt_turn(struct gt_cx *c)
+{
+	int n = c->npoly, i, t = 0, x, y, nx = 0, ny = 0, px, py;
+	int64_t a;
+
+	for (i = 1; i < n; i++)
+		if (gt_snap(c->py[i]) > gt_snap(c->py[t]))
+			t = i;
+	x = gt_snap(c->px[t]);
+	y = gt_snap(c->py[t]);
+	for (i = 1; i < n && nx == 0 && ny == 0; i++) {
+		nx = gt_snap(c->px[(t + i) % n]) - x;
+		ny = gt_snap(c->py[(t + i) % n]) - y;
+	}
+	for (i = 1; i < n; i++) {
+		px = x - gt_snap(c->px[(t + n - i) % n]);
+		py = y - gt_snap(c->py[(t + n - i) % n]);
+		a = (int64_t) px * ny - (int64_t) nx * py;
+		if (a != 0)
+			return a;
+	}
+	return 0;
+}
+
 /*
  *  Fills the polygon (even-odd).  Which pixels: subpixel(3G) says that the
  *  GT and GTX have no subpixel positioned polygons, so the corners always
@@ -1196,23 +1248,17 @@ static int gt_planar(struct gt_cx *c)
  */
 static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
 {
-	float area2 = 0;
 	int n = c->npoly, i, j, y, k, y0, y1, xs[GT_MAXPOLY], area = 1;
 	int planar, bycol = 0;
 
 	if (n < 3)
 		return;
 
-	for (i = 0; i < n; i++) {
-		/*  (Relative to a corner, for the rounding.)  */
-		j = i + 1 < n? i + 1 : 0;
-		area2 += (c->px[i] - c->px[0]) * (c->py[j] - c->py[0]) -
-		    (c->px[j] - c->px[0]) * (c->py[i] - c->py[0]);
-	}
-	/*  backface(): not if the corners run clockwise on the screen.  One
-	    with no area has no direction, and is kept.  */
+	/*  backface(): not if the corners run clockwise on the screen.  */
 	if (c->cull) {
-		float a = c->rev? -area2 : area2;
+		int64_t a = gt_turn(c);
+		if (c->rev)
+			a = -a;
 		if (c->cull_all || (c->cull_front? a > 0 : a < 0)) {
 			c->zon = c->sh_on = 0;
 			return;
@@ -1244,14 +1290,14 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
 			    &c->sb[i], &c->sc[i]))
 				area = 0;
 	}
-	if (c->sh_on)
-		gt_colrange(c, (const float (*)[4]) c->pcol, n);
-	else if (c->cue)
-		gt_flatcue(c, c->hz[c->nh - 1], c->hw[c->nh - 1],
-		    c->hcol[c->nh - 1]);
-
 	/*  (No area: maybe it crosses itself, and its parts cancel out.)  */
 	planar = area && gt_planar(c);
+	if (c->sh_on)
+		gt_colrange(c, (const float (*)[4]) c->pcol, n);
+	else
+		gt_flat(c, c->hz[c->nh - 1], c->hw[c->nh - 1],
+		    c->hcol[c->nh - 1]);
+	c->filling = 1;
 	if (!planar) {
 		bycol = !gt_columns(g, c, 0);
 		c->cv = g->cv;
@@ -1300,6 +1346,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
 		}
 		c->ls = ls;
 	}
+	c->filling = 0;
 	g->once = 0;
 	c->zon = 0;
 	c->sh_on = 0;
@@ -1370,15 +1417,31 @@ static void gt_onecol(struct gt_cx *c, const float *col)
 	c->sh_on = 1;
 }
 
-/*  The depth-cued colour of a flat primitive: that of its last vertex,
-    with the colour col, as the program gave it, clipped away or not.  (What
-    is not in front of the eye counts as near.)  */
-static void gt_flatcue(struct gt_cx *c, float z, float w, const float *col)
+/*  Colours stop at 255 in the last geometry engine, after the clipping
+    (Akeley and Jermoluk, see gt_columns(), 3.2.2): a line from 1.5, say, that
+    is clipped where it has 1.2 is as bright there as can be.  This is so for
+    lit colours and for the program's (c(3G)).  Nothing is said to stop below 0
+    (lmdef(3G), BUGS); here gt_light() and gt_color() do that.  */
+static void gt_clampcol(struct gt_cx *c, float *col)
+{
+	int i;
+
+	for (i = 0; i < (c->cimode? 3 : 4); i++)
+		if (col[i] > 255.0)
+			col[i] = 255.0;
+}
+
+/*  The colour of a flat primitive: that of its last vertex, col, clipped away
+    or not, or its depth-cued one.  (What is not in front of the eye counts as
+    near.)  */
+static void gt_flat(struct gt_cx *c, float z, float w, const float *col)
 {
 	float v[4];
 
 	memcpy(v, col, sizeof(v));
-	gt_cue(c, w >= GT_WMIN? z / w : -1.0, v);
+	gt_clampcol(c, v);
+	if (c->cue)
+		gt_cue(c, w >= GT_WMIN? z / w : -1.0, v);
 	gt_onecol(c, v);
 }
 
@@ -1395,20 +1458,20 @@ static void gt_project(struct gt_cx *c, float x, float y, float w,
 #define	GT_ZROOM	1.000001f
 #define	GT_INZ(z, w)	((w) >= GT_WMIN && fabsf(z) <= (w) * GT_ZROOM)
 
-/*  The clip planes, as distances that are >= 0 inside: the near and far
-    planes, w > 0, and a guard band at twice the viewport in x and y
-    (the screen mask does the rest), so that what lies just in front of
-    the eye does not reach the rasterizer as huge coordinates.  */
+/*  The clip planes, as distances that are >= 0 inside: w > 0, and the six
+    sides of the view volume.  (Not somewhere outside the viewport, with the
+    screen mask doing the rest: the colours of what is cut off can be above 255,
+    and then it matters where: see gt_clampcol().)  */
 #define	GT_NPLANES	7
 static float gt_plane(int p, const float *v)
 {
 	switch (p) {
 	case 0: return v[3] * GT_ZROOM + v[2];
 	case 1: return v[3] - GT_WMIN;
-	case 2: return 2 * v[3] - v[0];
-	case 3: return 2 * v[3] + v[0];
-	case 4: return 2 * v[3] - v[1];
-	case 5: return 2 * v[3] + v[1];
+	case 2: return v[3] - v[0];
+	case 3: return v[3] + v[0];
+	case 4: return v[3] - v[1];
+	case 5: return v[3] + v[1];
 	default: return v[3] * GT_ZROOM - v[2];
 	}
 }
@@ -1449,6 +1512,7 @@ static void gt_poly_project(struct gt_cx *c)
 		gt_project(c, in[i][0], in[i][1], in[i][3], &c->px[i], &c->py[i]);
 		c->pz[i] = in[i][2] / in[i][3];
 		memcpy(c->pcol[i], &in[i][4], sizeof(c->pcol[i]));
+		gt_clampcol(c, c->pcol[i]);
 		if (c->cue)
 			gt_cue(c, c->pz[i], c->pcol[i]);
 	}
@@ -1515,6 +1579,11 @@ static float gt_fbplane(int p, const float *v)
 
 static void gt_fb_put(struct gt_cx *c, unsigned v)
 {
+	if (c->bbox) {
+		if (c->nbox < 8 * GT_MAXBOX)
+			c->box[c->nbox++] = v;
+		return;
+	}
 	if (c->nhits < GT_MAXHITS)
 		c->hits[c->nhits++] = v;
 }
@@ -1623,8 +1692,10 @@ static void gt_feed(struct gt_cx *c, int type, const float (*v)[8], int n)
 		if (n < 3)
 			return;
 	}
-	gt_fb_put(c, type);
-	gt_fb_put(c, 8 * n);
+	if (!c->bbox) {
+		gt_fb_put(c, type);
+		gt_fb_put(c, 8 * n);
+	}
 	for (i = 0; i < n; i++)
 		gt_fb_vertex(c, in[i]);
 }
@@ -1646,19 +1717,47 @@ static void gt_feed_poly(struct gt_cx *c)
 	gt_feed(c, FB_POLYGON, (const float (*)[8]) v, c->nh);
 }
 
-/*  The current colour, for a vertex: r, g, b, and the index in colour map
-    mode, or alpha.  */
-static void gt_curcol(struct gt_cx *c, float *col)
+/*
+ *  bbox2(): is an object's box on the screen, and large enough?  libgl sends
+ *
+ *	GM variable 0xfa5 = 0, GM function 0x44
+ *	the box as a polygon (tokens 0x19, four 0x14, 0x1c)
+ *	GM variable 0xfa5 = 1, GM function 0x45
+ *
+ *  and waits in gl_feedback() for the answer in the context's readback buffer:
+ *  a number of bytes, and what is left of the polygon after clipping, 16 bytes
+ *  a corner, of which it looks at the first two halfwords, x and y.  In gm.u's
+ *  passthru() function 0x44 sets the number to 0, and 0x45 says that the
+ *  answer is there; what the polygon processor makes in between is copied to
+ *  the buffer as it is, without a record's type and count.  (Which of its
+ *  interrupts does that is inferred.)
+ *
+ *  Nothing left: libgl skips the rest of the object.  Also if the box is
+ *  narrower than xmin and lower than ymin, in pixels, last - first + 1.  So the
+ *  culling is libgl's own work, and is of the clipped box.
+ */
+static void gt_bbox(struct gt_cx *c)
 {
-	col[0] = c->rgb[0]; col[1] = c->rgb[1]; col[2] = c->rgb[2];
-	col[3] = c->cimode? c->ci : c->rgb[3];
+	int rev = c->rev;
+
+	c->rev = 0;
+	gt_feed_poly(c);
+	c->rev = rev;
 }
 
-/*  A vertex (or a clear or text) that is not lit.  */
+/*  The vertex's colour: r, g, b, and the index in colour map mode, or
+    alpha.  */
+static void gt_curcol(struct gt_cx *c, float *col)
+{
+	memcpy(col, c->vcol, sizeof(c->vcol));
+}
+
+/*  A vertex (or text) that is not lit.  */
 static void gt_unlit(struct gt_cx *c)
 {
-	memcpy(c->rgb, c->cur, 3);
-	c->rgb[3] = c->alpha;
+	memcpy(c->vcol, c->curf, sizeof(c->vcol));
+	if (c->cimode)
+		c->vcol[3] = c->ci;
 }
 
 /*  How a value that goes from 0 at a to 1 at b changes in x and y on a
@@ -1711,12 +1810,37 @@ static void gt_linez(struct gt_cx *c, float ax, float ay, float az,
 	    az < bz? bz : az);
 }
 
-/*  A line from the last vertex to (tx, ty, tz, tw), clipped to the view
-    volume.  */
+/*  A shaded line from la to lb (x, y, z, w, colour), clipped to the view
+    volume.  With flat it has that colour, a vertex's at lb.  */
+static void gt_segment(struct sgi_gt *g, struct gt_cx *c, float *la, float *lb,
+	const float *flat)
+{
+	float ax, ay, bx, by, z = lb[2], w = lb[3];
+
+	if (!gt_line_clip(la, lb))
+		return;
+	gt_project(c, la[0], la[1], la[3], &ax, &ay);
+	gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
+	if (flat != NULL)
+		gt_flat(c, z, w, flat);
+	else {
+		gt_clampcol(c, &la[4]);
+		gt_clampcol(c, &lb[4]);
+		if (c->cue) {
+			gt_cue(c, (double) la[2] / la[3], &la[4]);
+			gt_cue(c, (double) lb[2] / lb[3], &lb[4]);
+		}
+		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
+	}
+	gt_linez(c, ax, ay, la[2] / la[3], bx, by, lb[2] / lb[3]);
+	gt_glline(g, c, ax, ay, bx, by);
+	c->sh_on = c->zon = 0;
+}
+
+/*  A line from the last vertex to (tx, ty, tz, tw).  */
 static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	float tz, float tw)
 {
-	float ax, ay, bx, by;
 	float la[8], lb[8];
 	la[0] = c->lhx; la[1] = c->lhy; la[2] = c->lhz;
 	la[3] = c->lhw;
@@ -1739,26 +1863,9 @@ static void gt_draw_to(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 	}
 	memcpy(&la[4], c->lcol, sizeof(c->lcol));
 	gt_curcol(c, &lb[4]);
-	if (gt_line_clip(la, lb)) {
-		gt_project(c, la[0], la[1], la[3], &ax, &ay);
-		gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
-		/*  move() and draw(), rmv() and rdr(): flat, in the colour
-		    at the draw(), whatever the shade model is.  */
-		if (c->mode == V_DRAW) {
-			c->sh_on = 0;
-			if (c->cue)
-				gt_flatcue(c, tz, tw, &lb[4]);
-		} else {
-			if (c->cue) {
-				gt_cue(c, (double) la[2] / la[3], &la[4]);
-				gt_cue(c, (double) lb[2] / lb[3], &lb[4]);
-			}
-			gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
-		}
-		gt_linez(c, ax, ay, la[2] / la[3], bx, by, lb[2] / lb[3]);
-		gt_glline(g, c, ax, ay, bx, by);
-		c->sh_on = c->zon = 0;
-	}
+	/*  move() and draw(), rmv() and rdr(): flat, in the colour at the
+	    draw(), whatever the shade model is.  */
+	gt_segment(g, c, la, lb, c->mode == V_DRAW? c->vcol : NULL);
 }
 
 static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
@@ -1801,10 +1908,7 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
 	tz = x * c->m[0][2] + y * c->m[1][2] + z * c->m[2][2] + w * c->m[3][2];
 	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
-	if (c->mode != V_CMOV)
-		gt_vertex_color(c, tx, ty, tz, tw);
-	else
-		gt_unlit(c);
+	gt_vertex_color(c, tx, ty, tz, tw);
 	gt_vertex_t(g, c, tx, ty, tz, tw);
 }
 
@@ -1817,14 +1921,16 @@ static void gt_color(struct gt_cx *c, const float *v)
 	int i;
 
 	c->cimode = 0;
-	if (!c->lit || !c->lmc)
+	if (!c->lit || !c->lmc) {
 		c->alpha = a;
-	else if (c->lmc_mat[0])
-		c->malpha = a / 255.0;
+		c->curf[3] = !(v[3] > 0)? 0 : v[3];
+	} else if (c->lmc_mat[0])
+		c->malpha = v[3] / 255.0;
 	for (i = 0; i < 3; i++) {
 		if (!c->lit || !c->lmc) {
 			c->cur[i] = !(v[i] > 0)? 0 :
 			    v[i] > 255? 255 : v[i];
+			c->curf[i] = v[i] > 255? v[i] : c->cur[i];
 			continue;
 		}
 		if (c->lmc_mat[0])
@@ -1896,16 +2002,27 @@ static float gt_normalize(float *v)
 }
 
 /*
- *  Sets rgb, the lit colour for the normal c->nrm at a vertex (eye coordinates):
+ *  Sets vcol, the lit colour for the normal c->nrm at a vertex (eye coordinates):
  *  emission + ambient * the scene's, plus for each light its colour *
  *  (diffuse * N.L + specular * (N.H)^shininess), H being halfway between
  *  the directions to the light and to the viewer.  Both are at infinity
  *  (the viewer on the z axis) unless they are local.
+ *
+ *  In colour map mode the result is an index (the Programming Guide of 1990,
+ *  9.8): the material's ambient index without a light, the diffuse one where a
+ *  light is brightest without a highlight, the specular one where that is
+ *  brightest, too.  Every light counts in full, whatever its colour, and the
+ *  specular index is the most.  In between: libgl sends the differences of the
+ *  indices, so they are the two terms' factors.  Inferred: the limit is before
+ *  the clipping (it is among the lighting variables).  The index is rounded at
+ *  the vertex: a GT doesn't shade with fractions of an index (color(3G)).
  */
 static void gt_light(struct gt_cx *c, const float *eye)
 {
 	float col[3], l[3], h[3], e[3] = { 0.0, 0.0, 1.0 }, d, s, a, x;
 	int i, j;
+
+	float ix = c->cidx[0];
 
 	for (i = 0; i < 3; i++)
 		col[i] = c->memis[i] + c->mamb[i] * c->samb[i];
@@ -1940,13 +2057,35 @@ static void gt_light(struct gt_cx *c, const float *eye)
 		for (i = 0; i < 3; i++)
 			col[i] += a * c->lightcol[j][i] *
 			    (c->mdiff[i] * d + c->mspec[i] * s);
+		ix += c->cidx[1] * d + c->cidx[2] * s;
 	}
-	for (i = 0; i < 3; i++)
-		c->rgb[i] = !(col[i] > 0.0)? 0 : col[i] >= 1.0? 255 :
-		    (int) (col[i] * 255.0 + 0.5);
-	c->rgb[3] = !(c->malpha > 0.0)? 0 : c->malpha >= 1.0? 255 :
-	    (int) (c->malpha * 255.0 + 0.5);
-	c->cimode = 0;
+	c->cimode = c->lci;
+	if (c->lci) {
+		if (ix > c->cidx[3])
+			ix = c->cidx[3];
+		c->vcol[0] = c->vcol[1] = c->vcol[2] = 0.0;
+		c->vcol[3] = !(ix > 0.0)? 0.0 : floorf(ix + 0.5);
+		return;
+	}
+	for (i = 0; i < 4; i++) {
+		x = 255.0 * (i < 3? col[i] : c->malpha);
+		/*  (See gt_clampcol().  The limit is for infinities.)  */
+		c->vcol[i] = !(x > 0.0)? 0.0 : x > 1e6? 1e6 : floorf(x + 0.5);
+	}
+}
+
+/*  The colour of a string that starts at the character position: the lights
+    count "at the origin of text strings" (lmdef(3G)), with the normal and the
+    colours there are when it is drawn.  (Inferred: at charstr(), not at cmov(),
+    since the current colour is taken there, too.)  The position moves with the
+    characters: back from the screen.  */
+static void gt_string(struct gt_cx *c)
+{
+	float w = c->cmovw;
+
+	gt_vertex_color(c, (c->cmovx - c->vp[1]) / c->vp[0] * w,
+	    (c->cmovy - c->vp[3]) / c->vp[2] * w, c->cmovz * w, w);
+	gt_curcol(c, c->strcol);
 }
 
 /*  A vertex already transformed (clip coordinates).  */
@@ -1991,12 +2130,7 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		if (GT_INZ(tz, tw)) {
 			gt_project(c, tx, ty, tw, &ax, &ay);
 			gt_zplane(c, 0.0, 0.0, tz / tw, tz / tw, tz / tw);
-			if (c->cue) {
-				float col[4];
-				gt_curcol(c, col);
-				gt_cue(c, tz / tw, col);
-				gt_onecol(c, col);
-			}
+			gt_flat(c, tz, tw, c->vcol);
 			if (c->aapoint && !GT_AUX(c) && !GT_WIDS(c))
 				gt_aapoint(g, c, ax, ay);
 			else
@@ -2045,6 +2179,7 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 		if (!c->cmov_out) {
 			gt_project(c, tx, ty, tw, &c->cmovx, &c->cmovy);
 			c->cmovz = tz / tw;
+			c->cmovw = tw;
 		}
 		c->mode = V_MOVE;
 		break;
@@ -2076,8 +2211,10 @@ static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
 		if (y0 < 0) y0 = 0;
 		if (x1 > GT_XSIZE - 1) x1 = GT_XSIZE - 1;
 		if (y1 > GT_YSIZE - 1) y1 = GT_YSIZE - 1;
+		c->filling = 1;
 		for (; y0 <= y1; y0++)
 			gt_span(g, c, x0, x1, y0);
+		c->filling = 0;
 		return;
 	}
 	if (GT_WIDS(c) || (c->reg_f & 0x50) != 0x10)
@@ -2085,9 +2222,7 @@ static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
 	gt_clear(g, c, x0, y0, x1, y1);
 }
 
-/*  The end of a filled polygon, with or without an outline.  (0x1c, which
-    has none, only comes with the vertex DMA here; for the pipe's see
-    dev_sgi_gt_token().)  */
+/*  The end of a filled polygon, with (0x4c) or without (0x1c) an outline.  */
 static void gt_endpoly(struct sgi_gt *g, struct gt_cx *c, int outline)
 {
 	if (c->mode == V_POLY) {
@@ -2119,6 +2254,10 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		    (w[n - 1] != 0x65 && w[n - 1] != 0x13 &&
 		    w[n - 1] != 0x66)))
 			gt_clear23(g, c);
+		else {
+			gt_string(c);
+			c->str = 1;
+		}
 	}
 
 	switch (op) {
@@ -2178,6 +2317,14 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			for (j = 0; j < 3; j++)
 				c->nm[i][j] = t[i][j];
 		break;
+	case 0x0f:		/*  the normal matrix isn't orthonormal: 2; -2  */
+		if (n >= 1)
+			c->renorm = NUM(0) > 0;
+		break;
+	case 0x37:		/*  a GM command; 0x66, a string's end  */
+		if (n >= 1 && w[n - 1] == 0x66)
+			c->str = 0;
+		break;
 	case 0x28:		/*  an address in the GE's lighting tables  */
 		if (n >= 1)
 			c->addr28 = (int) NUM(0);
@@ -2207,7 +2354,15 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			if (!c->lit)
 				c->lcolor = 0;
 			break;
+		case 0x57: c->lci = NUM(1) != 0.0; break;
+		case 0x5b: c->cidx[3] = NUM(1); break;
 		}
+		break;
+	case 0x27:		/*  three: the material's indices.  (Others are
+				    the inverse of the projection: see 0xb.)  */
+		if (n == 4 && NUM(0) == 0x58)
+			for (i = 0; i < 3; i++)
+				c->cidx[i] = NUM(i + 1);
 		break;
 	case 0x26:		/*  two: the attenuation of local lights  */
 		if (n == 4 && NUM(0) == 0x50) {
@@ -2280,6 +2435,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		break;
 	case 0x11:					/*  pushmatrix  */
 		if (c->sp < GT_MSTACK) {
+			c->rstack[c->sp] = c->renorm;
 			memcpy(c->nstack[c->sp], c->nm, sizeof(c->nm));
 			memcpy(c->stack[c->sp++], c->m, sizeof(c->m));
 		}
@@ -2288,6 +2444,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (c->sp > 0) {
 			memcpy(c->m, c->stack[--c->sp], sizeof(c->m));
 			memcpy(c->nm, c->nstack[c->sp], sizeof(c->nm));
+			c->renorm = c->rstack[c->sp];
 		}
 		break;
 	case 0x15:		/*  a vertex of poly() and polf(), 3D  */
@@ -2317,15 +2474,19 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			}
 		else if (c->mode == V_OUTLINE && c->pick)
 			gt_pick_poly(c, 1);
-		if (c->mode == V_OUTLINE)
-			gt_poly_project(c);
-		if (c->mode == V_OUTLINE && c->npoly > 1)
-			for (i = 0, j = c->npoly - 1; i < c->npoly; j = i++) {
-				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
-				    c->px[i], c->py[i], c->pcol[i]);
-				gt_glline(g, c, c->px[j], c->py[j], c->px[i],
-				    c->py[i]);
-				c->sh_on = 0;
+		/*  Its sides are clipped one by one: a polygon's clipping
+		    would add lines along the edge of the viewport.  */
+		if (c->mode == V_OUTLINE && !c->pick && c->nh > 1)
+			for (i = 0, j = c->nh - 1; i < c->nh; j = i++) {
+				float v[2][8];
+				for (k = 0; k < 2; k++) {
+					int q = k? i : j;
+					v[k][0] = c->hx[q]; v[k][1] = c->hy[q];
+					v[k][2] = c->hz[q]; v[k][3] = c->hw[q];
+					memcpy(&v[k][4], c->hcol[q],
+					    sizeof(c->hcol[q]));
+				}
+				gt_segment(g, c, v[0], v[1], NULL);
 			}
 		c->mode = V_MOVE;
 		c->npoly = 0;
@@ -2460,14 +2621,21 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		gt_endpoly(g, c, c->oldpoly);
 		break;
 	case 0x1c:
-		/*  In the pipe only bbox2() sends it, for its box, after GM
-		    variable 0xfa5 = 0 and GM function 0x44: a question about
-		    the box's place on the screen, not to be drawn.  There is
-		    no answer here, and libgl draws the object anyway.  */
-		if (c->mode == V_POLY && !g->warned_1c) {
-			g->warned_1c = 1;
-			gt_warn("end of a polygon (0x1c) in the pipe, from "
-			    "bbox2()?: ignored");
+		/*  In the pipe only bbox2() is known to send it, for its box,
+		    which is not drawn.  (And the test at boot, with no
+		    corners.)  */
+		if (c->mode == V_POLY && c->bbox) {
+			gt_bbox(c);
+			c->mode = V_MOVE;
+			c->nh = 0;
+		} else {
+			static int warned = 0;
+			if (c->mode == V_POLY && c->nh > 0 && !warned) {
+				gt_warn("endpolygon (0x1c) in the pipe, not in "
+				    "bbox2()");
+				warned = 1;
+			}
+			gt_endpoly(g, c, 0);
 		}
 		break;
 	case 0x50:		/*  shademodel(): 2 flat, -2 Gouraud  */
@@ -2481,10 +2649,24 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 	case 0x1f:
 		c->lcolor = 0;
 		if (n == 1) {
+			/*  colorf() (libgl_s 0x0f002118; in objects 0x0f00218c)
+			    sends a float.  It is rounded here, not in the
+			    pixels: color(3G) says that a GT doesn't shade with
+			    fractions of an index.  Then it is as color()'s.
+			    (Also for a NaN.)  */
+			float v = NUM(0);
+			uint32_t ix = intmask & 1? w[0] : !(v > 0.0)? 0 :
+			    v >= GT_CMAPSIZE? GT_CMAPSIZE : (uint32_t) (v + 0.5);
+			const uint8_t *e;
+
+			/*  color(3G): larger indices count as the largest.  */
+			if (ix > GT_CMAPSIZE - 1)
+				ix = GT_CMAPSIZE - 1;
+			e = g->cmap[ix];
 			c->cimode = 1;
-			c->ci = w[0];
-			const uint8_t *e = g->cmap[w[0] % GT_CMAPSIZE];
-			c->cur[0] = e[0]; c->cur[1] = e[1]; c->cur[2] = e[2];
+			c->ci = ix;
+			for (i = 0; i < 3; i++)
+				c->curf[i] = c->cur[i] = e[i];
 		}
 		break;
 	case 0x20:
@@ -2563,7 +2745,12 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 		for (i = 0; i < 3; i++)
 			c->nrm[i] = v[0] * c->nm[0][i] + v[1] * c->nm[1][i] +
 			    v[2] * c->nm[2][i];
-		gt_normalize(c->nrm);
+		/*  Only if the matrix changes its length: a normal that the
+		    program gives another length than 1 keeps it, and the
+		    surface is brighter or darker.  nmode(3G): the GT has no
+		    nmode(), only what its default does.  */
+		if (c->renorm)
+			gt_normalize(c->nrm);
 		c->lcolor = c->lit;
 		break;
 	case GT_DMA_COLOR:
@@ -2936,16 +3123,22 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 	free(ix);
 }
 
-/*  A fill pattern (GM command 0xc): 16 columns, or none to stop.  */
+/*  A fill pattern (GM command 0xc), after two zeros, or none to stop.  libgl
+    turns defpattern()'s rows, whose left pixel is bit 15, into columns, whose
+    bottom pixel is bit 0: 16 of them, or for a 32 x 32 one four times 16, the
+    lower left quarter, the lower right, the upper left, the upper right.  (It
+    sends 64 x 64 ones as 256 halfwords.  The GT has none, says getgdesc().)  */
 void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n)
 {
 	struct gt_cx *c = &g->c[g->cx];
 	int i;
 
 	c->pat_on = n >= 18;
-	if (c->pat_on)
-		for (i = 0; i < 16; i++)
-			c->pat[i] = a[2 + i];
+	for (i = 0; i < 32 && c->pat_on; i++)
+		if (n == 2 + 64)
+			c->pat[i] = a[2 + i] | (uint32_t) a[2 + 32 + i] << 16;
+		else
+			c->pat[i] = a[2 + (i & 15)] * 0x10001U;
 }
 
 void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1)
@@ -2984,13 +3177,9 @@ void dev_sgi_gt_bitmap(struct sgi_gt *g, const uint16_t *a, int n)
 	}
 	if (c->cmov_out)
 		return;
-	gt_unlit(c);
-	if (c->cue) {
-		float col[4];
-		gt_curcol(c, col);
-		gt_cue(c, c->cmovz, col);
-		gt_onecol(c, col);
-	}
+	if (!c->str)
+		gt_string(c);
+	gt_flat(c, c->cmovz, 1.0, c->strcol);
 	/*  All of it has the z of the cmov().  */
 	gt_zplane(c, 0.0, 0.0, c->cmovz, c->cmovz, c->cmovz);
 	x0 = (int) (c->cmovx + 0.5) + (int16_t) a[0];
@@ -3083,9 +3272,10 @@ static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
 		    examples clear to 0 (alpha 0) with
 		    blendfunction(BF_SA, BF_MSA) on.  */
 		c->reg_5 &= ~GT_BLEND_ON;
-		gt_unlit(c);
+		c->filling = 1;
 		for (y = y0; y <= y1; y++)
 			gt_span(g, c, x0, x1, y);
+		c->filling = 0;
 		c->zon = zon;
 		c->reg_5 = reg_5;
 	}
@@ -3166,6 +3356,9 @@ void dev_sgi_gt_variable(struct sgi_gt *g, int var, uint32_t value)
 	case 0xfa1:		/*  0: pick(), gselect() or feedback() is on  */
 		c->pick = value == 0;
 		break;
+	case 0xfa5:		/*  0: a polygon is bbox2()'s box  */
+		c->bbox = value == 0;
+		break;
 	case 0xfa2:		/*  zsource(): 0 is ZSRC_DEPTH  */
 		c->zsrc_depth = value == 0;
 		break;
@@ -3243,6 +3436,19 @@ void dev_sgi_gt_names(struct sgi_gt *g, int fn, unsigned name)
 		c->feedback = 0;
 		break;
 	}
+}
+
+/*  bbox2()'s box, see gt_bbox(): GM function 0x44 starts it, with h NULL;
+    0x45 takes the halfwords, up to max.  */
+int dev_sgi_gt_box(struct sgi_gt *g, uint16_t *h, int max)
+{
+	struct gt_cx *c = &g->c[g->cx];
+	int n = c->nbox < max? c->nbox : max;
+
+	if (h != NULL)
+		memcpy(h, c->box, n * sizeof(h[0]));
+	c->nbox = 0;
+	return n;
 }
 
 /*  Takes up to max bytes of context cx's records (big-endian) into p;

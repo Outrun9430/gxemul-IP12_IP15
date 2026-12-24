@@ -651,9 +651,12 @@ void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1);
 #define	GT_FN_POPNAME		0x24
 #define	GT_FN_PUSHNAME		0x25
 #define	GT_FN_ENDPICK		0x43
+#define	GT_FN_BOX		0x44
+#define	GT_FN_ENDBOX		0x45
 #define	GT_FN_FEEDBACK		0x4a
 #define	GT_FN_PASSTHROUGH	0x4b
 void dev_sgi_gt_names(struct sgi_gt *g, int fn, unsigned name);
+int dev_sgi_gt_box(struct sgi_gt *g, uint16_t *h, int max);
 int dev_sgi_gt_takehits(struct sgi_gt *g, int cx, uint8_t *p, int max, int *left);
 int dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y);
 void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx);
