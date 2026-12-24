@@ -436,6 +436,19 @@ void mips_cpu_list_available_types(void)
 
 
 /*
+ *  no_branch_likely():
+ *
+ *  Returns 1 if the CPU is an R2000 or R3000, which have no branch-likely
+ *  instructions.  (Not all MIPS I CPUs: Toshiba's TX39 added them.)
+ */
+static int no_branch_likely(struct cpu *cpu)
+{
+	return cpu->cd.mips.cpu_type.isa_level < 2 &&
+	    cpu->cd.mips.cpu_type.exc_model == EXC3K;
+}
+
+
+/*
  *  mips_cpu_instruction_has_delayslot():
  *
  *  Return 1 if an opcode is a branch, 0 otherwise.
@@ -470,14 +483,15 @@ int mips_cpu_instruction_has_delayslot(struct cpu *cpu, unsigned char *ib)
 			return 1;
 		}
 		break;
-	case HI6_BEQ:
 	case HI6_BEQL:
-	case HI6_BNE:
 	case HI6_BNEL:
-	case HI6_BGTZ:
 	case HI6_BGTZL:
-	case HI6_BLEZ:
 	case HI6_BLEZL:
+		return !no_branch_likely(cpu);
+	case HI6_BEQ:
+	case HI6_BNE:
+	case HI6_BGTZ:
+	case HI6_BLEZ:
 	case HI6_J:
 	case HI6_JAL:
 		return 1;
@@ -991,6 +1005,12 @@ int mips_cpu_disassemble_instr(struct cpu *cpu, unsigned char *originstr,
 	case HI6_BGTZL:
 	case HI6_BLEZ:
 	case HI6_BLEZL:
+		if (no_branch_likely(cpu) && (hi6 == HI6_BEQL ||
+		    hi6 == HI6_BNEL || hi6 == HI6_BGTZL || hi6 == HI6_BLEZL)) {
+			printf("reserved hi6 = 0x%02x", hi6);
+			break;
+		}
+
 		rs = ((instr[3] & 3) << 3) + ((instr[2] >> 5) & 7);
 		rt = instr[2] & 31;
 		imm = (instr[1] << 8) + instr[0];
@@ -1463,6 +1483,11 @@ int mips_cpu_disassemble_instr(struct cpu *cpu, unsigned char *originstr,
 		case REGIMM_BLTZALL:
 		case REGIMM_BGEZAL:
 		case REGIMM_BGEZALL:
+			/*  The R2000/R3000 run bltzl and bltzall as bltz, and
+			    bgezl and bgezall as bgez:  */
+			if (no_branch_likely(cpu) && regimm5 & 2)
+				regimm5 &= 1;
+
 			printf("%s\t%s,", regimm_names[regimm5], regnames[rs]);
 
 			addr = (dumpaddr + 4) + (imm << 2);

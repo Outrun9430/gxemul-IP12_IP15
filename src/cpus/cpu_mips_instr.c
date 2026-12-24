@@ -4064,6 +4064,10 @@ X(to_be_translated)
 			case SPECIAL_TNE:
 				/*  In these instructions, rd is a 'code',
 				    only read by trap handling software.  */
+
+				/*  MIPS II and up:  */
+				if (cpu->cd.mips.cpu_type.isa_level < 2)
+					ic->f = instr(reserved);
 				break;
 			case SPECIAL_ADD:
 			case SPECIAL_SUB:
@@ -4152,6 +4156,15 @@ X(to_be_translated)
 	case HI6_BLEZL:
 	case HI6_BGTZ:
 	case HI6_BGTZL:
+		/*  beql, bnel, blezl and bgtzl are reserved opcodes on the
+		    R2000/R3000:  */
+		if (no_branch_likely(cpu) && (main_opcode == HI6_BEQL ||
+		    main_opcode == HI6_BNEL || main_opcode == HI6_BLEZL ||
+		    main_opcode == HI6_BGTZL)) {
+			ic->f = instr(reserved);
+			break;
+		}
+
 		samepage_function = NULL;  /*  get rid of a compiler warning  */
 		switch (main_opcode) {
 		case HI6_BEQ:
@@ -4513,6 +4526,9 @@ X(to_be_translated)
 			ic->f = instr(cop1_bc);
 			ic->arg[0] = (iword >> 18) & 7;	/*  cc  */
 			ic->arg[1] = (iword >> 16) & 3;	/*  nd, tf bits  */
+			/*  NOTE: What an R2010/R3010 does with the nd bit
+			    (bc1fl, bc1tl) is not known, so it is left alone:
+			    it works as on a MIPS II CPU.  */
 			ic->arg[2] = (int32_t) ((imm <<
 			    MIPS_INSTR_ALIGNMENT_SHIFT) + (addr & 0xffc) + 4);
 			if (cpu->delay_slot) {
@@ -4711,6 +4727,24 @@ X(to_be_translated)
 		break;
 
 	case HI6_REGIMM:
+		/*
+		 *  The R2000/R3000 ignore the "likely" bit of rt, instead of
+		 *  trapping: the delay slot is always executed.  IRIX 5.3's
+		 *  rld and libc use this (an untaken bgezl) to tell whether
+		 *  the CPU has ll/sc.
+		 *
+		 *  bltzall/bgezall don't write $ra here: only rt = 0x10 and
+		 *  0x11 link on the PlayStation's R3000A-compatible CPU (as
+		 *  tested by others).  That the R2000A/R3000A do the same is
+		 *  inferred; MAME's MIPS I core links instead.
+		 */
+		if (no_branch_likely(cpu)) {
+			if (rt == REGIMM_BLTZL || rt == REGIMM_BLTZALL)
+				rt = REGIMM_BLTZ;
+			else if (rt == REGIMM_BGEZL || rt == REGIMM_BGEZALL)
+				rt = REGIMM_BGEZ;
+		}
+
 		switch (rt) {
 		case REGIMM_BGEZ:
 		case REGIMM_BGEZL:
@@ -4793,23 +4827,26 @@ X(to_be_translated)
 			ic->arg[0] = (size_t)&cpu->cd.mips.gpr[rs];
 			ic->arg[2] = (int64_t)(int16_t)imm;
 
-			if (cpu->cd.mips.cpu_type.isa_level < 32) {
-				static int warning = 0;
-				if (!warning && !cpu->translation_readahead) {
-					debugmsg(SUBSYS_CPU, "cpu", VERBOSITY_WARNING, "[ WARNING! Trap opcode used, but"
-					    " the %s processor does not implement "
-					    "such instructions. Only printing this "
-					    "warning once. ]",
-					    cpu->cd.mips.cpu_type.name);
-					warning = 1;
-				}
+			/*  MIPS II and up:  */
+			if (cpu->cd.mips.cpu_type.isa_level < 2)
 				ic->f = instr(reserved);
-			}
 			break;
 
-		default:if (!cpu->translation_readahead)
-				fatal_error(SUBSYS_CPU, "cpu", "UNIMPLEMENTED regimm rt=%i", rt);
-			goto bad;
+		default:
+			/*  Instructions which the CPU has, but which are not
+			    implemented yet:  */
+			if ((rt == REGIMM_SYNCI &&
+			    cpu->cd.mips.cpu_type.isa_level >= 32 &&
+			    cpu->cd.mips.cpu_type.isa_revision >= 2) ||
+			    ((rt == REGIMM_MTSAB || rt == REGIMM_MTSAH) &&
+			    cpu->cd.mips.cpu_type.rev == MIPS_R5900)) {
+				if (!cpu->translation_readahead)
+					fatal_error(SUBSYS_CPU, "cpu", "UNIMPLEMENTED regimm rt=%i", rt);
+				goto bad;
+			}
+
+			/*  All other codes are undefined.  */
+			ic->f = instr(reserved);
 		}
 		break;
 
