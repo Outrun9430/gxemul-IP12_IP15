@@ -44,7 +44,7 @@
  *	0x3d	   the next vertex draws a line from the last one
  *	0x43	   the next vertex sets the character position (cmov)
  *	0x19	   a filled polygon starts; 0x4c fills it (rectfi is a
- *		   polygon of four vertices)
+ *		   polygon of four vertices), endpolygon()'s 0x1c too
  *	0x1f	   colour index; 0x20 (4 integers) RGB colour
  *	0x7a	   writemask; 0x7b (4 integers, or one packed) RGB writemask
  *
@@ -146,6 +146,8 @@ struct gt_cx {
 	int		cull;		/*  backface() or frontface() is on:  */
 	int		cull_front;	/*  frontface()  */
 	int		cull_all;	/*  both  */
+	int		oldpoly;	/*  polf(), rectf() and the like have an
+					    outline: glcompat()  */
 	int		rev;		/*  gt_fill(): the vertices are in the
 					    reverse order (tm_odd)  */
 	int		line_first;	/*  bgnline(): no vertex yet  */
@@ -214,7 +216,7 @@ struct gt_cx {
 	int		clr_set;	/*  GM command 0xd fills with clr, not
 					    with the current colour:  */
 	uint32_t	clr;		/*  GM command 0x10's value  */
-	uint16_t	pat[16];	/*  rows from the bottom, MSB left  */
+	uint16_t	pat[16];	/*  see GT_PATTERN()  */
 	/*  pick(), gselect() and feedback(), see dev_sgi_gt_names():  */
 	int		pick;		/*  one of them is on (GM variable
 					    0xfa1 is 0): nothing is drawn  */
@@ -237,6 +239,7 @@ enum { GT_READA, GT_READB, GT_READZ, GT_READAUX };
 #define	GT_CURSOR	64
 
 struct sgi_gt {
+	int		warned_1c;	/*  see token 0x1c  */
 	struct vfb_data	*fb;
 	/*  The colour planes: two banks, A and B.  Register 0xa's bits 0
 	    and 1 say which a context draws to; each window ID shows one
@@ -351,6 +354,7 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->ls = 0xffff;
 	c->lsrep = 1;
 	c->lw = 1;
+	c->oldpoly = 1;
 	c->wid = -1;
 	c->auxmode = GT_AUXMODE;
 	c->go[3] = 1.0;
@@ -591,6 +595,13 @@ static int gt_zcolor(struct gt_cx *c)
 	    !c->zsrc_depth && !(c->reg_a & 0x800);
 }
 
+/*  setpattern(): is the pixel drawn?  libgl turns defpattern()'s rows, whose
+    left pixel is bit 15, into columns, whose bottom pixel is bit 0.  They
+    start at the lower left corner of the screen (Programming Guide, 1992,
+    2.1.4).  */
+#define	GT_PATTERN(c,x,y) (!(c)->pat_on || \
+	(((c)->pat[(x) & 15] >> ((y) & 15)) & 1))
+
 static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 {
 	unsigned char *p, *q, col[4];
@@ -616,8 +627,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 				continue;
 			/*  (Tested with the normal z buffer: BUG in
 			    zbuffer(3G).)  */
-			if ((!c->pat_on || (c->pat[y & 15] &
-			    (0x8000 >> (x & 15)))) && gt_zpass(g, c, x, y, fy))
+			if (GT_PATTERN(c, x, y) && gt_zpass(g, c, x, y, fy))
 				g->ovl[fy][x] = (old & ~wm) |
 				    ((c->ci << c->auxsh) & wm);
 		}
@@ -640,7 +650,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	for (x = x0; x <= x1; x++, p += 3, q += 3, ia++, ib++) {
 		if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 			continue;
-		if (c->pat_on && !(c->pat[y & 15] & (0x8000 >> (x & 15))))
+		if (!GT_PATTERN(c, x, y))
 			continue;
 		if (g->once) {
 			if (g->onceid[fy][x] == g->once)
@@ -707,6 +717,20 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 }
 
 /*
+ *  The pixel centre nearest to a screen coordinate, where the GT moves
+ *  vertices: subpixel(3G), and see gt_fill().  Halfway goes up (inferred).
+ *  The coordinates are floats, so what is meant to be halfway is often a
+ *  little less: that counts as halfway, or a polygon with corners between
+ *  the pixels would be a pixel larger or smaller by chance.
+ */
+static int gt_snap(double v)
+{
+	v = floor(v + 0.5 + 1.0 / 2048);
+	/*  (Also for a NaN.)  */
+	return !(v > -1e6)? -1000000 : v > 1e6? 1000000 : (int) v;
+}
+
+/*
  *  A line w pixels wide.  SGI's Graphics Library Programming Guide (vol. I,
  *  2.1.3) measures the width along x or y, whichever the line's ends differ
  *  less in: each pixel of the one-pixel line becomes w pixels in that
@@ -720,8 +744,8 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 static void gt_line(struct sgi_gt *g, struct gt_cx *c, float fx0, float fy0,
 	float fx1, float fy1, int w)
 {
-	int x0 = (int) (fx0 + 0.5), y0 = (int) (fy0 + 0.5);
-	int x1 = (int) (fx1 + 0.5), y1 = (int) (fy1 + 0.5);
+	int x0 = gt_snap(fx0), y0 = gt_snap(fy0);
+	int x1 = gt_snap(fx1), y1 = gt_snap(fy1);
 	int dx = abs(x1 - x0), dy = -abs(y1 - y0);
 	int sx = x0 < x1? 1 : -1, sy = y0 < y1? 1 : -1, err = dx + dy, n = 0, e2;
 	int xmajor = dx >= -dy, k;
@@ -786,8 +810,8 @@ static void gt_aaline(struct sgi_gt *g, struct gt_cx *c, double ax, double ay,
 	double t, slope;
 
 	if (!c->aaline || !c->subpix) {
-		ax = floor(ax + 0.5); ay = floor(ay + 0.5);
-		bx = floor(bx + 0.5); by = floor(by + 0.5);
+		ax = gt_snap(ax); ay = gt_snap(ay);
+		bx = gt_snap(bx); by = gt_snap(by);
 	}
 	/*  Let x be the major axis, from left to right.  */
 	xmajor = fabs(bx - ax) >= fabs(by - ay);
@@ -1011,42 +1035,73 @@ static void gt_feed_poly(struct gt_cx *c);
 static void gt_onecol(struct gt_cx *c, const float *col);
 static void gt_colrange(struct gt_cx *c, const float (*col)[4], int n);
 static void gt_flatcue(struct gt_cx *c, float z, float w, const float *col);
+static void gt_shade_line(struct gt_cx *c, float ax, float ay, const float *ca,
+	float bx, float by, const float *cb);
+static void gt_linez(struct gt_cx *c, float ax, float ay, float az,
+	float bx, float by, float bz);
 
-/*  Fills the polygon (even-odd).  A row is drawn where its centre crosses
-    the polygon; in x the crossings are rounded, from the pixel nearest to
-    the left one up to the one before the nearest to the right one, so a
-    side edge can be half a pixel off what pixel centres would give.
-    Shading: shademodel(3G) (April 1990) says that the GT follows the shade
-    model for triangle meshes only, that independent polygons and lines drawn
-    with v commands are always Gouraud shaded, and that lines drawn with
-    move and draw are always flat (see gt_draw_to()).  */
-static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
+/*
+ *  Where row y crosses the edge from a to b (corners i and j, pixel
+ *  centres): *x gets the first pixel right of it.  0 if it does not.
+ *
+ *  A pixel whose centre is exactly on an edge belongs to the polygon that
+ *  has the point just above and right of the centre, as far above as right:
+ *  so an edge steeper than 45 degrees gives its pixels to the polygon on its
+ *  right, any other one to the polygon above it.  (On a slope of exactly 1:
+ *  above, inferred.)
+ */
+static int gt_cross(struct gt_cx *c, int i, int j, int y, int *x)
 {
-	float ymin = 1e9, ymax = -1e9, xs[GT_MAXPOLY], area2 = 0;
-	int n = c->npoly, i, j, y, k = 0, spans = 0, flat, thin;
+	int64_t x0, y0, dx, dy, num, q;
+
+	if (c->py[i] > c->py[j]) {
+		int t = i; i = j; j = t;
+	}
+	if (y < c->py[i] || y >= c->py[j])
+		return 0;
+	x0 = c->px[i]; y0 = c->py[i];
+	dx = (int64_t) c->px[j] - x0; dy = (int64_t) c->py[j] - y0;
+	num = (y - y0) * dx;
+	q = num / dy;
+	if (num % dy != 0)
+		q += num > 0;		/*  (rounded up)  */
+	else
+		q += dx >= dy;
+	*x = x0 + q;
+	return 1;
+}
+
+/*
+ *  Fills the polygon (even-odd).  Which pixels: subpixel(3G) says that the
+ *  GT and GTX have no subpixel positioned polygons, so the corners always
+ *  move to the nearest pixel centres; then a pixel is drawn if its centre is
+ *  inside.  For one that is exactly on an edge the Programming Guide (1990,
+ *  2.2.1) only promises the left and bottom sides of an upright rectangle
+ *  and not the right and top ones, and calls the rest hardware-dependent.
+ *  The rule in gt_cross() is inferred: it gives all the pixels of the
+ *  guide's figures 2-8 to 2-10, and each pixel to exactly one of the
+ *  polygons that share an edge or a corner.
+ *
+ *  outline: also a line around it.  The guide (2.4) says that the older
+ *  subroutines (polf(), rectf(), circf(), arcf(), pclos() ...) draw one
+ *  unless glcompat(GLC_OLDPOLYGON, 0) turns it off.  They end with token
+ *  0x4c, endpolygon() with 0x1c.  Inferred: the line is one pixel wide and
+ *  solid, whatever linewidth() and setlinestyle() say.
+ *
+ *  Shading: shademodel(3G) (April 1990) says that the GT follows the shade
+ *  model for triangle meshes only, that independent polygons and lines drawn
+ *  with v commands are always Gouraud shaded, and that lines drawn with
+ *  move and draw are always flat (see gt_draw_to()).
+ */
+static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
+{
+	float area2 = 0;
+	int n = c->npoly, i, j, y, k, y0, y1, xs[GT_MAXPOLY], area = 1;
 
 	if (n < 3)
 		return;
 
-	/*  The polygon's z plane, and with Gouraud shading its colours'.  */
-	gt_polyz(c);
-	c->sh_on = 0;
-	if (c->gouraud || c->mode != V_TMESH) {
-		c->sh_on = 1;
-		for (i = 0; i < 4; i++)
-			if (!gt_planefit(c, &c->pcol[0][i], 4, &c->sa[i],
-			    &c->sb[i], &c->sc[i]))
-				c->sh_on = 0;
-	}
-	if (c->sh_on)
-		gt_colrange(c, (const float (*)[4]) c->pcol, n);
-	else if (c->cue)
-		gt_flatcue(c, c->hz[c->nh - 1], c->hw[c->nh - 1],
-		    c->hcol[c->nh - 1]);
-
 	for (i = 0; i < n; i++) {
-		if (c->py[i] < ymin) ymin = c->py[i];
-		if (c->py[i] > ymax) ymax = c->py[i];
 		/*  (Relative to a corner, for the rounding.)  */
 		j = i + 1 < n? i + 1 : 0;
 		area2 += (c->px[i] - c->px[0]) * (c->py[j] - c->py[0]) -
@@ -1073,45 +1128,63 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c)
 	    spans below.  */
 	if (c->reg_5 & GT_BLEND_ON)
 		g->once = g->lastonce = g->lastonce % 0xffffffff + 1;
-	thin = ymax - ymin < 1.0;
-	if (ymin < 0) ymin = 0;
-	if (ymax > GT_YSIZE - 1) ymax = GT_YSIZE - 1;
+	for (i = 0; i < n; i++) {
+		c->px[i] = gt_snap(c->px[i]);
+		c->py[i] = gt_snap(c->py[i]);
+	}
+	/*  The polygon's z plane, and with Gouraud shading its colours'.  */
+	gt_polyz(c);
+	c->sh_on = 0;
+	if (c->gouraud || c->mode != V_TMESH) {
+		c->sh_on = 1;
+		for (i = 0; i < 4; i++)
+			if (!gt_planefit(c, &c->pcol[0][i], 4, &c->sa[i],
+			    &c->sb[i], &c->sc[i]))
+				c->sh_on = area = 0;
+	}
+	if (c->sh_on)
+		gt_colrange(c, (const float (*)[4]) c->pcol, n);
+	else if (c->cue)
+		gt_flatcue(c, c->hz[c->nh - 1], c->hw[c->nh - 1],
+		    c->hcol[c->nh - 1]);
 
-	for (y = (int) (ymin + 0.5); y <= (int) (ymax + 0.5); y++) {
-		float sy = y;
-		k = 0;
-		for (i = 0, j = n - 1; i < n; j = i++) {
-			float yi = c->py[i], yj = c->py[j];
-			if ((yi <= sy && yj > sy) || (yj <= sy && yi > sy))
-				xs[k++] = c->px[i] + (sy - yi) *
-				    (c->px[j] - c->px[i]) / (yj - yi);
-		}
+	y0 = y1 = c->py[0];
+	for (i = 1; i < n; i++) {
+		if (c->py[i] < y0) y0 = c->py[i];
+		if (c->py[i] > y1) y1 = c->py[i];
+	}
+	if (y0 < c->my0) y0 = c->my0;
+	if (y1 > c->my1 + 1) y1 = c->my1 + 1;
+
+	for (y = y0; y < y1; y++) {
+		for (k = i = 0; i < n; i++)
+			if (gt_cross(c, i, i + 1 < n? i + 1 : 0, y, &xs[k]))
+				k ++;
 		/*  sort  */
 		for (i = 1; i < k; i++)
 			for (j = i; j > 0 && xs[j - 1] > xs[j]; j--) {
-				float t = xs[j]; xs[j] = xs[j - 1]; xs[j - 1] = t;
+				int t = xs[j]; xs[j] = xs[j - 1]; xs[j - 1] = t;
 			}
-		for (i = 0; i + 1 < k; i += 2) {
-			int xa = (int) (xs[i] + 0.5), xb = (int) (xs[i + 1] - 0.5);
-			gt_span(g, c, xa, xb, y);
-			spans ++;
-		}
+		for (i = 0; i + 1 < k; i += 2)
+			gt_span(g, c, xs[i], xs[i + 1] - 1, y);
 	}
 
-	/*  Polygons with no area (a rectfi of one pixel's width) still
-	    show their edges, as on the hardware, and 2D ones (rectf and
-	    the like) their right and top edges as well; 3D ones fill only
-	    the spans above, and nothing if their area is (nearly) 0:
-	    triangle meshes have such triangles.  That also leaves out a
-	    polygon seen edge-on that would be a horizontal line; what the
-	    hardware does with it is not known.  */
-	flat = 1;
-	for (i = 0; i < c->nh; i++)
-		if (c->hw[i] != 1.0 || c->hz[i] != 0.0)
-			flat = 0;
-	if ((spans == 0 && ((thin && fabsf(area2) > 0.02) || flat)) || (flat && k == 0))
-		for (i = 0, j = n - 1; i < n; j = i++)
+	if (outline) {
+		uint32_t ls = c->ls;
+		c->ls = 0xffff;
+		for (i = 0, j = n - 1; i < n; j = i++) {
+			/*  (A rectangle one pixel wide, for instance, has no
+			    area: its edges have their own colours and z.)  */
+			if (!area) {
+				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
+				    c->px[i], c->py[i], c->pcol[i]);
+				gt_linez(c, c->px[j], c->py[j], c->pz[j],
+				    c->px[i], c->py[i], c->pz[i]);
+			}
 			gt_line(g, c, c->px[j], c->py[j], c->px[i], c->py[i], 1);
+		}
+		c->ls = ls;
+	}
 	g->once = 0;
 	c->zon = 0;
 	c->sh_on = 0;
@@ -1346,8 +1419,8 @@ static void gt_fb_vertex(struct gt_cx *c, const float *v)
 	if (c->cue)
 		gt_cue(c, (double) v[2] / v[3], col);
 	gt_project(c, v[0], v[1], v[3], &sx, &sy);
-	gt_fb_put(c, (int) floorf(sx + 0.5f));
-	gt_fb_put(c, (int) floorf(sy + 0.5f) + 1024);
+	gt_fb_put(c, gt_snap(sx));
+	gt_fb_put(c, gt_snap(sy) + 1024);
 	gt_fb_put(c, z >> 16);
 	gt_fb_put(c, z & 0xffff);
 	if (c->cimode) {
@@ -1800,8 +1873,8 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 			if (c->aapoint && !GT_AUX(c) && !GT_WIDS(c))
 				gt_aapoint(g, c, ax, ay);
 			else
-				gt_span(g, c, (int) (ax + 0.5),
-				    (int) (ax + 0.5), (int) (ay + 0.5));
+				gt_span(g, c, gt_snap(ax), gt_snap(ax),
+				    gt_snap(ay));
 			c->zon = c->sh_on = 0;
 		}
 		break;
@@ -1829,7 +1902,7 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 				c->nh = 3;
 				gt_poly_project(c);
 				c->rev = c->tm_odd;
-				gt_fill(g, c);
+				gt_fill(g, c, 0);
 				c->rev = 0;
 				c->tm_odd = !c->tm_odd;
 				c->npoly = 0;
@@ -1883,6 +1956,19 @@ static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
 	if (GT_WIDS(c) || (c->reg_f & 0x50) != 0x10)
 		return;
 	gt_clear(g, c, x0, y0, x1, y1);
+}
+
+/*  The end of a filled polygon, with or without an outline.  (0x1c, which
+    has none, only comes with the vertex DMA here; for the pipe's see
+    dev_sgi_gt_token().)  */
+static void gt_endpoly(struct sgi_gt *g, struct gt_cx *c, int outline)
+{
+	if (c->mode == V_POLY) {
+		gt_poly_project(c);
+		gt_fill(g, c, outline);
+	}
+	c->mode = V_MOVE;
+	c->npoly = 0;
 }
 
 #define	NUM(i)	((intmask & (1 << (i)))? (float) (int32_t) w[i] : f32(w[i]))
@@ -2122,6 +2208,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 			break;
 		switch ((int) NUM(0)) {
 		case 0: c->cue = NUM(1) > 0; break;
+		case 10: c->oldpoly = NUM(1) > 0; break;
 		case 11: c->aaline = NUM(1) > 0; break;
 		case 12: c->aapoint = NUM(1) > 0; break;
 		case 16: c->subpix = NUM(1) > 0; break;
@@ -2233,12 +2320,18 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		c->nh = 0;
 		break;
 	case 0x4c:
-		if (c->mode == V_POLY) {
-			gt_poly_project(c);
-			gt_fill(g, c);
+		gt_endpoly(g, c, c->oldpoly);
+		break;
+	case 0x1c:
+		/*  In the pipe only bbox2() sends it, for its box, after GM
+		    variable 0xfa5 = 0 and GM function 0x44: a question about
+		    the box's place on the screen, not to be drawn.  There is
+		    no answer here, and libgl draws the object anyway.  */
+		if (c->mode == V_POLY && !g->warned_1c) {
+			g->warned_1c = 1;
+			gt_warn("end of a polygon (0x1c) in the pipe, from "
+			    "bbox2()?: ignored");
 		}
-		c->mode = V_MOVE;
-		c->npoly = 0;
 		break;
 	case 0x50:		/*  shademodel(): 2 flat, -2 Gouraud  */
 		if (n == 1)
@@ -2368,7 +2461,7 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 		dev_sgi_gt_token(g, what, 8, NULL, 0, 0);
 		break;
 	case 0x1c:
-		dev_sgi_gt_token(g, 0x4c, 8, NULL, 0, 0);
+		gt_endpoly(g, c, 0);
 		break;
 	}
 }
@@ -2706,7 +2799,7 @@ void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 	free(ix);
 }
 
-/*  A fill pattern (GM command 0xc): 16 rows, or none to stop.  */
+/*  A fill pattern (GM command 0xc): 16 columns, or none to stop.  */
 void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n)
 {
 	struct gt_cx *c = &g->c[g->cx];
