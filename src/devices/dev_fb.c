@@ -474,18 +474,22 @@ DEVICE_ACCESS(fb)
 	size_t i;
 
 #ifdef FB_DEBUG
-	if (writeflag == MEM_WRITE) { if (data[0]) {
-		debugmsg(SUBSYS_DEVICE, "fb", VERBOSITY_DEBUG, "[ dev_fb: write  to addr=%08lx, data = ",
-		    (long)relative_addr);
-		for (i=0; i<len; i++)
-			fatal_error(SUBSYS_DEVICE, "fb", "%02x ", data[i]);
-		fatal_error(SUBSYS_DEVICE, "fb", "]\n");
-	} else {
-		debugmsg(SUBSYS_DEVICE, "fb", VERBOSITY_DEBUG, "[ dev_fb: read from addr=%08lx, data = ",
-		    (long)relative_addr);
-		for (i=0; i<len; i++)
-			fatal_error(SUBSYS_DEVICE, "fb", "%02x ", d->framebuffer[relative_addr + i]);
-		fatal_error(SUBSYS_DEVICE, "fb", "]\n");
+	/*  One debug line per access (not fatal_error(), which would
+	    drop to the debugger at each one):  */
+	if (DEBUGMSG_ENABLED(SUBSYS_DEVICE, VERBOSITY_DEBUG)) {
+		bool w = writeflag == MEM_WRITE;
+		unsigned char *p = w? data : d->framebuffer + relative_addr;
+		char *bytes = (char *) malloc(len * 3 + 1);
+		if (bytes != NULL && (!w || data[0])) {
+			bytes[0] = '\0';
+			for (i=0; i<len; i++)
+				snprintf(bytes + i*3, 4, "%02x ", p[i]);
+			debugmsg(SUBSYS_DEVICE, "fb", VERBOSITY_DEBUG,
+			    w? "[ dev_fb: write  to addr=%08lx, data = %s]" :
+			    "[ dev_fb: read from addr=%08lx, data = %s]",
+			    (long)relative_addr, bytes);
+		}
+		free(bytes);
 	}
 #endif
 

@@ -2540,10 +2540,10 @@ X(ll)
 
 	if (cpu->byte_order == EMUL_LITTLE_ENDIAN)
 		reg(ic->arg[0]) = (int32_t) (word[0] + (word[1] << 8)
-		    + (word[2] << 16) + (word[3] << 24));
+		    + (word[2] << 16) + ((uint32_t)word[3] << 24));
 	else
 		reg(ic->arg[0]) = (int32_t) (word[3] + (word[2] << 8)
-		    + (word[1] << 16) + (word[0] << 24));
+		    + (word[1] << 16) + ((uint32_t)word[0] << 24));
 }
 X(lld)
 {
@@ -2577,12 +2577,12 @@ X(lld)
 
 	if (cpu->byte_order == EMUL_LITTLE_ENDIAN)
 		reg(ic->arg[0]) = word[0] + (word[1] << 8)
-		    + (word[2] << 16) + ((uint64_t)word[3] << 24) +
+		    + (word[2] << 16) + ((uint64_t)word[3] << 24)
 		    + ((uint64_t)word[4] << 32) + ((uint64_t)word[5] << 40)
 		    + ((uint64_t)word[6] << 48) + ((uint64_t)word[7] << 56);
 	else
 		reg(ic->arg[0]) = word[7] + (word[6] << 8)
-		    + (word[5] << 16) + ((uint64_t)word[4] << 24) +
+		    + (word[5] << 16) + ((uint64_t)word[4] << 24)
 		    + ((uint64_t)word[3] << 32) + ((uint64_t)word[2] << 40)
 		    + ((uint64_t)word[1] << 48) + ((uint64_t)word[0] << 56);
 }
@@ -4883,11 +4883,11 @@ X(to_be_translated)
 		ic->arg[0] = (size_t)&cpu->cd.mips.gpr[rt];
 		ic->arg[1] = (size_t)&cpu->cd.mips.gpr[rs];
 		ic->arg[2] = (int32_t)imm;
-		if (!store && rt == MIPS_GPR_ZERO) {
-			if (!cpu->translation_readahead)
-				fatal_error(SUBSYS_CPU, "cpu", "HM... unusual load linked\n");
-			goto bad;
-		}
+		/*  ll/lld into $zero: the load (and its link, for a later
+		    sc) still happens; the result goes to the scratch
+		    register:  */
+		if (!store && rt == MIPS_GPR_ZERO)
+			ic->arg[0] = (size_t)&cpu->cd.mips.scratch;
 		break;
 
 	case HI6_LWL:

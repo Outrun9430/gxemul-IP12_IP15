@@ -62,16 +62,38 @@ struct ram_data {
 };
 
 
+/*
+ *  ram_trace():
+ *
+ *  One debug line for a traced access, with the bytes:
+ *  "[ name: read 4 bytes from 0x10: 01 02 03 04 ]". (Not fatal_error(),
+ *  which would drop to the debugger at each access.)
+ */
+static void ram_trace(struct ram_data *d, const char *what,
+	const unsigned char *data, size_t len, uint64_t relative_addr)
+{
+	if (!DEBUGMSG_ENABLED(SUBSYS_DEVICE, VERBOSITY_DEBUG))
+		return;
+
+	char *bytes = (char *) malloc(len * 3 + 1);
+	if (bytes == NULL)
+		return;
+	bytes[0] = '\0';
+	for (size_t i=0; i<len; i++)
+		snprintf(bytes + i*3, 4, " %02x", data[i]);
+
+	debugmsg(SUBSYS_DEVICE, "ram", VERBOSITY_DEBUG, "[ %s: %s %i byte%s from 0x%x:%s ]",
+	    d->name, what, (int)len, len==1? "":"s", (int)relative_addr, bytes);
+	free(bytes);
+}
+
+
 DEVICE_ACCESS(ram)
 {
 	struct ram_data *d = (struct ram_data *) extra;
 
 	if (cpu->running && d->trace && writeflag == MEM_WRITE) {
-		debugmsg(SUBSYS_DEVICE, "ram", VERBOSITY_DEBUG, "[ %s: write %i byte%s from 0x%x:",
-		    d->name, (int)len, len==1? "":"s", (int)relative_addr);
-		for (size_t i=0; i<len; i++)
-			fatal_error(SUBSYS_DEVICE, "ram", " %02x", data[i]);
-		fatal_error(SUBSYS_DEVICE, "ram", " ]\n");
+		ram_trace(d, "write", data, len, relative_addr);
 	}
 
 	switch (d->mode) {
@@ -96,11 +118,7 @@ DEVICE_ACCESS(ram)
 			}
 
 			if (cpu->running && d->trace && writeflag == MEM_READ) {
-				debugmsg(SUBSYS_DEVICE, "ram", VERBOSITY_DEBUG, "[ %s: read %i byte%s from 0x%x:",
-				    d->name, (int)len, len==1? "":"s", (int)relative_addr);
-				for (size_t i=0; i<len; i++)
-					fatal_error(SUBSYS_DEVICE, "ram", " %02x", data[i]);
-				fatal_error(SUBSYS_DEVICE, "ram", " ]\n");
+				ram_trace(d, "read", data, len, relative_addr);
 			}
 
 			return result;
@@ -120,11 +138,7 @@ DEVICE_ACCESS(ram)
 			memcpy(data, &d->data[relative_addr], len);
 
 			if (cpu->running && d->trace) {
-				debugmsg(SUBSYS_DEVICE, "ram", VERBOSITY_DEBUG, "[ %s: read %i byte%s from 0x%x:",
-				    d->name, (int)len, len==1? "":"s", (int)relative_addr);
-				for (size_t i=0; i<len; i++)
-					fatal_error(SUBSYS_DEVICE, "ram", " %02x", data[i]);
-				fatal_error(SUBSYS_DEVICE, "ram", " ]\n");
+				ram_trace(d, "read", data, len, relative_addr);
 			}
 		}
 		break;

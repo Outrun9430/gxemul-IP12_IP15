@@ -224,13 +224,13 @@ void LS_N(struct cpu *cpu, struct mips_instr_call *ic)
 #ifdef HOST_BIG_ENDIAN
 	    ( *(uint32_t *)(p + addr) );
 #else
-	    ((p[addr]<<24) + (p[addr+1]<<16) + (p[addr+2]<<8) + p[addr+3]);
+	    (((uint32_t)p[addr]<<24) + (p[addr+1]<<16) + (p[addr+2]<<8) + p[addr+3]);
 #endif
 #else
 #ifdef HOST_LITTLE_ENDIAN
 	    ( *(uint32_t *)(p + addr) );
 #else
-	    (p[addr] + (p[addr+1]<<8) + (p[addr+2]<<16) + (p[addr+3]<<24));
+	    (p[addr] + (p[addr+1]<<8) + (p[addr+2]<<16) + ((uint32_t)p[addr+3]<<24));
 #endif
 #endif
 #endif	/*  LS_4  */
