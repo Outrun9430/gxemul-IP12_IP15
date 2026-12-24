@@ -430,6 +430,7 @@ struct ip15_data {
 	int		enet_irq;
 
 	struct sgi_gm_data *gm;		/*  NULL: no graphics  */
+	struct sgi_vgx	*vgx;		/*  the VGX, instead of gm  */
 	struct sgi_kbd_data *kbd;
 	uint8_t		enet_mem[ENET_MEM_SIZE];	/*  big-endian  */
 
@@ -1189,6 +1190,8 @@ static void sbcc_xmit(struct cpu *cpu, struct ip15_board *b, uint32_t word)
 		sbcc_send(cpu, b, &d->board[dest], word & XMIT_STATUS);
 	else if (dest == SBCC_ID_GM && d->gm != NULL)
 		dev_sgi_gm_doorbell(d->gm, word & XMIT_STATUS);
+	else if (dest == SBCC_ID_GM && d->vgx != NULL)
+		dev_sgi_vgx_doorbell(d->vgx);
 	else
 		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
 		    "CPU %i: interrupt to ID %i, which is not a CPU", b->nr,
@@ -2076,6 +2079,8 @@ DEVICE_TICK(sgi_ip15)
 
 	if (d->gm != NULL)
 		dev_sgi_gm_tick(d->gm);
+	if (d->vgx != NULL)
+		dev_sgi_vgx_tick(d->vgx);
 
 	if (d->nvram_dirty)
 		nvram_save(d);
@@ -2212,9 +2217,14 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	memory_device_register(mem, "sgi_ip15_vme", IP15_VME24_BASE,
 	    IP15_VME24_LENGTH, dev_sgi_ip15_buserr_access, d, DM_DEFAULT,
 	    NULL);
-	/*  With a display, the machine has GT graphics, and a keyboard and a
+	/*  With a display, the machine has GT graphics (or a VGX, if the
+	    configuration's "graphics" asks for it), and a keyboard and a
 	    mouse on DUART 0:  */
-	if (machine->display_md.in_use) {
+	if (machine->display_md.in_use && machine->sgi_vgx) {
+		d->vgx = dev_sgi_vgx_init(machine, mem, IP15_GFX_BASE,
+		    IP15_GFX_LENGTH, ip15_gm_intr, d);
+		d->kbd = dev_sgi_kbd_init(machine, d->duart[0]);
+	} else if (machine->display_md.in_use) {
 		d->gm = dev_sgi_gm_init(machine, mem, ip15_gm_intr, d);
 		d->kbd = dev_sgi_kbd_init(machine, d->duart[0]);
 		memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
@@ -2224,7 +2234,7 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 		memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
 		    IP15_GFX_LENGTH, dev_sgi_ip15_empty_access, d, DM_DEFAULT,
 		    NULL);
-	if (machine->display_md.in_use)
+	if (d->gm != NULL)
 		memory_device_register(mem, "sgi_ip15_gtdma", IP15_GTDMA_BASE,
 		    IP15_GTDMA_LENGTH, dev_sgi_ip15_gtdma_access, d,
 		    DM_DEFAULT, NULL);

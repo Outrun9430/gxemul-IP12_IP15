@@ -685,6 +685,14 @@ void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1);
 uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
 	uint32_t offset, uint32_t value, int writeflag);
 
+/*  dev_sgi_vgx.c:  */
+struct sgi_vgx;
+struct sgi_vgx *dev_sgi_vgx_init(struct machine *machine, struct memory *mem,
+	uint64_t baseaddr, uint64_t length, void (*intr)(void *, int),
+	void *intr_extra);
+void dev_sgi_vgx_doorbell(struct sgi_vgx *d);
+void dev_sgi_vgx_tick(struct sgi_vgx *d);
+
 /*  dev_sgi_kbd.c:  */
 struct sgi_kbd_data;
 struct sgi_kbd_data *dev_sgi_kbd_init(struct machine *machine,

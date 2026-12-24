@@ -310,7 +310,8 @@ shown here, except for the machine type:
   "display": {
     "enabled": false,           <font color="#2020cf">framebuffer windows (as -X)</font>
     "scale": 0,                 <font color="#2020cf">the window size in percent (e.g. 50, 100, 200), 0 = fit the screen</font>
-    "cards": -1                 <font color="#2020cf">graphics cards, -1 = the default (as -Z)</font>
+    "cards": -1,                <font color="#2020cf">graphics cards, -1 = the default (as -Z)</font>
+    "graphics": ""              <font color="#2020cf">SGI IP15 only: "" = "gt", or "vgx" (text console only); needs "enabled"</font>
   },
   "serial": { "telnet": false, "vt100": false },  <font color="#2020cf">serial ports on telnet ports (as -x); 7-bit VT100 translation (as -7 or --vt100)</font>
   "slots": { "0": "PMAG-BA.bin" },  <font color="#2020cf">option ROM images, by TURBOchannel slot (see <a href="machine_decstation.html#PROM200">the 5000/200's slots 5 and 6</a>)</font>

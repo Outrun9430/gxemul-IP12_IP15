@@ -47,7 +47,8 @@
  *	                "id": -1, "readonly": false, "overlay": false,
  *	                "vendor": "", "product": "", "revision": "",
  *	                "boot": false } ],
- *	  "display": { "enabled": false, "scale": 0, "cards": -1 },
+ *	  "display": { "enabled": false, "scale": 0, "cards": -1,
+ *	               "graphics": "" },
  *	  "serial": { "telnet": false },
  *	  "slots": { "0": "PMAG-BA.bin" },
  *	  "network": { "enabled": true, "mac": "",
@@ -216,6 +217,7 @@ struct machine_config *machine_config_new(void)
 	c->nvram = xstrdup("");
 	c->scale = 0;
 	c->gfx_cards = -1;
+	c->graphics = xstrdup("");
 	c->net = true;
 	c->net_mac = xstrdup("");
 	c->net_nat = true;
@@ -283,6 +285,7 @@ void machine_config_free(struct machine_config *c)
 	for (i = 0; i < c->n_devices; i++)
 		free(c->devices[i]);
 	free(c->devices);
+	free(c->graphics);
 	free(c);
 }
 
@@ -307,6 +310,7 @@ struct machine_config *machine_config_copy(const struct machine_config *src)
 	c->bootname = xstrdup(src->bootname);
 	c->bootarg = src->bootarg ? xstrdup(src->bootarg) : NULL;
 	c->nvram = xstrdup(src->nvram);
+	c->graphics = xstrdup(src->graphics);
 
 	c->n_load = 0; c->load = NULL;
 	for (i = 0; i < src->n_load; i++)
@@ -1236,7 +1240,7 @@ static const struct key_alias drive_aliases[] = {
 };
 
 static const char *display_keys[] = {
-	"cards", "enabled", "scale"
+	"cards", "enabled", "graphics", "scale"
 };
 static const struct key_alias display_aliases[] = {
 	{ "enable", "enabled" },
@@ -1849,6 +1853,7 @@ struct machine_config *machine_config_parse(const char *text,
 		get_bool(o, "display", "enabled", &c->display, &err);
 		get_int(o, "display", "scale", &c->scale, &err);
 		get_int(o, "display", "cards", &c->gfx_cards, &err);
+		get_str(o, "display", "graphics", &c->graphics, &err);
 
 		/*  (Earlier, 1 = actual size, 2 = half, -2 = double.)  */
 		if (c->scale == 1)
@@ -1998,6 +2003,8 @@ bool machine_config_save(struct machine_config *c, const char *path,
 	cJSON_AddBoolToObject(o, "enabled", c->display);
 	cJSON_AddNumberToObject(o, "scale", c->scale);
 	cJSON_AddNumberToObject(o, "cards", c->gfx_cards);
+	if (c->graphics[0])
+		cJSON_AddStringToObject(o, "graphics", c->graphics);
 
 	o = cJSON_AddObjectToObject(root, "serial");
 	cJSON_AddBoolToObject(o, "telnet", c->serial_telnet);
@@ -2540,6 +2547,15 @@ char *machine_config_check_ex(const struct machine_config *c,
 		return xprintf("this machine can have at most %i graphics "
 		    "card%s", machine_config_max_gfx_cards(c),
 		    machine_config_max_gfx_cards(c) == 1 ? "" : "s");
+	if (c->graphics[0] != '\0') {
+		if (strcasecmp(c->graphics, "gt") != 0 &&
+		    strcasecmp(c->graphics, "vgx") != 0)
+			return xprintf("unknown graphics \"%s\" (valid "
+			    "options: gt, vgx)", c->graphics);
+		if (t != MACHINE_SGI || st != 15)
+			return xstrdup("\"graphics\" is only for the SGI "
+			    "IP15");
+	}
 	if (c->ncpus < 0)
 		return xstrdup("the number of CPUs can't be negative");
 
@@ -3607,6 +3623,11 @@ bool machine_config_apply(struct machine_config *c, struct emul *emul,
 
 	m->display_md.in_use = c->display;
 	m->display_md.zoom = c->scale;
+	m->sgi_vgx = strcasecmp(c->graphics, "vgx") == 0;
+	if (m->sgi_vgx && !c->display)
+		fprintf(stderr, "%s%sWarning: \"graphics\": \"vgx\" has no "
+		    "effect, as the display is off (\"enabled\": false)\n",
+		    c->path ? c->path : "", c->path ? ": " : "");
 	if (c->gfx_cards >= 0)
 		m->n_gfx_cards = c->gfx_cards;
 	else if (!c->display)

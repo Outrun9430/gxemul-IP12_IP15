@@ -230,6 +230,7 @@ struct machine {
 	char	*boot_string_argument;
 	int	sgi_io_board;	/*  IP15: the IO board's ID (0 = IO3)  */
 	int	n_gfx_cards;
+	bool	sgi_vgx;	/*  IP15: VGX graphics, not the GT  */
 
 	/*  TURBOchannel option ROM image filenames, per slot. NULL
 	    means that the slot's built-in fake ROM is used.  */
