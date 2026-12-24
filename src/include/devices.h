@@ -708,12 +708,16 @@ typedef void (*wd33c93_dma_t)(void *extra, struct cpu *cpu,
 	unsigned char *buf, size_t len, int to_memory);
 struct wd33c93_data *dev_wd33c93_init(struct machine *machine,
 	const char *irq_path, int chip, wd33c93_dma_t dma, void *dma_extra);
+#define	WD_AUX_INT	0x80		/*  an interrupt, in dev_wd33c93_aux_r()  */
 uint8_t dev_wd33c93_aux_r(struct wd33c93_data *d);
 void dev_wd33c93_addr_w(struct wd33c93_data *d, uint8_t idata);
 uint8_t dev_wd33c93_reg_r(struct cpu *cpu, struct wd33c93_data *d);
 void dev_wd33c93_reg_w(struct cpu *cpu, struct wd33c93_data *d,
 	uint8_t idata);
 void dev_wd33c93_reset_line(struct wd33c93_data *d, int asserted);
+#define	WD_REG_STATUS	0x17		/*  for dev_wd33c93_reg_selected()  */
+#define	WD_REG_COMMAND	0x18
+int dev_wd33c93_reg_selected(struct wd33c93_data *d);
 void dev_wd33c93_irq_now(struct wd33c93_data *d);
 void dev_wd33c93_set_id_base(struct wd33c93_data *d, int id_base);
 

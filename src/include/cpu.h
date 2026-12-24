@@ -465,7 +465,8 @@ struct cpu {
 	int		dyntrans_chunk;
 
 	/*  Hardware locks that this CPU's kernel has taken and not yet
-	    freed, on a machine with several CPUs (0 elsewhere): its turn
+	    freed, and SCSI interrupts that it has seen and not yet taken,
+	    on a machine with several CPUs (0 elsewhere): its turn
 	    does not end while it has any, for up to N_LOCKED_EXTRA
 	    instructions more.  */
 	int		locks_held;

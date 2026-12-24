@@ -946,6 +946,17 @@ void dev_wd33c93_reset_line(struct wd33c93_data *d, int asserted)
 
 
 /*
+ *  dev_wd33c93_reg_selected():
+ *
+ *  The register that the host reads or writes next.
+ */
+int dev_wd33c93_reg_selected(struct wd33c93_data *d)
+{
+	return d->addr;
+}
+
+
+/*
  *  dev_wd33c93_irq_now():
  *
  *  Raises an interrupt that waits for the next tick at once, for a host that

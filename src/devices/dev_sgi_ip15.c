@@ -160,6 +160,10 @@
 
 #define	IP15_TICK_SHIFT		14
 
+/*  Instructions that the CPU that uses a SCSI controller runs before its
+    interrupt gets to another CPU (see scsi_hold()):  */
+#define	SCSI_IRQ_LATENCY	500
+
 /*  MP status register  */
 #define	MPSR_ADDR		0x1f000000
 #define	MPSR_IP7BRD		0x0008
@@ -424,7 +428,15 @@ struct ip15_data {
 		uint32_t	offset;		/*  in the channel's pages  */
 		int		buserr;
 		int		irq;
+		struct cpu	*irq_seen;	/*  see scsi_irq_seen()  */
+		int64_t		seen_turn;	/*  its ninstrs then  */
+		int		seen_n;		/*  ... and in that turn  */
+		struct cpu	*user;		/*  see scsi_hold()  */
+		int		held;
+		uint64_t	held_from;	/*  user's instructions  */
 	} scsi[2];
+	int		logged_extended;	/*  once each  */
+	int		logged_held;
 
 	struct le_data	*enet;
 	int		enet_irq;
@@ -1210,6 +1222,20 @@ static struct ip15_board *io_dest(struct ip15_data *d, int level)
 	return &d->board[id < d->nboards? id : 0];
 }
 
+/*  The CPU that a request of the IO board goes to:  */
+static struct ip15_board *io_request_dest(struct ip15_data *d, int i)
+{
+	/*  SCSI 0, SCSI 1, Ethernet:  */
+	static const uint32_t own_mask[3] = {
+	    INTMASK_SCSI0, INTMASK_SCSI1, INTMASK_ENET };
+
+	if (d->io_mask & own_mask[i])
+		return io_dest(d, 8 + i);
+	if (d->io_mask & IO_LEVEL0_MASK)
+		return io_dest(d, 0);
+	return NULL;		/*  not enabled  */
+}
+
 /*
  *  The IO board's interrupts: the SCSI controllers (and the Ethernet) are
  *  its level 0, whose status has a bit for each.  The IO3 also has an
@@ -1221,26 +1247,18 @@ static struct ip15_board *io_dest(struct ip15_data *d, int level)
  */
 static void io_update(struct ip15_data *d)
 {
-	static const uint32_t own_mask[3] = {
-	    INTMASK_SCSI0, INTMASK_SCSI1, INTMASK_ENET };
-	int l0 = d->io_mask & IO_LEVEL0_MASK;
 	int req[3], i, sent = 0;
 
-	req[0] = d->scsi[0].irq | d->prom_irq;
-	req[1] = d->scsi[1].irq;
+	req[0] = (d->scsi[0].irq && !d->scsi[0].held) || d->prom_irq;
+	req[1] = d->scsi[1].irq && !d->scsi[1].held;
 	req[2] = d->enet_irq;
 
 	for (i = 0; i < 3; i++) {
 		struct ip15_board *b;
 		if (!req[i])
 			continue;
-		if (d->io_mask & own_mask[i])
-			b = io_dest(d, 8 + i);
-		else if (l0)
-			b = io_dest(d, 0);
-		else
-			continue;
-		if (sent & (1 << b->nr))
+		b = io_request_dest(d, i);
+		if (b == NULL || sent & (1 << b->nr))
 			continue;
 		sent |= 1 << b->nr;
 
@@ -1254,11 +1272,140 @@ static void io_update(struct ip15_data *d)
 	}
 }
 
+/*
+ *  A CPU has seen a SCSI controller's interrupt, in its auxiliary status or
+ *  in the IO board's status, or the interrupt is gone (cpu is NULL): the CPU
+ *  has read the controller's status, or a Transfer Info command dropped a
+ *  request for the next phase, or the controller was reset, by a command or
+ *  by the mode bytes.  All of these come through ip15_scsi_deassert().  The
+ *  next tick releases the CPU too, see scsi_tick().
+ *
+ *  IRIX's driver polls for the end of some commands (wait_scintr(), used by
+ *  the probe at boot), without a lock and with the interrupt enabled, which
+ *  goes to another CPU.  On the real machine the CPU that polls reads the
+ *  controller's status, which ends the interrupt, a few instructions after it
+ *  has seen it, and the other CPU's handler comes too late to find it.  Here,
+ *  if the turn of the CPU that polls ended in between, the other CPU had a
+ *  whole turn to take the interrupt.  It then found no command that it could
+ *  belong to ("stray interrupt error"), and handle_intr() followed a null
+ *  pointer, with the driver's lock held: IRIX hung.  So the turn doesn't end
+ *  there, as with a lock (see lock_owner(), also for the limits).  Where a
+ *  limit ends it, scsi_hold() helps.
+ */
+static void scsi_irq_seen(struct ip15_scsi *sc, struct cpu *cpu)
+{
+	struct ip15_data *d = sc->d;
+	struct cpu *old = sc->irq_seen;
+
+	if (d->nboards < 2 || old == cpu)
+		return;
+	if (old != NULL) {
+		old->locks_held --;
+
+		/*  Did its turn go on past its normal end in between?  */
+		if (!d->logged_extended && old->ninstrs == sc->seen_turn &&
+		    sc->seen_n < N_SAFE_DYNTRANS_LIMIT &&
+		    old->n_translated_instrs >= N_SAFE_DYNTRANS_LIMIT) {
+			d->logged_extended = 1;
+			debugmsg(d->subsys, "", VERBOSITY_INFO,
+			    "SCSI %i: CPU %i's turn was extended, to take an "
+			    "interrupt that it had seen (logged once)",
+			    sc->nr, old->cpu_id);
+		}
+	}
+	if (cpu != NULL) {
+		cpu->locks_held ++;
+		sc->seen_turn = cpu->ninstrs;
+		sc->seen_n = cpu->n_translated_instrs;
+	}
+	sc->irq_seen = cpu;
+}
+
+/*
+ *  A SCSI controller interrupts.  On the real machine it takes the CPU that
+ *  gets the interrupt hundreds of instructions to come to the driver's
+ *  handler (about 330 in IRIX 3.3.2, until it reads the auxiliary status),
+ *  and a CPU that polls the controller has long taken the interrupt then.
+ *  Here the other CPU could run first: when the polling CPU's turn ended
+ *  before it polled, or, with a lock held for long, at the limit of its extra
+ *  instructions just after it had seen the interrupt.  The handler then saw
+ *  the interrupt too, waited for the driver's lock, and got it when the
+ *  command was over: "illegal disconnection interrupt" (seen with turns of
+ *  1023 instructions), or a stray one.
+ *
+ *  So the interrupt is held back from the other CPU, which doesn't see it in
+ *  the controller or the IO board either, until the controller's user has run
+ *  SCSI_IRQ_LATENCY instructions more, or is idle (it doesn't poll then).
+ *  The user is the CPU that wrote the last command, or that has seen the
+ *  interrupt since.  This is looked at at each tick, so it takes until the
+ *  next one, or the one after that.
+ */
+static void scsi_hold(struct ip15_scsi *sc)
+{
+	struct ip15_data *d = sc->d;
+	struct ip15_board *b = io_request_dest(d, sc->nr);
+
+	sc->held = 0;
+	if (d->nboards < 2 || sc->user == NULL || !sc->user->running ||
+	    sc->user->wants_to_idle || (b != NULL && b->cpu == sc->user))
+		return;
+	sc->held = 1;
+	sc->held_from = pit_instrs(sc->user);
+}
+
+/*
+ *  At each tick: are there interrupts to send now?  And a CPU that has seen
+ *  an interrupt and doesn't take it gets no more extra instructions: the PROM
+ *  looks at the IO board's status with an interrupt pending, and its MP cache
+ *  test fails if the first CPU then runs more than the others for long.
+ */
+static void scsi_tick(struct ip15_data *d)
+{
+	int i, send = 0;
+
+	for (i = 0; i < 2; i++) {
+		struct ip15_scsi *sc = &d->scsi[i];
+
+		/*  The turn in which it was seen is over:  */
+		scsi_irq_seen(sc, NULL);
+
+		if (sc->held && (!sc->user->running ||
+		    sc->user->wants_to_idle || pit_instrs(sc->user) -
+		    sc->held_from >= SCSI_IRQ_LATENCY)) {
+			sc->held = 0;
+			send = 1;
+		}
+	}
+	if (send)
+		io_update(d);
+}
+
+/*
+ *  Does this CPU, which looks at a SCSI controller or the IO board's status,
+ *  see the controller's interrupt?
+ */
+static int scsi_irq_visible(struct ip15_scsi *sc, struct cpu *cpu)
+{
+	if (!sc->irq)
+		return 0;
+	if (sc->held && sc->user != cpu) {
+		struct ip15_board *b = io_request_dest(sc->d, sc->nr);
+		if (b != NULL && b->cpu == cpu)
+			return 0;
+		/*  The program that polls has moved to another CPU:  */
+		sc->user = cpu;
+		scsi_hold(sc);
+	}
+	scsi_irq_seen(sc, cpu);
+	return 1;
+}
+
 static void ip15_scsi_assert(struct interrupt *interrupt)
 {
 	struct ip15_scsi *sc = (struct ip15_scsi *) interrupt->extra;
 	if (!sc->irq) {
 		sc->irq = 1;
+		scsi_hold(sc);
 		io_update(sc->d);
 	}
 }
@@ -1266,7 +1413,17 @@ static void ip15_scsi_assert(struct interrupt *interrupt)
 static void ip15_scsi_deassert(struct interrupt *interrupt)
 {
 	struct ip15_scsi *sc = (struct ip15_scsi *) interrupt->extra;
+	struct ip15_data *d = sc->d;
+
+	if (sc->held && !d->logged_held && sc->irq_seen == sc->user) {
+		d->logged_held = 1;
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "SCSI %i: CPU %i took "
+		    "an interrupt before it was sent to another CPU (logged "
+		    "once)", sc->nr, sc->user->cpu_id);
+	}
 	sc->irq = 0;
+	sc->held = 0;
+	scsi_irq_seen(sc, NULL);
 }
 
 static void ip15_enet_assert(struct interrupt *interrupt)
@@ -1379,7 +1536,7 @@ static void ip15_enet_mem(void *extra, uint32_t addr, unsigned char *buf,
  *  (Turns of 4000 or 2500 instructions still lost events.  Turns of 960
  *  didn't, but the CPU that has the SCSI interrupt then takes the interrupts
  *  of commands that another CPU polls for, as a disk here answers at once,
- *  and IRIX didn't boot with 4 CPUs.)
+ *  and IRIX didn't boot with 4 CPUs.  That was before scsi_hold().)
  */
 static void lock_owner(struct ip15_data *d, uint32_t i, struct cpu *cpu)
 {
@@ -1477,11 +1634,14 @@ static void mode_write(struct cpu *cpu, struct ip15_data *d,
 		dev_le_reg_access(cpu, d->enet, 0, MEM_WRITE, 0x0004);
 	}
 	if (changed & SCSI0_RESET) {
+		d->scsi[0].user = cpu;
 		d->prom_irq = 0;
 		scsi_reset(&d->scsi[0], (r->value & SCSI0_RESET) != 0);
 	}
-	if (changed & SCSI1_RESET && !is_io2(d))
+	if (changed & SCSI1_RESET && !is_io2(d)) {
+		d->scsi[1].user = cpu;
 		scsi_reset(&d->scsi[1], (r->value & SCSI1_RESET) != 0);
+	}
 }
 
 /*
@@ -1517,7 +1677,7 @@ static int io2_read(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 		r = ip15_store(d, addr, 1);
 		*valuep = ((r == NULL? 0 : r->value) & ~(SCSI0REQ_MASK |
 		    ENETREQ_MASK)) | INTSTAT_OK | ENETERR_MASK |
-		    (d->scsi[0].irq? 0 : SCSI0REQ_MASK) |
+		    (scsi_irq_visible(&d->scsi[0], cpu)? 0 : SCSI0REQ_MASK) |
 		    (d->enet_irq? 0 : ENETREQ_MASK);
 		return 1;
 	}
@@ -1659,8 +1819,10 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 		v = ea[5 - k] << 8;
 		if (k == 0)
 			v |= EBE_ENETPROM | (d->enet_irq? EI_ENETPROM : 0) |
-			    (d->scsi[0].irq? SC0I_ENETPROM : 0) |
-			    (d->scsi[1].irq? SC1I_ENETPROM : 0);
+			    (scsi_irq_visible(&d->scsi[0], cpu)?
+			    SC0I_ENETPROM : 0) |
+			    (scsi_irq_visible(&d->scsi[1], cpu)?
+			    SC1I_ENETPROM : 0);
 		return v;
 	}
 
@@ -1671,10 +1833,22 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 		    MEM_READ, 0);
 	case SCSI0A_ADDR:
 	case SCSI1A_ADDR:
-		return dev_wd33c93_aux_r(d->scsi[addr == SCSI1A_ADDR].wd);
+	    {
+		struct ip15_scsi *sc = &d->scsi[addr == SCSI1A_ADDR];
+		uint32_t v = dev_wd33c93_aux_r(sc->wd);
+		return scsi_irq_visible(sc, cpu)? v : v & ~WD_AUX_INT;
+	    }
 	case SCSI0D_ADDR:
 	case SCSI1D_ADDR:
-		return dev_wd33c93_reg_r(cpu, d->scsi[addr == SCSI1D_ADDR].wd);
+	    {
+		struct ip15_scsi *sc = &d->scsi[addr == SCSI1D_ADDR];
+		int reg = dev_wd33c93_reg_selected(sc->wd);
+		uint32_t v = dev_wd33c93_reg_r(cpu, sc->wd);
+		/*  Another cause may follow the one that this took:  */
+		if (reg == WD_REG_STATUS && sc->held && sc->user == cpu)
+			scsi_hold(sc);
+		return v;
+	    }
 	case SCSI0CNTR_ADDR:
 	case SCSI1CNTR_ADDR:
 	    {
@@ -1701,8 +1875,9 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 		uint32_t v = r == NULL? 0 : r->value;
 		v &= ~(SCSI0REQ_MASK | SCSI1REQ_MASK | ENETREQ_MASK);
 		v |= INTSTAT_OK;
-		return v | (d->scsi[0].irq? SCSI0REQ_MASK : 0) |
-		    (d->scsi[1].irq? SCSI1REQ_MASK : 0) |
+		return v |
+		    (scsi_irq_visible(&d->scsi[0], cpu)? SCSI0REQ_MASK : 0) |
+		    (scsi_irq_visible(&d->scsi[1], cpu)? SCSI1REQ_MASK : 0) |
 		    (d->enet_irq? ENETREQ_MASK : 0);
 	    }
 	}
@@ -1824,9 +1999,12 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 		return;
 	case SCSI0D_ADDR:
 	case SCSI1D_ADDR:
-		if (mask & 0xff)
-			dev_wd33c93_reg_w(cpu,
-			    d->scsi[addr == SCSI1D_ADDR].wd, word);
+		if (mask & 0xff) {
+			struct ip15_scsi *sc = &d->scsi[addr == SCSI1D_ADDR];
+			if (dev_wd33c93_reg_selected(sc->wd) == WD_REG_COMMAND)
+				sc->user = cpu;
+			dev_wd33c93_reg_w(cpu, sc->wd, word);
+		}
 		return;
 	case SCSI0CNTR_ADDR:
 	case SCSI1CNTR_ADDR: {
@@ -2076,6 +2254,7 @@ DEVICE_TICK(sgi_ip15)
 
 	for (i = 0; i < d->nboards; i++)
 		ip15_board_tick(&d->board[i]);
+	scsi_tick(d);
 
 	if (d->gm != NULL)
 		dev_sgi_gm_tick(d->gm);

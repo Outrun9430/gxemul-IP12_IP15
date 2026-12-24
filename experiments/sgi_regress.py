@@ -563,6 +563,31 @@ def hinv_checks(tag, P, out, cpus):
 	    m.group(0) if m else "no memory line")
 
 
+#  The emulator logs once per run when it met a rare case of the IP15's SCSI
+#  interrupts (see scsi_hold() in dev_sgi_ip15.c).  These are shown, but are
+#  not checks: which run meets them is chance.
+
+def notes_start(emu, P):
+	emu.debuglog = None
+	if P["model"] == "ip15":
+		emu.debuglog = emu.logname.replace("gxemul.log", "debug.log")
+		emu.req({"cmd": "raw", "line": "verbosity sgi_ip15 info"})
+		emu.req({"cmd": "raw", "line": "log file " +
+		    emu.debuglog.replace("\\", "/")})
+
+
+def notes(emu):
+	if not getattr(emu, "debuglog", None) or \
+	    not os.path.exists(emu.debuglog):
+		return
+	with open(emu.debuglog, errors="replace") as f:
+		for l in f:
+			if "(logged once)" in l:
+				line = "NOTE  " + l.strip()
+				print(line, flush=True)
+				log(line)
+
+
 def run_serial(a, cpus, port, fwd):
 	P = a.profile
 	tag = "%s cpus=%d" % (P["model"], cpus)
@@ -574,6 +599,7 @@ def run_serial(a, cpus, port, fwd):
 	t0 = time.time()
 	emu = Emu(a.gxemul, cfg, rundir, port, a.dllpath, P["console"])
 	try:
+		notes_start(emu, P)
 		if not check("%s boot to login" % tag,
 		    boot_serial(emu, a.boot_timeout),
 		    "%d s" % (time.time() - t0)):
@@ -627,6 +653,7 @@ def run_serial(a, cpus, port, fwd):
 		check("%s run" % tag, False, str(ex))
 	finally:
 		emu.stop()
+		notes(emu)
 
 
 def run_display(a, cpus, port, fwd):
@@ -643,6 +670,7 @@ def run_display(a, cpus, port, fwd):
 	png = os.path.join(a.scratch, "%s-screen.png" % P["model"])
 	emu = Emu(a.gxemul, cfg, rundir, port, a.dllpath)
 	try:
+		notes_start(emu, P)
 		kb = emu.console_id("SGI keyboard")
 		t0, text, found, answered = time.time(), "", False, False
 		while time.time() - t0 < a.boot_timeout:
@@ -695,6 +723,7 @@ def run_display(a, cpus, port, fwd):
 		check("%s run" % tag, False, str(ex))
 	finally:
 		emu.stop()
+		notes(emu)
 
 
 # ---------------------------------------------------------------------------
