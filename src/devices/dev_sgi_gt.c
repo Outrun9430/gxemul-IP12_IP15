@@ -159,6 +159,7 @@ struct gt_cx {
 	int		gouraud;	/*  shademodel(GOURAUD): token 0x50 -2;
 					    for meshes only, see gt_fill()  */
 	int		cimode;		/*  the colour was last set as an index  */
+	double		(*cv)[2][5];	/*  sgi_gt's, while a polygon needs it  */
 	int		sh_on;		/*  the primitive's colour varies:  */
 	float		sa[4], sb[4], sc[4];	/*  colour = sa x + sb y + sc,  */
 	float		smin[4], smax[4];	/*  kept to its vertices' range  */
@@ -239,6 +240,9 @@ enum { GT_READA, GT_READB, GT_READZ, GT_READAUX };
 #define	GT_CURSOR	64
 
 struct sgi_gt {
+	double		cv[GT_XSIZE][2][5];	/*  gt_columns(): for a column,
+					    r, g, b, index or alpha, and z at
+					    y = 0, and their slopes in y  */
 	int		warned_1c;	/*  see token 0x1c  */
 	struct vfb_data	*fb;
 	/*  The colour planes: two banks, A and B.  Register 0xa's bits 0
@@ -555,7 +559,8 @@ static inline void gt_zput(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
     leave the program's ramp, or wrap at 4096.  (Also for a NaN.)  */
 static int gt_shade(struct gt_cx *c, int i, int x, int y)
 {
-	float v = c->sa[i] * x + c->sb[i] * y + c->sc[i];
+	float v = c->cv != NULL? c->cv[x][0][i] + c->cv[x][1][i] * y :
+	    c->sa[i] * x + c->sb[i] * y + c->sc[i];
 
 	v = !(v > c->smin[i])? c->smin[i] : v > c->smax[i]? c->smax[i] : v;
 	return (int) (v + 0.5);
@@ -570,7 +575,8 @@ static int gt_zpass(struct sgi_gt *g, struct gt_cx *c, int x, int y, int fy)
 
 	if (!(c->zsrc_depth || (c->reg_7 & 0x20000)) || !c->zon)
 		return 1;
-	zd = c->za * x + c->zb * y + c->zc;
+	zd = c->cv != NULL? c->cv[x][0][4] + c->cv[x][1][4] * y :
+	    c->za * x + c->zb * y + c->zc;
 	if (zd < c->zmin) zd = c->zmin;
 	if (zd > c->zmax) zd = c->zmax;
 	z = !(zd > 0.0)? 0 : zd >= GT_ZMAX? GT_ZMAX : (uint32_t) zd;
@@ -1041,8 +1047,9 @@ static void gt_linez(struct gt_cx *c, float ax, float ay, float az,
 	float bx, float by, float bz);
 
 /*
- *  Where row y crosses the edge from a to b (corners i and j, pixel
- *  centres): *x gets the first pixel right of it.  0 if it does not.
+ *  Where row y crosses the edge from corner i to corner j (pixel centres):
+ *  *x gets the first pixel right of it.  Or with col, where column y
+ *  crosses it, and the first pixel above.  0 if it does not.
  *
  *  A pixel whose centre is exactly on an edge belongs to the polygon that
  *  has the point just above and right of the centre, as far above as right:
@@ -1050,24 +1057,118 @@ static void gt_linez(struct gt_cx *c, float ax, float ay, float az,
  *  right, any other one to the polygon above it.  (On a slope of exactly 1:
  *  above, inferred.)
  */
-static int gt_cross(struct gt_cx *c, int i, int j, int y, int *x)
+static int gt_cross(struct gt_cx *c, int i, int j, int y, int *x, int col)
 {
+	const float *px = col? c->py : c->px, *py = col? c->px : c->py;
 	int64_t x0, y0, dx, dy, num, q;
 
-	if (c->py[i] > c->py[j]) {
+	if (py[i] > py[j]) {
 		int t = i; i = j; j = t;
 	}
-	if (y < c->py[i] || y >= c->py[j])
+	if (y < py[i] || y >= py[j])
 		return 0;
-	x0 = c->px[i]; y0 = c->py[i];
-	dx = (int64_t) c->px[j] - x0; dy = (int64_t) c->py[j] - y0;
+	x0 = px[i]; y0 = py[i];
+	dx = (int64_t) px[j] - x0; dy = (int64_t) py[j] - y0;
 	num = (y - y0) * dx;
 	q = num / dy;
 	if (num % dy != 0)
 		q += num > 0;		/*  (rounded up)  */
 	else
-		q += dx >= dy;
+		q += col? dx > dy : dx >= dy;
 	*x = x0 + q;
+	return 1;
+}
+
+/*
+ *  The colours and z of a polygon with four corners or more that don't lie
+ *  in one plane (lit ones, and those whose corners moved to pixel centres).
+ *  The guide (1990, 4.3) interpolates along the edges first, then inside.
+ *  Akeley and Jermoluk of SGI describe the GT ("High-Performance Polygon
+ *  Rendering", SIGGRAPH 1988, 3.3): the polygon processor sorts the corners
+ *  from left to right and makes trapezoids, the edge processor goes along
+ *  their top and bottom edges, and the span processors fill the vertical
+ *  spans between.  So: along the top and the bottom edge to a column, then
+ *  between them.  Neighbours agree along an edge that they share.  (There
+ *  the edges' y has 1/8 pixel; here all is exact.)
+ *
+ *  Fills in cv for the columns of the polygon on the screen, if draw is 0,
+ *  and returns 0 if a column has more than two edges (a concave polygon).
+ *  With draw it draws such a polygon, column by column.
+ *
+ *  The cost is the columns times the corners, for most 3D polygons with four
+ *  corners or more.  Measured: about 1000 cycles each in flip, 7 to 9% of
+ *  the time in gt_fill(), and 3% in flight.
+ */
+static int gt_columns(struct sgi_gt *g, struct gt_cx *c, int draw)
+{
+	struct { double y, v[5]; int first; } e[GT_MAXPOLY], t;
+	int n = c->npoly, i, j, k, m, x, y, x0, x1;
+
+	x0 = x1 = c->px[0];
+	for (i = 1; i < n; i++) {
+		if (c->px[i] < x0) x0 = c->px[i];
+		if (c->px[i] > x1) x1 = c->px[i];
+	}
+	if (x0 < c->mx0) x0 = c->mx0;
+	if (x1 > c->mx1 + 1) x1 = c->mx1 + 1;
+	for (x = x0; x < x1; x++) {
+		for (k = i = 0; i < n; i++) {
+			double f, za, zb;
+			j = i + 1 < n? i + 1 : 0;
+			if (!gt_cross(c, i, j, x, &e[k].first, 1))
+				continue;
+			f = (x - c->px[i]) / ((double) c->px[j] - c->px[i]);
+			e[k].y = c->py[i] + f * ((double) c->py[j] - c->py[i]);
+			for (m = 0; m < 4; m++)
+				e[k].v[m] = c->pcol[i][m] + f *
+				    ((double) c->pcol[j][m] - c->pcol[i][m]);
+			za = c->vz[0] * (double) c->pz[i] + c->vz[1];
+			zb = c->vz[0] * (double) c->pz[j] + c->vz[1];
+			e[k++].v[4] = za + f * (zb - za);
+		}
+		if (k > 2 && !draw)
+			return 0;
+		/*  sort  */
+		for (i = 1; i < k; i++)
+			for (j = i; j > 0 && (e[j - 1].first > e[j].first ||
+			    (e[j - 1].first == e[j].first &&
+			    e[j - 1].y > e[j].y)); j--) {
+				t = e[j]; e[j] = e[j - 1]; e[j - 1] = t;
+			}
+		for (i = 0; i + 1 < k; i += 2) {
+			double dy = e[i + 1].y - e[i].y;
+			for (m = 0; m < 5; m++) {
+				double s = dy > 0.0? (e[i + 1].v[m] -
+				    e[i].v[m]) / dy : 0.0;
+				g->cv[x][0][m] = e[i].v[m] - s * e[i].y;
+				g->cv[x][1][m] = s;
+			}
+			if (!draw)
+				continue;
+			y = e[i].first < c->my0? c->my0 : e[i].first;
+			for (; y < e[i + 1].first && y <= c->my1; y++)
+				gt_span(g, c, x, x, y);
+		}
+	}
+	return 1;
+}
+
+/*  Do the corners' z and (if shaded) colours lie in the planes that
+    gt_polyz() and gt_planefit() found?  */
+static int gt_planar(struct gt_cx *c)
+{
+	int i, k;
+
+	for (i = 0; i < c->npoly && c->npoly > 3; i++) {
+		double x = c->px[i], y = c->py[i];
+		if (fabs(c->za * x + c->zb * y + c->zc - (c->vz[0] *
+		    (double) c->pz[i] + c->vz[1])) > 0.5)
+			return 0;
+		for (k = 0; k < 4 && c->sh_on; k++)
+			if (fabs(c->sa[k] * x + c->sb[k] * y + c->sc[k] -
+			    c->pcol[i][k]) > 1.0 / 64)
+				return 0;
+	}
 	return 1;
 }
 
@@ -1097,6 +1198,7 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
 {
 	float area2 = 0;
 	int n = c->npoly, i, j, y, k, y0, y1, xs[GT_MAXPOLY], area = 1;
+	int planar, bycol = 0;
 
 	if (n < 3)
 		return;
@@ -1140,13 +1242,22 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
 		for (i = 0; i < 4; i++)
 			if (!gt_planefit(c, &c->pcol[0][i], 4, &c->sa[i],
 			    &c->sb[i], &c->sc[i]))
-				c->sh_on = area = 0;
+				area = 0;
 	}
 	if (c->sh_on)
 		gt_colrange(c, (const float (*)[4]) c->pcol, n);
 	else if (c->cue)
 		gt_flatcue(c, c->hz[c->nh - 1], c->hw[c->nh - 1],
 		    c->hcol[c->nh - 1]);
+
+	/*  (No area: maybe it crosses itself, and its parts cancel out.)  */
+	planar = area && gt_planar(c);
+	if (!planar) {
+		bycol = !gt_columns(g, c, 0);
+		c->cv = g->cv;
+		if (bycol)
+			gt_columns(g, c, 1);
+	}
 
 	y0 = y1 = c->py[0];
 	for (i = 1; i < n; i++) {
@@ -1156,9 +1267,10 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
 	if (y0 < c->my0) y0 = c->my0;
 	if (y1 > c->my1 + 1) y1 = c->my1 + 1;
 
-	for (y = y0; y < y1; y++) {
+	for (y = y0; y < y1 && !bycol; y++) {
 		for (k = i = 0; i < n; i++)
-			if (gt_cross(c, i, i + 1 < n? i + 1 : 0, y, &xs[k]))
+			if (gt_cross(c, i, i + 1 < n? i + 1 : 0, y, &xs[k],
+			    0))
 				k ++;
 		/*  sort  */
 		for (i = 1; i < k; i++)
@@ -1169,13 +1281,16 @@ static void gt_fill(struct sgi_gt *g, struct gt_cx *c, int outline)
 			gt_span(g, c, xs[i], xs[i + 1] - 1, y);
 	}
 
+	c->cv = NULL;
+
 	if (outline) {
 		uint32_t ls = c->ls;
 		c->ls = 0xffff;
 		for (i = 0, j = n - 1; i < n; j = i++) {
-			/*  (A rectangle one pixel wide, for instance, has no
-			    area: its edges have their own colours and z.)  */
-			if (!area) {
+			/*  Each edge's own colours and z, if they are not in
+			    one plane.  (Nor has a rectangle one pixel wide,
+			    for instance, which has no area.)  */
+			if (!area || !planar) {
 				gt_shade_line(c, c->px[j], c->py[j], c->pcol[j],
 				    c->px[i], c->py[i], c->pcol[i]);
 				gt_linez(c, c->px[j], c->py[j], c->pz[j],
@@ -1651,6 +1766,28 @@ static void gt_vertex_t(struct sgi_gt *g, struct gt_cx *c, float tx, float ty,
 
 static void gt_light(struct gt_cx *c, const float *eye);
 
+/*  The colour of a vertex at tx, ty, tz, tw (clip coordinates): the current
+    one, or a lit one.  (With lmcolor() not LMC_COLOR it does not matter
+    whether a normal or a colour came last, unless that was a colour
+    index.)  */
+static void gt_vertex_color(struct gt_cx *c, float tx, float ty, float tz,
+	float tw)
+{
+	float t[4] = { tx, ty, tz, tw }, e[4];
+	int i, j;
+
+	if (!c->lcolor && !(c->lit && c->lmc && !c->cimode)) {
+		gt_unlit(c);
+		return;
+	}
+	for (i = 0; i < 4; i++)
+		for (e[i] = 0.0, j = 0; j < 4; j++)
+			e[i] += t[j] * c->pinv[j][i];
+	for (i = 0; i < 3 && e[3] != 0.0; i++)
+		e[i] /= e[3];
+	gt_light(c, e);
+}
+
 static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	float z, float w)
 {
@@ -1664,19 +1801,9 @@ static void gt_vertex(struct sgi_gt *g, struct gt_cx *c, float x, float y,
 	ty = x * c->m[0][1] + y * c->m[1][1] + z * c->m[2][1] + w * c->m[3][1];
 	tz = x * c->m[0][2] + y * c->m[1][2] + z * c->m[2][2] + w * c->m[3][2];
 	tw = x * c->m[0][3] + y * c->m[1][3] + z * c->m[2][3] + w * c->m[3][3];
-	/*  (With lmcolor() not LMC_COLOR it does not matter whether a normal
-	    or a colour came last, unless that was a colour index.)  */
-	if ((c->lcolor || (c->lit && c->lmc && !c->cimode)) &&
-	    c->mode != V_CMOV) {
-		float t[4] = { tx, ty, tz, tw }, e[4];
-		int i, j;
-		for (i = 0; i < 4; i++)
-			for (e[i] = 0.0, j = 0; j < 4; j++)
-				e[i] += t[j] * c->pinv[j][i];
-		for (i = 0; i < 3 && e[3] != 0.0; i++)
-			e[i] /= e[3];
-		gt_light(c, e);
-	} else
+	if (c->mode != V_CMOV)
+		gt_vertex_color(c, tx, ty, tz, tw);
+	else
 		gt_unlit(c);
 	gt_vertex_t(g, c, tx, ty, tz, tw);
 }
@@ -2242,6 +2369,11 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (n >= 2)
 			gt_vertex(g, c, NUM(0), NUM(1), n > 2? NUM(2) : 0.0,
 			    n > 3? NUM(3) : 1.0);
+		else if (op == 0x14 && fmt == 0xc && n == 1)
+			/*  No coordinates (the one word is what was written
+			    to send the token): a curve's first point, which
+			    is where its matrix puts 0, 0, 0 (see 0x13).  */
+			gt_vertex(g, c, 0.0, 0.0, 0.0, 1.0);
 		break;
 	case 0x17:		/*  a relative vertex: rmv2, rdr2 and the like  */
 		if (n == 2)
@@ -2272,24 +2404,29 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		    control points and by the basis and the forward
 		    difference matrix of curveprecision(), whose rows are
 		    the third, second and first differences and the point.
-		    The point is the w row: draw it, step it, n times.  */
+		    The point is the w row: step it and draw to it, n times
+		    (the guide's vol. II, 14.2).  crv() and the like send the
+		    first point (0x14); curveit() doesn't, the program's
+		    move(0, 0, 0) before it does, so the line starts at the
+		    last vertex.  Each point is lit like any other vertex, by
+		    the current normal: "any GL primitive that uses the
+		    current color can also be lighted" (vol. I, 9.2).  */
 		if (n == 1 && (int32_t) w[0] > 0 && (int32_t) w[0] <= 4096 &&
 		    (c->mode == V_LINE || c->mode == V_MOVE ||
 		    c->mode == V_DRAW)) {
 			float d[4][4];
 			memcpy(d, c->m, sizeof(d));
-			gt_unlit(c);
-			k = (int32_t) w[0];
-			for (i = 0; ; i++) {
-				gt_vertex_t(g, c, d[3][0], d[3][1], d[3][2],
-				    d[3][3]);
-				if (i == k)
-					break;
+			c->line_first = 0;
+			for (k = (int32_t) w[0]; k > 0; k--) {
 				for (j = 0; j < 4; j++) {
 					d[3][j] += d[2][j];
 					d[2][j] += d[1][j];
 					d[1][j] += d[0][j];
 				}
+				gt_vertex_color(c, d[3][0], d[3][1], d[3][2],
+				    d[3][3]);
+				gt_vertex_t(g, c, d[3][0], d[3][1], d[3][2],
+				    d[3][3]);
 			}
 		}
 		break;
