@@ -58,7 +58,8 @@
  *
  *	o)  Registers at 0x17000000: a word written there resets the GM (0)
  *	    or lets it run (1); 0x17000008 has the board's type in bits
- *	    5-7 (lboot: 0xa0 is a GT, 0x00 a VGX).
+ *	    5-7 (lboot: 0xa0 is a GT, 0x00 a VGX), and so has a read of
+ *	    0x17000000.
  *
  *  The commands, as the PROM and sash use them:
  *
@@ -2197,10 +2198,11 @@ uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
 	}
 
 	switch (offset) {
+	case GM_REG_RESET:
+		/*  Write-only (<sys/gmregs.h>): a read gives the type, too.
+		    IRIX 5.3's lboot looks for it here, IRIX 3.3.2's at +8.  */
 	case GM_REG_TYPE:
 		return GM_TYPE_GT;
-	case GM_REG_RESET:
-		return d->running;
 	}
 
 	debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
