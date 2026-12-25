@@ -272,6 +272,7 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 #endif
 
 	cpu->n_translated_instrs = 0;
+	cpu->lock_freed_at = -1;
 
 	/*
 	 *  The CPUs run in turn.  When one of them waits in its kernel's idle
@@ -423,7 +424,10 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 				/*  Not in the middle of something that the
 				    other CPUs should see done as a whole
 				    (if this is the end of a full turn):  */
-				if (cpu->locks_held > 0 &&
+				if ((cpu->locks_held > 0 ||
+				    (cpu->lock_freed_at >= 0 &&
+				    cpu->n_translated_instrs -
+				    cpu->lock_freed_at <= N_LOCK_GAP)) &&
 				    cpu->dyntrans_chunk ==
 				    N_SAFE_DYNTRANS_LIMIT &&
 				    cpu->n_translated_instrs <

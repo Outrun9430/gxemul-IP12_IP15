@@ -333,6 +333,7 @@ struct cpu_family {
 #define	N_DYNTRANS_SHORT_TURN		240	/*  see idle_turns  */
 #define	N_IDLE_TURNS			64	/*  see idle_turns  */
 #define	N_IDLE_INSTRS			4000	/*  see idle_instrs  */
+#define	N_LOCK_GAP			200	/*  see lock_freed()  */
 
 #define	MAX_DYNTRANS_READAHEAD		128
 
@@ -490,6 +491,13 @@ struct cpu {
 	    does not end while it has any, for up to N_LOCKED_EXTRA
 	    instructions more.  */
 	int		locks_held;
+
+	/*  n_translated_instrs when this CPU's kernel last freed one of
+	    those locks in this turn, or -1: nor does a full turn end within
+	    N_LOCK_GAP instructions after that.  (The count moves once per
+	    block of 120 instructions, so the turn goes on for 121 to 240
+	    instructions after the free.)  */
+	int		lock_freed_at;
 
 	/*  Stopped at a breakpoint: run that instruction (once) before
 	    looking for breakpoints again.  Each CPU has its own, so that

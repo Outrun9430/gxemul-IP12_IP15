@@ -213,6 +213,10 @@
 #define	IP15_MAX_CPUS		8
 #define	MPSR_IDMASK		0x0007
 
+/*  Who gets a free lock next (see lock_next()):  */
+#define	LOCK_GAP		500
+#define	LOCK_GIVEUP		20000
+
 /*  IO3 board  */
 #define	IO_ID_ADDR		0x17fffff0
 #define	IO2_REV1_ID		1
@@ -419,6 +423,16 @@ struct ip15_data {
 	uint8_t		switches;
 	uint8_t		*locks;		/*  a bit for each word  */
 	struct cpu	**lock_cpu;	/*  who has it (with several CPUs)  */
+	struct lock_freer {		/*  see lock_next()  */
+		int		nr;	/*  1 + CPU that freed it...  */
+		uint64_t	until;	/*  ...until it ran to here  */
+	}		*lock_freer;
+	struct {
+		uint32_t	i;	/*  1 + the lock it waits for...  */
+		uint64_t	since;	/*  ...since then...  */
+		uint64_t	until;	/*  ...until it ran to here  */
+	}		lock_wait[IP15_MAX_CPUS];
+	uint64_t	lock_waits;
 
 	struct ip15_scsi {
 		struct ip15_data *d;
@@ -1553,6 +1567,147 @@ static void lock_owner(struct ip15_data *d, uint32_t i, struct cpu *cpu)
 }
 
 
+/*
+ *  Which CPU gets lock i next, if it is free, with several CPUs.
+ *
+ *  On the real machine the CPUs run at the same time.  A CPU that waits for a
+ *  lock reads it again every few instructions, and gets it within
+ *  microseconds after it is freed.  The CPU that frees it goes on, and can
+ *  take it again a few instructions later, before a CPU that doesn't wait for
+ *  it yet.  Here the CPUs run in turn, thousands of instructions each: a CPU
+ *  waits for a lock while it doesn't run, and another CPU can take and free
+ *  it many times in its turn, or take it in the few instructions after the
+ *  CPU that freed it ended its turn.  So:
+ *
+ *  -  A CPU that finds the lock taken gets it next.  It gets it when it reads
+ *     it again after it is freed; no other CPU does before that, unless the
+ *     CPU stopped trying (it didn't read it in LOCK_GIVEUP of its
+ *     instructions).  A CPU that reads a lock only once, and goes on, holds
+ *     the other CPUs off it for that long: a stall, which the real machine
+ *     doesn't have, but no more.
+ *
+ *  -  When the kernel on a CPU frees a lock that no CPU waits for, that CPU
+ *     gets it next, for its next LOCK_GAP instructions.
+ *
+ *  IRIX 3.3.2 counts on both.  When a process sleeps in sginap() and its
+ *  timeout comes, the clock interrupt takes the timeout off the list and
+ *  calls setrun(), which waits for the process's lock.  When the process got
+ *  a signal meanwhile, another CPU woke it, and it ran, taking and freeing its
+ *  lock several times, and went to sleep on mem_lock (pagealloc()).  The
+ *  CPU in setrun() then got the lock, saw the process asleep, and took it off
+ *  mem_lock's queue (unsema()), and it went on as if it had mem_lock, beside
+ *  the process that had it.  Two CPUs then changed the free page lists at
+ *  once, and pagedequeue() or pagealloc() panicked ("KERNEL FAULT" at
+ *  pagedequeue+0xbc, or "pagedequeue: pf_use").  The same happens when
+ *  psignal() sees the process asleep and frees its lock, and the CPU ends its
+ *  turn before setrun() takes it again.  On the real machine setrun() gets
+ *  the lock while the process wakes, and finds it running.
+ */
+static uint64_t lock_now(struct ip15_data *d, int nr)
+{
+	return pit_instrs(d->board[nr].cpu);
+}
+
+/*  Does CPU nr wait for lock i, since when?  */
+static int lock_waits(struct ip15_data *d, int nr, uint32_t i,
+	uint64_t *since)
+{
+	if (d->lock_wait[nr].i != i + 1)
+		return 0;
+	if (!d->board[nr].cpu->running ||
+	    lock_now(d, nr) >= d->lock_wait[nr].until) {
+		d->lock_wait[nr].i = 0;
+		return 0;
+	}
+	*since = d->lock_wait[nr].since;
+	return 1;
+}
+
+/*  Does another CPU than nr wait for lock i, since before this CPU?  */
+static int lock_waited(struct ip15_data *d, int nr, uint32_t i)
+{
+	uint64_t mine = (uint64_t) -1, since;
+	int other;
+
+	lock_waits(d, nr, i, &mine);
+	for (other = 0; other < d->nboards; other++)
+		if (other != nr && lock_waits(d, other, i, &since) &&
+		    since < mine)
+			return 1;
+	return 0;
+}
+
+/*  Can this CPU take lock i, if it is free?  (Taken: is it taken?)  */
+static int lock_next(struct ip15_data *d, struct cpu *cpu, uint32_t i,
+	int taken)
+{
+	struct lock_freer *f;
+	int nr = cpu->cpu_id, ok;
+	uint64_t since;
+
+	if (d->nboards < 2 || nr < 0 || nr >= d->nboards ||
+	    d->board[nr].cpu != cpu)
+		return 1;
+
+	f = &d->lock_freer[i];
+	if (f->nr != 0 && (!d->board[f->nr - 1].cpu->running ||
+	    lock_now(d, f->nr - 1) >= f->until))
+		f->nr = 0;
+	if (f->nr != 0)
+		ok = f->nr == nr + 1;
+	else
+		ok = !lock_waited(d, nr, i);
+
+	if (ok && !taken) {
+		f->nr = 0;
+		d->lock_wait[nr].i = 0;
+		return 1;
+	}
+
+	/*  This CPU waits for the lock.  */
+	if (!lock_waits(d, nr, i, &since)) {
+		d->lock_wait[nr].i = i + 1;
+		d->lock_wait[nr].since = d->lock_waits ++;
+	}
+	d->lock_wait[nr].until = lock_now(d, nr) + LOCK_GIVEUP;
+
+	/*
+	 *  The CPU that has the lock, or gets it next, doesn't run while this
+	 *  one does: rather than spin for the rest of its turn, this one ends
+	 *  it (within one block of translated instructions), unless it has a
+	 *  lock itself.  (Not the first CPU: the ticks count its turns, and
+	 *  the timer would fall behind the host's time.)
+	 */
+	if (cpu->locks_held == 0 && cpu != cpu->machine->cpus[0] &&
+	    (!taken || (d->lock_cpu[i] != NULL && d->lock_cpu[i] != cpu)))
+		cpu->dyntrans_chunk = cpu->n_translated_instrs + 1;
+	return 0;
+}
+
+/*
+ *  The kernel on this CPU has freed lock i.  Its turn doesn't end in the
+ *  next 121 to 240 instructions either (N_LOCK_GAP; see cpu_dyntrans.c), as
+ *  when it has a lock: the clock interrupt frees the timeout list's lock and takes the
+ *  process's lock in setrun() 12 instructions later.  (When its turn ends
+ *  in between, another CPU can wake the process, run it and put it to sleep
+ *  on mem_lock before setrun() waits for its lock.)
+ */
+static void lock_freed(struct ip15_data *d, struct cpu *cpu, uint32_t i)
+{
+	int nr = cpu->cpu_id;
+
+	if (d->nboards < 2 || nr < 0 || nr >= d->nboards ||
+	    d->board[nr].cpu != cpu ||
+	    cpu->cd.mips.coproc[0]->reg[COP0_STATUS] & MIPS1_SR_KU_CUR)
+		return;
+	cpu->lock_freed_at = cpu->n_translated_instrs;
+	if (lock_waited(d, nr, i))
+		return;
+	d->lock_freer[i].nr = nr + 1;
+	d->lock_freer[i].until = lock_now(d, nr) + LOCK_GAP;
+}
+
+
 static uint32_t ip15_unknown_read(struct cpu *cpu, struct ip15_data *d,
 	uint32_t addr)
 {
@@ -1778,6 +1933,8 @@ static uint32_t ip15_read(struct cpu *cpu, struct ip15_data *d,
 	    (addr >= LOCK_DIAGADDR && addr < LOCK_DIAGADDR + LOCK_LENGTH)) {
 		uint32_t i = (addr & (LOCK_LENGTH - 1)) / 4;
 		int taken = (d->locks[i / 8] >> (i % 8)) & 1;
+		if (!lock_next(d, cpu, i, taken))
+			return LOCK_TAKEN;
 		d->locks[i / 8] |= 1 << (i % 8);
 		if (!taken)
 			lock_owner(d, i, cpu);
@@ -1954,6 +2111,7 @@ static void ip15_write(struct cpu *cpu, struct ip15_data *d, uint32_t addr,
 		else if (mask & LOCK_TAKEN) {
 			d->locks[i / 8] &= ~(1 << (i % 8));
 			lock_owner(d, i, NULL);
+			lock_freed(d, cpu, i);
 		}
 		return;
 	}
@@ -2343,6 +2501,8 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 	CHECK_ALLOCATION(d->locks = (uint8_t *) calloc(LOCK_LENGTH / 32, 1));
 	CHECK_ALLOCATION(d->lock_cpu = (struct cpu **) calloc(LOCK_LENGTH / 4,
 	    sizeof(struct cpu *)));
+	CHECK_ALLOCATION(d->lock_freer = (struct lock_freer *) calloc(
+	    LOCK_LENGTH / 4, sizeof(struct lock_freer)));
 
 	d->io_id = machine->sgi_io_board != 0? machine->sgi_io_board :
 	    IO3_REV1_ID;
