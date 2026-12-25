@@ -659,10 +659,12 @@ void dev_sgi_gt_names(struct sgi_gt *g, int fn, unsigned name);
 int dev_sgi_gt_box(struct sgi_gt *g, uint16_t *h, int max);
 int dev_sgi_gt_takehits(struct sgi_gt *g, int cx, uint8_t *p, int max, int *left);
 int dev_sgi_gt_getcpos(struct sgi_gt *g, int *x, int *y);
+void dev_sgi_gt_setcpos(struct sgi_gt *g, int x, int y);
 void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx);
 void dev_sgi_gt_getstate(struct sgi_gt *g, uint16_t *h);
 void dev_sgi_gt_getgpos(struct sgi_gt *g, uint32_t *f);
 uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb);
+uint32_t dev_sgi_gt_readrow(struct sgi_gt *g, int x, int y, int rgb);
 void dev_sgi_gt_rectcopy(struct sgi_gt *g, int sx, int sy, int w, int h,
 	int dx, int dy, int xz, int yz, int dh, int down);
 void dev_sgi_gt_clearvalue(struct sgi_gt *g, uint32_t value);

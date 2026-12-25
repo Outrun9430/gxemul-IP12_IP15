@@ -60,7 +60,7 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | SBCC, IO3 interrupts, 8254 timers, lock array, NVRAM and clock, DUARTs | Works |
 | GT textport (80×40 on 1280×1024) for the PROM, sash and IRIX | Works |
 | 4Sight and the GL, drawn at a high level | Partial: desktop, shells, menus, popup and overlay planes; demos such as Cube, Insect, Jello, Flip Logo, ButtonFly, Arena, Flight, newave, sview, snoop and ipaint run. Antialiased lines and points and blending work, with the exact coverage rule partly inferred; so does depth cueing. Shading follows the GT's own rules (`shademodel()` counts for meshes only) |
-| GL lighting: specular highlights, local lights with attenuation, local viewer, `lmcolor()` | Works in RGB mode and in colour map mode (there with infinite lights; not in the overlay planes), for text too |
+| GL lighting: specular highlights, local lights with attenuation, local viewer, `lmcolor()` | Works in RGB mode and in colour map mode (there with infinite lights), for text too |
 | Pixel, z-buffer and overlay plane reads, drawing into z (`zdraw()`), z-tested text, image transfers (`lrectwrite()`, `writepixels()`, `writeRGB()`, rectcopy) with `rectzoom()`, `mapcolor` recolouring | Works; `feedback()` with its record layout partly inferred; some other readbacks are missing |
 | 8254 CPU speed timing: 40 MHz on every CPU, also after a reboot from IRIX | Works |
 | VME boards (bus is empty), VGX graphics, the GT's own GM/GE/RE processors | Not emulated |

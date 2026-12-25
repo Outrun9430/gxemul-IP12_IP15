@@ -91,8 +91,8 @@ struct gt_cx {
 	float		nr[3][3];	/*  rows of one to multiply by  */
 	float		nstack[GT_MSTACK][3][3];
 	int		renorm;		/*  nm changes a normal's length: make it 1
-					    again (token 0xf)  */
-	int		rstack[GT_MSTACK];
+					    again (token 0xf); not on the stack:
+					    libgl keeps its level  */
 	/*  Lighting.  The host keeps the bound lights in entries 0 to
 	    nlights - 1 of the GE's table (entry n is at address 113 +
 	    16 n): the direction in eye coordinates of a light at
@@ -116,7 +116,8 @@ struct gt_cx {
 					    colours set lmc_mat, or nothing  */
 	uint8_t		lmc_mat[4];	/*  the material's diffuse, specular,
 					    ambient, emission  */
-	float		pinv[4][4];	/*  clip to eye coordinates  */
+	float		eye[2][3];	/*  screen to eye coordinates: x / w, y / w,
+					    z / w times eye[0], plus eye[1]  */
 	int		sp;
 	float		vp[4];		/*  x half, x centre, y half, y centre  */
 	float		vz[2];		/*  z half, z centre (token 0x2e), what
@@ -346,7 +347,12 @@ static void gt_warn(const char *fmt, ...)
 	va_end(ap);
 }
 
-#define	GT_AUXMODE	0x78	/*  all four aux planes, no underlay  */
+/*  Which aux planes a new context's window shows: none (gm.u's _init_context(),
+    0x980603b0, starts its window mode as 1, with bits 3-7 0).  libgl's
+    gl_auxresolve() turns them on when a program opens a window: all four, no
+    underlay, in every program seen.  */
+#define	GT_AUXMODE	0
+#define	GT_AUXALL	0x78
 
 /*
  *  The z buffer has 23 bits (getgdesc()'s GD_ZMIN is 0, GD_ZMAX 0x7fffff).
@@ -382,8 +388,8 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->wid = -1;
 	c->auxmode = GT_AUXMODE;
 	c->go[3] = 1.0;
-	for (i = 0; i < 4; i++)
-		c->pinv[i][i] = 1.0;
+	for (i = 0; i < 3; i++)
+		c->eye[0][i] = 1.0;
 	c->att[0] = 1.0;
 	c->malpha = 1.0;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
@@ -577,13 +583,13 @@ static inline void gt_zput(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
     can be a little outside the vertices (a line's end is moved to a pixel,
     and see gt_fill()): its colour is kept between theirs, or an index could
     leave the program's ramp, or wrap at 4096.  (Also for a NaN.)  */
-static int gt_shade(struct gt_cx *c, int i, int x, int y)
+static int gt_shade(struct gt_cx *c, int i, int x, int y, int mul)
 {
 	float v = c->cv != NULL? c->cv[x][0][i] + c->cv[x][1][i] * y :
 	    c->sa[i] * x + c->sb[i] * y + c->sc[i];
 
 	v = !(v > c->smin[i])? c->smin[i] : v > c->smax[i]? c->smax[i] : v;
-	return (int) (v + 0.5);
+	return (int) (v * mul + 0.5);
 }
 
 /*  The z test of a pixel, row fy, and the write to the z buffer if it
@@ -647,15 +653,25 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 	if (GT_AUX(c)) {
 		unsigned wm = (c->wmask << c->auxsh) & 0xf;
 		for (x = x0; x <= x1; x++) {
-			unsigned old = g->ovl[fy][x];
+			unsigned old = g->ovl[fy][x], ix;
 			if ((c->reg_f & 0x10) && c->wid >= 0 &&
 			    g->wid[fy][x] != c->wid)
 				continue;
 			/*  (Tested with the normal z buffer: BUG in
 			    zbuffer(3G).)  */
-			if (GT_PATTERN(c, x, y) && gt_zpass(g, c, x, y, fy))
-				g->ovl[fy][x] = (old & ~wm) |
-				    ((c->ci << c->auxsh) & wm);
+			if (!GT_PATTERN(c, x, y) || !gt_zpass(g, c, x, y, fy))
+				continue;
+			/*  Lighting and most ways of drawing are common to all
+			    framebuffers, says drawmode(3G), and names only
+			    the Personal Iris as one that doesn't shade here.
+			    So the low bits of the lit or shaded index count.
+			    (Inferred: that the GE has multiplied the corners'
+			    ones by 4 for the popup planes; and an RGB colour
+			    from the lights has no index.)  */
+			ix = c->ci << c->auxsh;
+			if (c->sh_on && c->cimode)
+				ix = gt_shade(c, 3, x, y, 1 << c->auxsh);
+			g->ovl[fy][x] = (old & ~wm) | (ix & wm);
 		}
 		gt_dirty(g, x0, fy, x1, fy);
 		return;
@@ -690,7 +706,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 			    index, which the colour map shows.  */
 			unsigned ix = c->ci;
 			if (c->sh_on) {
-				int v = gt_shade(c, 3, x, y);
+				int v = gt_shade(c, 3, x, y, 1);
 				ix = v < 0? 0 : v;
 			}
 			/*  A smooth line's or point's coverage replaces
@@ -721,7 +737,7 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		col[3] = c->alpha;
 		if (c->sh_on)
 			for (i = 0; i < 4; i++) {
-				int v = gt_shade(c, i, x, y);
+				int v = gt_shade(c, i, x, y, 1);
 				col[i] = v < 0? 0 : v > 255? 255 : v;
 			}
 		if (c->cov > 0)		/*  it scales alpha  */
@@ -1816,11 +1832,22 @@ static void gt_segment(struct sgi_gt *g, struct gt_cx *c, float *la, float *lb,
 	const float *flat)
 {
 	float ax, ay, bx, by, z = lb[2], w = lb[3];
+	float cx, cy, dx, dy;
 
 	if (!gt_line_clip(la, lb))
 		return;
 	gt_project(c, la[0], la[1], la[3], &ax, &ay);
 	gt_project(c, lb[0], lb[1], lb[3], &bx, &by);
+	/*  subpixel(3G): the ends themselves move to pixel centres, always so on
+	    the GT if the line isn't smooth (see gt_glline()).  So the colours
+	    and z go from there to there.  (With the ends where they were, a line of nearly 45
+	    degrees could be widened along one axis and shaded along the
+	    other.)  */
+	cx = ax; cy = ay; dx = bx; dy = by;
+	if (!c->aaline || !c->subpix || GT_AUX(c) || GT_WIDS(c)) {
+		cx = gt_snap(ax); cy = gt_snap(ay);
+		dx = gt_snap(bx); dy = gt_snap(by);
+	}
 	if (flat != NULL)
 		gt_flat(c, z, w, flat);
 	else {
@@ -1830,9 +1857,9 @@ static void gt_segment(struct sgi_gt *g, struct gt_cx *c, float *la, float *lb,
 			gt_cue(c, (double) la[2] / la[3], &la[4]);
 			gt_cue(c, (double) lb[2] / lb[3], &lb[4]);
 		}
-		gt_shade_line(c, ax, ay, &la[4], bx, by, &lb[4]);
+		gt_shade_line(c, cx, cy, &la[4], dx, dy, &lb[4]);
 	}
-	gt_linez(c, ax, ay, la[2] / la[3], bx, by, lb[2] / lb[3]);
+	gt_linez(c, cx, cy, la[2] / la[3], dx, dy, lb[2] / lb[3]);
 	gt_glline(g, c, ax, ay, bx, by);
 	c->sh_on = c->zon = 0;
 }
@@ -1880,18 +1907,23 @@ static void gt_light(struct gt_cx *c, const float *eye);
 static void gt_vertex_color(struct gt_cx *c, float tx, float ty, float tz,
 	float tw)
 {
-	float t[4] = { tx, ty, tz, tw }, e[4];
-	int i, j;
+	float t[3] = { tx, ty, tz }, e[3];
+	int i;
 
 	if (!c->lcolor && !(c->lit && c->lmc && !c->cimode)) {
 		gt_unlit(c);
 		return;
 	}
-	for (i = 0; i < 4; i++)
-		for (e[i] = 0.0, j = 0; j < 4; j++)
-			e[i] += t[j] * c->pinv[j][i];
-	for (i = 0; i < 3 && e[3] != 0.0; i++)
-		e[i] /= e[3];
+	/*  libgl's numbers (token 0x27) are for coordinates divided by w.  With
+	    a perspective projection they give x and y at z = -1, so the depth
+	    is still missing: w, inferred.  (That is right for the projections
+	    libgl makes, but not for the points of a rational curve.)  */
+	if (tw == 0.0)
+		tw = 1.0;
+	for (i = 0; i < 3; i++)
+		e[i] = c->eye[0][2] == 0.0? t[i] * c->eye[0][i] +
+		    tw * c->eye[1][i] : t[i] / tw * c->eye[0][i] +
+		    c->eye[1][i];
 	gt_light(c, e);
 }
 
@@ -1952,37 +1984,6 @@ static int gt_light_entry(int addr)
 	int j = addr - 113;
 
 	return j >= 0 && (j & 15) == 0 && j / 16 < GT_NLIGHTS? j / 16 : -1;
-}
-
-/*  The inverse of a 4x4 matrix (Gauss-Jordan); none: out is left.  */
-static void gt_invert(const float m[4][4], float out[4][4])
-{
-	double a[4][8], t;
-	int i, j, k, p;
-
-	for (i = 0; i < 4; i++)
-		for (j = 0; j < 4; j++) {
-			a[i][j] = m[i][j];
-			a[i][j + 4] = i == j;
-		}
-	for (i = 0; i < 4; i++) {
-		for (p = i, k = i + 1; k < 4; k++)
-			if (fabs(a[k][i]) > fabs(a[p][i]))
-				p = k;
-		if (a[p][i] == 0.0)
-			return;
-		for (j = 0; j < 8; j++) {
-			t = a[p][j]; a[p][j] = a[i][j]; a[i][j] = t;
-		}
-		for (t = a[i][i], j = 0; j < 8; j++)
-			a[i][j] /= t;
-		for (k = 0; k < 4; k++)
-			for (t = a[k][i], j = 0; k != i && j < 8; j++)
-				a[k][j] -= t * a[i][j];
-	}
-	for (i = 0; i < 4; i++)
-		for (j = 0; j < 4; j++)
-			out[i][j] = a[i][j + 4];
 }
 
 static float gt_dot(const float *a, const float *b)
@@ -2283,22 +2284,9 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		memcpy(c->m, t, sizeof(t));
 		break;
 	case 0x09: case 0x0a: case 0x0b:	/*  the normal matrix  */
-		/*  All zero with a projection matrix (mmode(MPROJECTION)
-		    and the like), which leaves the normals alone: its
-		    inverse gives a vertex's eye coordinates (lighting).  */
-		if (n != 3)
-			break;
-		for (i = 0; i < 3; i++)
-			c->nr[op - 0x09][i] = NUM(i);
-		if (op != 0x0b)
-			break;
-		for (i = 0, k = 0; i < 3; i++)
-			for (j = 0; j < 3; j++)
-				k |= c->nr[i][j] != 0.0;
-		if (k)
-			memcpy(c->nm, c->nr, sizeof(c->nm));
-		else
-			gt_invert(c->m, c->pinv);
+		if (n == 3)
+			for (i = 0; i < 3; i++)
+				c->nm[op - 0x09][i] = NUM(i);
 		break;
 	case 0x0c: case 0x0d: case 0x0e:	/*  multiplied  */
 		if (n != 3)
@@ -2358,11 +2346,22 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		case 0x5b: c->cidx[3] = NUM(1); break;
 		}
 		break;
-	case 0x27:		/*  three: the material's indices.  (Others are
-				    the inverse of the projection: see 0xb.)  */
-		if (n == 4 && NUM(0) == 0x58)
+	case 0x27:		/*  three: the material's indices, or how to get
+				    from clip to eye coordinates.  The second is
+				    libgl's gl_projmat_invert() (0x0f023540),
+				    when the projection changes: of an ortho()
+				    matrix P it sends P33 / Pii and -P3i / Pii,
+				    of a perspective one -P23 / Pii (0 for z)
+				    and P2i / Pii (-1 for z).  Nothing else of P
+				    counts.  */
+		if (n != 4)
+			break;
+		if (NUM(0) == 0x58)
 			for (i = 0; i < 3; i++)
 				c->cidx[i] = NUM(i + 1);
+		if (NUM(0) == 74 || NUM(0) == 77)
+			for (i = 0; i < 3; i++)
+				c->eye[NUM(0) == 77][i] = NUM(i + 1);
 		break;
 	case 0x26:		/*  two: the attenuation of local lights  */
 		if (n == 4 && NUM(0) == 0x50) {
@@ -2435,7 +2434,6 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		break;
 	case 0x11:					/*  pushmatrix  */
 		if (c->sp < GT_MSTACK) {
-			c->rstack[c->sp] = c->renorm;
 			memcpy(c->nstack[c->sp], c->nm, sizeof(c->nm));
 			memcpy(c->stack[c->sp++], c->m, sizeof(c->m));
 		}
@@ -2444,7 +2442,6 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		if (c->sp > 0) {
 			memcpy(c->m, c->stack[--c->sp], sizeof(c->m));
 			memcpy(c->nm, c->nstack[c->sp], sizeof(c->nm));
-			c->renorm = c->rstack[c->sp];
 		}
 		break;
 	case 0x15:		/*  a vertex of poly() and polf(), 3D  */
@@ -2908,7 +2905,8 @@ void dev_sgi_gt_writeraw(struct sgi_gt *g, int x, int y, uint32_t v)
 	c->reg_5 = reg_5;
 }
 
-/*  The current context's matrix, as getmatrix() reads it.  */
+/*  The current context's matrix, as getmatrix() reads it, 16 words, and its
+    normal matrix after it, 9 words.  */
 void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
 {
 	struct gt_cx *c = &g->c[g->cx];
@@ -2918,6 +2916,11 @@ void dev_sgi_gt_getmatrix(struct sgi_gt *g, uint32_t *m)
 		union { uint32_t u; float f; } x;
 		x.f = c->m[i / 4][i % 4];
 		m[i] = x.u;
+	}
+	for (i = 0; i < 9; i++) {
+		union { uint32_t u; float f; } x;
+		x.f = c->nm[i / 3][i % 3];
+		m[16 + i] = x.u;
 	}
 }
 
@@ -2971,6 +2974,17 @@ void dev_sgi_gt_getgpos(struct sgi_gt *g, uint32_t *f)
 	}
 }
 
+/*  GM command 0x11: the character position on the screen, y from the
+    bottom.  */
+void dev_sgi_gt_setcpos(struct sgi_gt *g, int x, int y)
+{
+	struct gt_cx *c = &g->c[g->cx];
+
+	c->cmovx = x;
+	c->cmovy = y;
+	c->cmov_out = 0;
+}
+
 /*  readpixels(), writepixels() and the like move the character position
     past what they read or wrote.  */
 void dev_sgi_gt_movecpos(struct sgi_gt *g, int dx)
@@ -2992,7 +3006,7 @@ static int gt_readbank(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 	return 1;
 }
 
-/*  A pixel for readpixels() and rectread() (its colour index; 0 where an
+/*  A pixel for rectread() and readpixels() (its colour index; 0 where an
     RGB colour was drawn) or readRGB() (0xAABBGGRR, alpha 1.0).  Of z, the
     16-bit reads get the low bits.  */
 uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
@@ -3009,6 +3023,19 @@ uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
 		return e[0] | (e[1] << 8) | ((uint32_t) e[2] << 16) |
 		    0xff000000;
 	return *ip == GT_NOCI? 0 : *ip;
+}
+
+/*  The same for GM command 0xa, readpixels() and readRGB(), which can read
+    the window IDs, too: gl_readscreen() does after it has set register 5's
+    bit 0x200 (gl_dm_load(1000)).  The bank then stays what it was, so it
+    doesn't count (inferred).  Whether pixel DMAs and rectcopy() heed the
+    bit isn't known: here they don't.  */
+uint32_t dev_sgi_gt_readrow(struct sgi_gt *g, int x, int y, int rgb)
+{
+	if (GT_WIDS(&g->c[g->cx]) && x >= 0 && x < GT_XSIZE && y >= 0 &&
+	    y < GT_YSIZE)
+		return g->wid[GT_YSIZE - 1 - y][x];
+	return dev_sgi_gt_readpix(g, x, y, rgb);
 }
 
 /*
@@ -3521,6 +3548,10 @@ void dev_sgi_gt_loadcx(struct sgi_gt *g, int cx, int from, uint32_t gen)
 		    "from context %i (generation %u): %s, reset", cx, from,
 		    (unsigned) gen, why);
 		gt_reset_cx(&g->c[cx]);
+		/*  Its program has opened its window long ago, and won't ask
+		    for the aux planes again: without them menus would be
+		    hidden there.  */
+		g->c[cx].auxmode = GT_AUXALL;
 		return;
 	}
 	debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i gets context "

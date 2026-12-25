@@ -202,6 +202,8 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMCMD_CLEAR		0x0d	/*  x0, y0+0x400, x1, y1+0x400, 0, 0  */
 #define	GMCMD_PATTERN		0x0c	/*  2 + 16 words: a pattern; 0: none  */
 #define	GMCMD_CHARMAP		0x13	/*  the same, from a font (outcharmap)  */
+#define	GMCMD_CHARPOS		0x11	/*  x, y + 0x400: where getcpos() said
+					    (gl_readscreen(), between reads)  */
 #define	GMCMD_SCRMASK		0x0f	/*  x0 x1 y0 y1, y + 0x400  */
 #define	GMCMD_PIXDMA_R		0x60	/*  pixel DMA: screen to host memory  */
 #define	GMCMD_PIXDMA_W		0x61	/*  host memory to screen  */
@@ -864,14 +866,10 @@ static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 		return;
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "readback 0x%x into 0x%08x",
 	    what, buf);
-	/*  What a readback does not answer reads as zeros, and libgl uses
-	    it: getmatrix (0x10) answers 16 floats here, and libgl's
-	    gl_getnormalmatrix() reads 9 more at +72 as the normal matrix,
-	    which it then sends back (token 0x09 in dev_sgi_gt.c, where all
-	    zero keeps the normals).  Not whatever pick() or feedback()
-	    records gm_fbdata() last left in the buffer.  The first half
-	    only, and no further than RAM (gm_cxbuf() leaves at least the
-	    16 words after the header).  */
+	/*  What a readback does not answer reads as zeros, not as whatever
+	    pick() or feedback() records gm_fbdata() last left in the buffer.
+	    The first half only, and no further than RAM (gm_cxbuf() leaves
+	    at least the 16 words after the header).  */
 	if ((uint64_t) buf + 8 + len > ram)
 		len = (size_t) (ram - buf - 8);
 	gm_mem(d, buf + 8, (uint8_t *) zero, len, 1);
@@ -901,11 +899,15 @@ static void gm_readback(struct sgi_gm_data *d, uint32_t what)
 			gm_wr32(d, buf + 8 + 4 * i, f[i]);
 	}
 	if (what == 0x10 && d->gt != NULL) {
-		/*  getmatrix: 16 floats, row by row.  */
-		uint32_t m[16];
+		/*  getmatrix: 16 floats, row by row, and then the normal
+		    matrix's 9, which gl_getnormalmatrix() (0x0f01264c) reads
+		    at +72.  mmode() does, when the projection has changed:
+		    it reads every matrix of the stack, multiplies it, and
+		    sends both kinds back.  */
+		uint32_t m[25];
 		int i;
 		dev_sgi_gt_getmatrix(d->gt, m);
-		for (i = 0; i < 16; i++)
+		for (i = 0; i < 25 && (uint64_t) buf + 12 + 4 * i <= ram; i++)
 			gm_wr32(d, buf + 8 + 4 * i, m[i]);
 	}
 	gm_wr32(d, buf, 1);
@@ -939,7 +941,7 @@ static void gm_readpix(struct sgi_gm_data *d)
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "read%s of %i pixels at "
 	    "%i, %i", rgb? "RGB" : "pixels", n, x, y);
 	for (i = 0; i < n; i++) {
-		uint32_t v = dev_sgi_gt_readpix(d->gt, x + i, y, rgb);
+		uint32_t v = dev_sgi_gt_readrow(d->gt, x + i, y, rgb);
 		if (rgb)
 			gm_wr32(d, buf + 8 + 4 * i, v);
 		else {
@@ -1313,6 +1315,11 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 		if (d->p->gmarg_n >= 4 && d->gt != NULL)
 			dev_sgi_gt_scrmask(d->gt, d->p->gmarg[0], d->p->gmarg[1],
 			    d->p->gmarg[2], d->p->gmarg[3]);
+		break;
+	case GMCMD_CHARPOS:
+		if (d->p->gmarg_n >= 2 && d->gt != NULL)
+			dev_sgi_gt_setcpos(d->gt, (int16_t) d->p->gmarg[0],
+			    (int16_t) d->p->gmarg[1] - 0x400);
 		break;
 	case GMCMD_READPIX:
 		gm_readpix(d);
