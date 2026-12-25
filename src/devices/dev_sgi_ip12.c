@@ -129,6 +129,9 @@
 #define	LIO_VR			(8 + 7)
 #define	N_LIO			16
 
+/*  VME interrupt status: bit 0 is the vertical retrace's status.  */
+#define	VME_ISR_VRSTAT		0x01
+
 /*  HPC1 SCSI control:  */
 #define	SCSI_RESET		0x01
 #define	SCSI_FLUSH		0x02
@@ -2143,11 +2146,15 @@ DEVICE_TICK(sgi_ip12)
 		ip12_parity_update(cpu, d);
 
 	if (d->gr1 != NULL) {
+		/*  The status bit is 1 during the retrace, for one tick
+		    (0.5 ms).  IRIX's interrupt handler waits 125 us for it;
+		    if it doesn't come, IRIX 5.3 leaves the color map and
+		    the display modes as they are.  */
 		if (dev_sgi_gr1_tick(cpu, d->gr1)) {
-			d->vme_isr &= ~0x01;
+			d->vme_isr |= VME_ISR_VRSTAT;
 			ip12_lio_set(d, LIO_VR, 1);
 		} else
-			d->vme_isr |= 0x01;
+			d->vme_isr &= ~VME_ISR_VRSTAT;
 	}
 
 	if (d->gdma_active)
@@ -2885,7 +2892,6 @@ int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 	/*  An FPU, and PIC revision 2:  */
 	/*  SID_FPPRES is active low: IRIX's fp_find() takes 0 as present.  */
 	d->sysid = 2 << SID_REV_SHIFT;
-	d->vme_isr = 0x01;
 
 	eeprom_load(d, macaddr);
 	d->eeprom.dout = 1;
