@@ -994,17 +994,41 @@ X(bgtzl_samepage)
 #ifndef	RFE_INTERRUPT_INCLUDED
 #define	RFE_INTERRUPT_INCLUDED
 /*
- *  rfe_interrupt():  An rfe in the delay slot of a jr enabled a pending
- *  interrupt (X(rfe)); the jr has jumped, and the interrupt is taken before
- *  the instruction there, if it is still pending and enabled.
+ *  interrupt_deliverable():  True if an interrupt is pending and enabled.
+ *  (Note/TODO: This code is duplicated in cpu_dyntrans.c. Fix this?)
  */
-static void rfe_interrupt(struct cpu *cpu)
+static bool interrupt_deliverable(struct cpu *cpu)
 {
 	uint32_t status = cpu->cd.mips.coproc[0]->reg[COP0_STATUS];
 	uint32_t cause = cpu->cd.mips.coproc[0]->reg[COP0_CAUSE];
 
+	/*  NOTE: STATUS_IE happens to match the enable bit also
+	    on R2000/R3000, so this is ok.  */
+	if (cpu->cd.mips.cpu_type.exc_model != EXC3K &&
+	    status & (STATUS_EXL | STATUS_ERL))
+		return false;
+
+	/*  Ugly R5900 special case:  (TODO: move this?)  */
+	if (cpu->cd.mips.cpu_type.rev == MIPS_R5900 &&
+	    !(status & R5900_STATUS_EIE))
+		return false;
+
+	return status & STATUS_IE && status & cause & STATUS_IM_MASK;
+}
+
+
+/*
+ *  rfe_interrupt():  An rfe, or an mtc0 to the status register, in the delay
+ *  slot of a jr enabled a pending interrupt (X(rfe), X(mtc0)); the jr has
+ *  jumped, and the interrupt is taken before the instruction there, if it is
+ *  still pending and enabled.  (The jr clears the flag before its delay slot:
+ *  other jumps leave it set, and their interrupt waits for the start of the
+ *  next dyntrans run.)
+ */
+static void rfe_interrupt(struct cpu *cpu)
+{
 	cpu->cd.mips.rfe_interrupt = 0;
-	if (status & MIPS_SR_INT_IE && status & cause & STATUS_IM_MASK)
+	if (interrupt_deliverable(cpu))
 		mips_cpu_exception(cpu, EXCEPTION_INT, 0, 0, 0, 0, 0, 0);
 }
 #endif
@@ -1020,6 +1044,7 @@ static void rfe_interrupt(struct cpu *cpu)
 X(jr)
 {
 	MODE_int_t rs = reg(ic->arg[0]);
+	cpu->cd.mips.rfe_interrupt = 0;
 	cpu->delay_slot = TO_BE_DELAYED;
 	ic[1].f(cpu, ic+1);
 	cpu->n_translated_instrs ++;
@@ -1030,14 +1055,13 @@ X(jr)
 		quick_pc_to_pointers(cpu);
 		if (unlikely(cpu->cd.mips.rfe_interrupt))
 			rfe_interrupt(cpu);
-	} else {
+	} else
 		cpu->delay_slot = NOT_DELAYED;
-		cpu->cd.mips.rfe_interrupt = 0;
-	}
 }
 X(jr_ra)
 {
 	MODE_int_t rs = cpu->cd.mips.gpr[MIPS_GPR_RA];
+	cpu->cd.mips.rfe_interrupt = 0;
 	cpu->delay_slot = TO_BE_DELAYED;
 	ic[1].f(cpu, ic+1);
 	cpu->n_translated_instrs ++;
@@ -1048,10 +1072,8 @@ X(jr_ra)
 		quick_pc_to_pointers(cpu);
 		if (unlikely(cpu->cd.mips.rfe_interrupt))
 			rfe_interrupt(cpu);
-	} else {
+	} else
 		cpu->delay_slot = NOT_DELAYED;
-		cpu->cd.mips.rfe_interrupt = 0;
-	}
 }
 X(jr_ra_addiu)
 {
@@ -1066,6 +1088,7 @@ X(jr_ra_addiu)
 X(jr_ra_trace)
 {
 	MODE_int_t rs = cpu->cd.mips.gpr[MIPS_GPR_RA];
+	cpu->cd.mips.rfe_interrupt = 0;
 	cpu->delay_slot = TO_BE_DELAYED;
 	ic[1].f(cpu, ic+1);
 	cpu->n_translated_instrs ++;
@@ -1077,10 +1100,8 @@ X(jr_ra_trace)
 		quick_pc_to_pointers(cpu);
 		if (unlikely(cpu->cd.mips.rfe_interrupt))
 			rfe_interrupt(cpu);
-	} else {
+	} else
 		cpu->delay_slot = NOT_DELAYED;
-		cpu->cd.mips.rfe_interrupt = 0;
-	}
 }
 X(jalr)
 {
@@ -2036,26 +2057,21 @@ X(mtc0)
 	coproc_register_write(cpu, cpu->cd.mips.coproc[0], rd, &tmp, 0, select);
 
 	/*
-	 *  Interrupts enabled, and any interrupt pending? (Note/TODO: This
-	 *  code is duplicated in cpu_dyntrans.c. Fix this?)
+	 *  Interrupts enabled, and any interrupt pending?  Then it is taken
+	 *  before the next instruction; from the delay slot of a jr, at the
+	 *  target of the jr (which raises it, X(jr)).  IRIX' splx() and
+	 *  siron() end with "jr ra; mtc0 rX,status", and its STREAMS code
+	 *  posts a software interrupt with them.  Left until the start of
+	 *  the next dyntrans run, that came in the middle of IRIX 5.3's tty
+	 *  code, which then lost characters that it echoed.
 	 */
-	if (rd == COP0_STATUS && !cpu->delay_slot) {
-		uint32_t status = cpu->cd.mips.coproc[0]->reg[COP0_STATUS];
-		uint32_t cause = cpu->cd.mips.coproc[0]->reg[COP0_CAUSE];
-		/*  NOTE: STATUS_IE happens to match the enable bit also
-		    on R2000/R3000, so this is ok.  */
-		if (cpu->cd.mips.cpu_type.exc_model != EXC3K) {
-			if (status & (STATUS_EXL | STATUS_ERL))
-				status &= ~STATUS_IE;
+	if (rd == COP0_STATUS && interrupt_deliverable(cpu)) {
+		if (cpu->delay_slot) {
+			cpu->cd.mips.rfe_interrupt = 1;
+			return;
 		}
-		/*  Ugly R5900 special case:  (TODO: move this?)  */
-		if (cpu->cd.mips.cpu_type.rev == MIPS_R5900 &&
-		    !(status & R5900_STATUS_EIE))
-			status &= ~STATUS_IE;
-		if (status & STATUS_IE && (status & cause & STATUS_IM_MASK)) {
-			cpu->pc += sizeof(uint32_t);
-			mips_cpu_exception(cpu, EXCEPTION_INT, 0, 0,0,0,0,0);
-		}
+		cpu->pc += sizeof(uint32_t);
+		mips_cpu_exception(cpu, EXCEPTION_INT, 0, 0,0,0,0,0);
 	}
 }
 X(dmfc0)

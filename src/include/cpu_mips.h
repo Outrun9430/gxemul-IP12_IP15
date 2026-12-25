@@ -296,7 +296,8 @@ struct mips_cpu {
 	int		icache_n_fake;
 	uint32_t	icache_fake[R3000_ICACHE_MAX_FAKE];
 
-	/*  An rfe in the delay slot of a jr enabled a pending interrupt:  */
+	/*  An rfe or mtc0 in the delay slot of a jr enabled a pending
+	    interrupt:  */
 	int		rfe_interrupt;
 
 	/*  Read-Modify-Write (LL/SC):  */
