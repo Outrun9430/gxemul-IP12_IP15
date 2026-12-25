@@ -101,6 +101,8 @@ struct udp_reassembly {
 /*  The window for the guest's data:  */
 #define	TCP_OUTGOING_BUF_LEN	4096
 
+#define	TCP_FTP_LINE_LEN	40
+
 struct tcp_connection {
 	int		in_use;
 	int64_t		last_used_timestamp;
@@ -159,6 +161,22 @@ struct tcp_connection {
 	int		forwarded;
 	time_t		syn_time;	/*  when the SYN was last sent  */
 	int		syn_tries;
+
+	/*
+	 *  The control connection of the guest's FTP client: after its last
+	 *  PORT command, ftp_socket listens on the host for the server's
+	 *  data connection, which goes to ftp_port on the guest.
+	 *  ftp_line is the beginning of a line that may become a PORT command:
+	 *  the guest has got an ACK for it, but the server doesn't have it yet.
+	 */
+	bool		greeted;	/*  the outside has sent something  */
+	bool		ftp;
+	bool		ftp_listening;
+	int		ftp_socket;
+	int		ftp_port;
+	bool		ftp_midline;	/*  in a line that isn't kept  */
+	int		ftp_line_len;
+	char		ftp_line[TCP_FTP_LINE_LEN];
 };
 
 /*  A port forward: connections to a port on the host go to the guest.  */

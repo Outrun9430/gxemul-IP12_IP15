@@ -94,6 +94,12 @@ implemented this way, you might want to read the <a
 href="technical.html#net"> networking section in the technical 
 documentation</a>.)
 
+<p>FTP clients in the guest can use active mode (<tt>PORT</tt>), which is
+the only one that old clients have: the emulator listens on a port of the
+host for the server's data connection, and tells the server that address
+instead of the guest's. The server must be able to connect to the host, so
+a firewall on the host, or a NAT router between the two, can still stop it.
+
 <p>UDP through the NAT-like layer takes datagrams of any size: those that
 the guest sends in IP fragments are put together first (NFS clients send
 8&nbsp;KB at a time), and those to the guest are sent in fragments. A

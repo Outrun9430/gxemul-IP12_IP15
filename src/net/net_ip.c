@@ -231,6 +231,9 @@ static int64_t tcp_now_ms(void)
 static void tcp_closeconnection(struct net *net, int con_id)
 {
 	socket_close(net->tcp_connections[con_id].socket);
+	if (net->tcp_connections[con_id].ftp_listening)
+		socket_close(net->tcp_connections[con_id].ftp_socket);
+	net->tcp_connections[con_id].ftp_listening = false;
 	net->tcp_connections[con_id].state = TCP_OUTSIDE_DISCONNECTED;
 	net->tcp_connections[con_id].in_use = 0;
 	net->tcp_connections[con_id].incoming_buf_len = 0;
@@ -445,6 +448,151 @@ static bool tcp_outgoing(struct tcp_connection *c, const unsigned char *data,
 		return false;
 	}
 	return true;
+}
+
+
+/*
+ *  tcp_ftp_port():
+ *
+ *  An FTP client in the guest tells the server with a PORT command where to
+ *  connect to for the data (active mode), but the server can't reach the
+ *  guest's address.  Listen on the host instead, for one connection (see
+ *  tcp_ftp_accept()), and write the command that says so to cmd (a string).
+ *
+ *  Returns false if the line is something else, which is sent as it is.
+ */
+static bool tcp_ftp_port(struct tcp_connection *c, const char *line,
+	char *cmd, size_t cmd_size)
+{
+	struct sockaddr_in addr;
+	socklen_t addrlen = sizeof(addr);
+	unsigned int a[4], p[2];
+	unsigned char *ip = (unsigned char *) &addr.sin_addr;
+	int i, n = 0, s, port;
+
+	if (sscanf(line, "PORT %3u,%3u,%3u,%3u,%3u,%3u%n", &a[0], &a[1], &a[2],
+	    &a[3], &p[0], &p[1], &n) != 6 || strcmp(line + n, "\r\n") != 0)
+		return false;
+	for (i = 0; i < 4; i++)
+		if (a[i] != c->inside_ip_address[i])
+			return false;
+	if (p[0] > 255 || p[1] > 255 || p[0] + p[1] == 0)
+		return false;
+
+	/*  The port of the last command isn't used any more:  */
+	if (c->ftp_listening)
+		socket_close(c->ftp_socket);
+	c->ftp_listening = false;
+
+	s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0)
+		return false;
+
+	/*
+	 *  On purpose, this is the host's address on the control connection,
+	 *  which the server can reach: 127.0.0.1 for a server on this host,
+	 *  the LAN address for one elsewhere.  Only one connection is
+	 *  accepted, and only from the server's IP address.
+	 */
+	if (getsockname(c->socket, (struct sockaddr *) &addr, &addrlen) != 0)
+		goto failed;
+	addr.sin_port = 0;
+	if (bind(s, (struct sockaddr *) &addr, sizeof(addr)) != 0 ||
+	    listen(s, 1) != 0)
+		goto failed;
+	addrlen = sizeof(addr);
+	if (getsockname(s, (struct sockaddr *) &addr, &addrlen) != 0)
+		goto failed;
+	socket_set_nonblocking(s);
+	socket_set_cloexec(s);
+
+	c->ftp_listening = true;
+	c->ftp_socket = s;
+	c->ftp_port = p[0] * 256 + p[1];
+
+	port = ntohs(addr.sin_port);
+	snprintf(cmd, cmd_size, "PORT %i,%i,%i,%i,%i,%i\r\n", ip[0], ip[1],
+	    ip[2], ip[3], port >> 8, port & 255);
+	debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ FTP: port %i on "
+	    "the host for the guest's port %i ]\n", port, c->ftp_port);
+	return true;
+
+failed:
+	debugmsg(SUBSYS_NET, "TCP", VERBOSITY_WARNING, "can't listen for an "
+	    "FTP data connection (error %i)", socket_error());
+	socket_close(s);
+	return false;
+}
+
+
+/*
+ *  tcp_ftp_outgoing():
+ *
+ *  Like tcp_outgoing(), for the control connection of an FTP client: changes
+ *  the PORT commands.  A command can come in several segments, so the
+ *  beginning of a line is kept for as long as it may become one.
+ */
+static bool tcp_ftp_outgoing(struct tcp_connection *c,
+	const unsigned char *data, int len)
+{
+	uint32_t acknr = c->outside_acknr;
+	bool ok = true;
+	int i = 0;
+
+	while (ok && i < len) {
+		int room = TCP_OUTGOING_BUF_LEN - c->outgoing_buf_len;
+		int n = len - i, k = c->ftp_line_len;
+		char cmd[TCP_FTP_LINE_LEN];
+		char ch = data[i];
+
+		/*  TLS begins (after AUTH)?  Then there are no more lines.  */
+		if (!c->ftp_midline && k == 0 && ch == 0x16)
+			c->ftp = false;
+
+		if (!c->ftp || c->ftp_midline) {
+			const unsigned char *end = c->ftp? (const unsigned char
+			    *) memchr(data + i, '\n', n) : NULL;
+
+			if (end != NULL)
+				n = end - (data + i) + 1;
+			if (n > room) {
+				n = room;
+				end = NULL;
+			}
+			if (n == 0)
+				break;
+			ok = tcp_outgoing(c, data + i, n);
+			i += n;
+			c->ftp_midline = end == NULL;
+			continue;
+		}
+
+		/*  No room for the line?  Then the guest sends it again.  */
+		if (room < TCP_FTP_LINE_LEN)
+			break;
+
+		c->ftp_line[k++] = ch;
+		c->ftp_line[k] = '\0';
+		c->ftp_line_len = k;
+		i ++;
+
+		if (k < TCP_FTP_LINE_LEN - 1 && (k <= 5? ch == "PORT "[k - 1] :
+		    (ch >= '0' && ch <= '9') || ch == ',' || ch == '\r'))
+			continue;
+
+		if (ch == '\n' && tcp_ftp_port(c, c->ftp_line, cmd,
+		    sizeof(cmd)))
+			ok = tcp_outgoing(c, (unsigned char *) cmd,
+			    strlen(cmd));
+		else
+			ok = tcp_outgoing(c, (unsigned char *) c->ftp_line, k);
+		c->ftp_line_len = 0;
+		c->ftp_midline = ch != '\n';
+	}
+
+	/*  What the guest sent is acknowledged, not what the server gets:  */
+	c->outside_acknr = acknr + i;
+	return ok;
 }
 
 
@@ -883,9 +1031,26 @@ static void net_ip_tcp(struct net *net, struct nic_data *nic,
 		/*  Skip what we have already.  If something before this is
 		    missing (ofs < 0), then the guest sends it all again.  */
 		if (!c->inside_fin && ofs >= 0) {
-			if (ofs < data_len && !tcp_outgoing(c, packet +
-			    data_offset + ofs, data_len - ofs))
+			const unsigned char *data = packet + data_offset + ofs;
+			int n = data_len - ofs;
+
+			if (n > 0 && !(c->ftp? tcp_ftp_outgoing(c, data, n) :
+			    tcp_outgoing(c, data, n)))
 				return;
+
+			/*  The guest is done, in the middle of a line?  */
+			if (fin && seqnr + data_len == c->outside_acknr &&
+			    c->ftp_line_len > 0) {
+				n = c->ftp_line_len;
+				if (n > TCP_OUTGOING_BUF_LEN -
+				    c->outgoing_buf_len)
+					return;
+				c->ftp_line_len = 0;
+				c->outside_acknr -= n;	/*  (had its ACK)  */
+				if (!tcp_outgoing(c, (unsigned char *)
+				    c->ftp_line, n))
+					return;
+			}
 
 			/*  The FIN counts as one byte, after all of the data.
 			    The other side gets it after the data, too: now,
@@ -2005,6 +2170,95 @@ static int forward_source_port(struct net *net, struct net_forward *fw,
 
 
 /*
+ *  tcp_open_inside():
+ *
+ *  Open a connection to the guest OS for a socket that was accepted on the
+ *  host: the gateway sends the guest a SYN from the outside address.
+ */
+static void tcp_open_inside(struct net *net, struct nic_data *nic, int con_id,
+	int s, const unsigned char *ethernet_address,
+	const unsigned char *inside_ip_address, int inside_port,
+	const unsigned char *outside_ip_address, int outside_port)
+{
+	struct tcp_connection *tc = &net->tcp_connections[con_id];
+
+	socket_set_nonblocking(s);
+	socket_set_cloexec(s);
+
+	/*  (A free connection has no buffer: tcp_closeconnection() freed it.)  */
+	memset(tc, 0, sizeof(struct tcp_connection));
+	tc->in_use = 1;
+	tc->forwarded = 1;
+	tc->socket = s;
+	memcpy(tc->ethernet_address, ethernet_address, 6);
+	memcpy(tc->inside_ip_address, inside_ip_address, 4);
+	tc->inside_tcp_port = inside_port;
+	memcpy(tc->outside_ip_address, outside_ip_address, 4);
+	tc->outside_tcp_port = outside_port;
+	tc->inside_wscale = -1;
+	tc->outside_seqnr = ((random() & 0xffff) << 16) + (random() & 0xffff);
+	tc->state = TCP_INSIDE_CONNECTING;
+	tc->syn_time = time(NULL);
+	net->timestamp ++;
+	tc->last_used_timestamp = net->timestamp;
+
+	net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 0);
+}
+
+
+/*
+ *  tcp_ftp_accept():
+ *
+ *  Accept the data connection that an FTP server opens after the guest's
+ *  PORT command (see tcp_ftp_port()), and open it to the guest OS, from the
+ *  server's address.
+ */
+static void tcp_ftp_accept(struct net *net, struct nic_data *nic,
+	struct tcp_connection *c)
+{
+	struct sockaddr_in from;
+	socklen_t fromlen = sizeof(from);
+	int s, i, con_id = -1;
+
+	s = accept(c->ftp_socket, (struct sockaddr *)&from, &fromlen);
+	if (s < 0)
+		return;
+
+	/*  Only the server may use the port:  */
+	if (memcmp(&from.sin_addr, c->outside_ip_address, 4) != 0) {
+		socket_close(s);
+		return;
+	}
+
+	socket_close(c->ftp_socket);
+	c->ftp_listening = false;
+
+	for (i = 0; i < MAX_TCP_CONNECTIONS; i++) {
+		struct tcp_connection *tc = &net->tcp_connections[i];
+
+		if (!tc->in_use)
+			con_id = i;
+		else if (tc->inside_tcp_port == c->ftp_port &&
+		    tc->outside_tcp_port == ntohs(from.sin_port) &&
+		    memcmp(tc->inside_ip_address, c->inside_ip_address,
+		    4) == 0 && memcmp(tc->outside_ip_address,
+		    c->outside_ip_address, 4) == 0)
+			break;
+	}
+	if (con_id < 0 || i < MAX_TCP_CONNECTIONS) {
+		debugmsg(SUBSYS_NET, "TCP", VERBOSITY_WARNING, "no room for "
+		    "an FTP data connection to port %i", c->ftp_port);
+		socket_close(s);
+		return;
+	}
+
+	tcp_open_inside(net, nic, con_id, s, c->ethernet_address,
+	    c->inside_ip_address, c->ftp_port, c->outside_ip_address,
+	    ntohs(from.sin_port));
+}
+
+
+/*
  *  tcp_forward_accept():
  *
  *  Accept a connection to a forwarded port on the host, and open a
@@ -2015,7 +2269,6 @@ static void tcp_forward_accept(struct net *net, struct nic_data *nic,
 {
 	struct sockaddr_in from;
 	socklen_t fromlen = sizeof(from);
-	struct tcp_connection *tc;
 	int s, con_id, port;
 
 	s = accept(fw->socket, (struct sockaddr *)&from, &fromlen);
@@ -2033,32 +2286,12 @@ static void tcp_forward_accept(struct net *net, struct nic_data *nic,
 		return;
 	}
 
-	socket_set_nonblocking(s);
-	socket_set_cloexec(s);
-
-	/*  (A free connection has no buffer: tcp_closeconnection() freed it.)  */
-	tc = &net->tcp_connections[con_id];
-	memset(tc, 0, sizeof(struct tcp_connection));
-	tc->in_use = 1;
-	tc->forwarded = 1;
-	tc->socket = s;
-	memcpy(tc->ethernet_address, nic->mac_address, 6);
-	memcpy(tc->inside_ip_address, fw->guest_ipv4_addr, 4);
-	tc->inside_tcp_port = fw->guest_port;
-	memcpy(tc->outside_ip_address, net->gateway_ipv4_addr, 4);
-	tc->outside_tcp_port = port;
-	tc->inside_wscale = -1;
-	tc->outside_seqnr = ((random() & 0xffff) << 16) + (random() & 0xffff);
-	tc->state = TCP_INSIDE_CONNECTING;
-	tc->syn_time = time(NULL);
-	net->timestamp ++;
-	tc->last_used_timestamp = net->timestamp;
-
 	debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ net: TCP: forwarded "
 	    "connection %i from port %i, as port %i ]", con_id,
 	    ntohs(from.sin_port), port);
 
-	net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 0);
+	tcp_open_inside(net, nic, con_id, s, nic->mac_address,
+	    fw->guest_ipv4_addr, fw->guest_port, net->gateway_ipv4_addr, port);
 }
 
 
@@ -2076,6 +2309,9 @@ void net_tcp_rx_avail(struct net *net, struct nic_data *nic)
 	/*  New connections to forwarded ports:  */
 	for (i = 0; i < net->n_forwards; i++)
 		tcp_forward_accept(net, nic, &net->forwards[i]);
+	for (i = 0; i < MAX_TCP_CONNECTIONS; i++)
+		if (net->tcp_connections[i].ftp_listening)
+			tcp_ftp_accept(net, nic, &net->tcp_connections[i]);
 
 	for (con_id=0; con_id<MAX_TCP_CONNECTIONS; con_id++) {
 		ssize_t res, res2;
@@ -2251,9 +2487,15 @@ void net_tcp_rx_avail(struct net *net, struct nic_data *nic)
 					    c->incoming_buf_len,
 					    TCP_INCOMING_BUF_LEN -
 					    c->incoming_buf_len, 0);
-					if (res > 0)
+					if (res > 0) {
+						/*  An FTP server's greeting?  */
+						if (!c->greeted && !c->forwarded)
+							c->ftp = res >= 4 &&
+							    memcmp(c->incoming_buf,
+							    "220", 3) == 0;
+						c->greeted = true;
 						c->incoming_buf_len += res;
-					else if (res == 0)
+					} else if (res == 0)
 						c->outside_eof = 1;
 					else if (!socket_would_block(
 					    socket_error())) {
