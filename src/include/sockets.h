@@ -42,6 +42,7 @@
 
 #define	socket_close(s)		closesocket(s)
 #define	socket_error()		WSAGetLastError()
+#define	SHUT_WR			SD_SEND
 #define	socket_clear_error()	WSASetLastError(0)
 
 #define	SOCKET_EWOULDBLOCK	WSAEWOULDBLOCK

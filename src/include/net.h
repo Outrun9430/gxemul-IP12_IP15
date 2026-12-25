@@ -98,6 +98,9 @@ struct udp_reassembly {
 	unsigned char	have[65536 / 64];	/*  which 8-byte blocks are in  */
 };
 
+/*  The window for the guest's data:  */
+#define	TCP_OUTGOING_BUF_LEN	4096
+
 struct tcp_connection {
 	int		in_use;
 	int64_t		last_used_timestamp;
@@ -122,8 +125,21 @@ struct tcp_connection {
 	uint32_t	inside_window;
 	int		inside_wscale;		/*  -1: no window scaling  */
 	int		outside_eof;		/*  the outside has closed  */
+	bool		outside_reset;		/*  ... or reset, or a send
+						    to it failed  */
+	int64_t		reset_ms;		/*  when, or when the guest
+						    last took data since  */
 	int		dupacks;
 	int64_t		last_progress_ms;
+
+	/*
+	 *  Data from the guest that the host's socket hasn't taken yet, as
+	 *  the other side reads slower than the guest sends.  The guest's
+	 *  window is the space left here, so we never drop what it allowed.
+	 */
+	unsigned char	outgoing_buf[TCP_OUTGOING_BUF_LEN];
+	int		outgoing_buf_len;
+	bool		inside_fin;		/*  then comes the guest's FIN  */
 
 	uint32_t	inside_seqnr;
 	uint32_t	inside_acknr;
@@ -317,7 +333,8 @@ struct remote_net {
 #define	TCP_OUTSIDE_TRYINGTOCONNECT	2
 #define	TCP_OUTSIDE_CONNECTED		3
 #define	TCP_OUTSIDE_DISCONNECTED	4
-#define	TCP_OUTSIDE_DISCONNECTED2	5
+#define	TCP_INSIDE_GONE			5	/*  reset by the guest, but its
+						    data isn't out yet  */
 
 #define	TCP_INCOMING_BUF_LEN	65536
 

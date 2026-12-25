@@ -212,6 +212,10 @@ static int64_t tcp_now_ms(void)
 /*  How long the guest has to acknowledge data before it is sent again:  */
 #define	TCP_RETRANSMIT_MS	300
 
+/*  How long a guest that sends, but doesn't take the data that came before
+    a reset, waits for the RST:  */
+#define	TCP_RESET_WAIT_MS	5000
+
 /*  At most this many segments go to the guest per connection and call:  */
 #define	TCP_SEGMENTS_PER_ROUND	16
 
@@ -252,7 +256,19 @@ void net_ip_tcp_connectionreply(struct net *net, struct nic_data *nic,
 	int con_id, int connecting, unsigned char *data, int datalen, int rst)
 {
 	struct ethernet_packet_link *lp;
-	int tcp_length, ip_len, option_len = 20;
+	int tcp_length, ip_len, option_len = 20, window =
+	    TCP_OUTGOING_BUF_LEN - net->tcp_connections[con_id].outgoing_buf_len;
+	uint32_t seqnr = net->tcp_connections[con_id].outside_seqnr;
+	bool fin = net->tcp_connections[con_id].state >=
+	    TCP_OUTSIDE_DISCONNECTED;
+
+	/*  The guest has acknowledged our FIN: it counts as one byte, and
+	    isn't sent again.  */
+	if (net->tcp_connections[con_id].state == TCP_OUTSIDE_DISCONNECTED &&
+	    net->tcp_connections[con_id].inside_acknr == seqnr + 1) {
+		seqnr ++;
+		fin = false;
+	}
 
 	if (connecting)
 		net->tcp_connections[con_id].outside_acknr =
@@ -291,14 +307,10 @@ void net_ip_tcp_connectionreply(struct net *net, struct nic_data *nic,
 	lp->data[35] = net->tcp_connections[con_id].outside_tcp_port & 0xff;
 	lp->data[36] = net->tcp_connections[con_id].inside_tcp_port >> 8;
 	lp->data[37] = net->tcp_connections[con_id].inside_tcp_port & 0xff;
-	lp->data[38] = (net->tcp_connections[con_id].
-	    outside_seqnr >> 24) & 0xff;
-	lp->data[39] = (net->tcp_connections[con_id].
-	    outside_seqnr >> 16) & 0xff;
-	lp->data[40] = (net->tcp_connections[con_id].
-	    outside_seqnr >>  8) & 0xff;
-	lp->data[41] = net->tcp_connections[con_id].
-	    outside_seqnr & 0xff;
+	lp->data[38] = (seqnr >> 24) & 0xff;
+	lp->data[39] = (seqnr >> 16) & 0xff;
+	lp->data[40] = (seqnr >>  8) & 0xff;
+	lp->data[41] = seqnr & 0xff;
 	lp->data[42] = (net->tcp_connections[con_id].
 	    outside_acknr >> 24) & 0xff;
 	lp->data[43] = (net->tcp_connections[con_id].
@@ -316,7 +328,7 @@ void net_ip_tcp_connectionreply(struct net *net, struct nic_data *nic,
 		lp->data[47] |= 0x08;	/*  PSH  */
 	if (rst)
 		lp->data[47] |= 0x04;	/*  RST  */
-	if (net->tcp_connections[con_id].state >= TCP_OUTSIDE_DISCONNECTED)
+	if (fin)
 		lp->data[47] |= 0x01;	/*  FIN  */
 	if (net->tcp_connections[con_id].state == TCP_INSIDE_CONNECTING) {
 		/*  Opening a forwarded connection: just SYN, no ACK  */
@@ -325,8 +337,8 @@ void net_ip_tcp_connectionreply(struct net *net, struct nic_data *nic,
 	}
 
 	/*  Window  */
-	lp->data[48] = 0x10;
-	lp->data[49] = 0x00;
+	lp->data[48] = window >> 8;
+	lp->data[49] = window & 0xff;
 
 	/*  no urgent ptr  */
 
@@ -376,6 +388,85 @@ void net_ip_tcp_connectionreply(struct net *net, struct nic_data *nic,
 
 	if (connecting)
 		net->tcp_connections[con_id].outside_seqnr ++;
+}
+
+
+/*
+ *  tcp_outside_failed():
+ *
+ *  The other side has reset the connection (or it failed in another way).
+ *  net_tcp_rx_avail() resets it on the guest's side too, when the guest has
+ *  the data (and the FIN) that came before.  Until then, we don't take, or
+ *  acknowledge, what the guest sends.
+ */
+static void tcp_outside_failed(struct tcp_connection *c)
+{
+	c->outside_reset = true;
+	c->reset_ms = tcp_now_ms();
+}
+
+
+/*
+ *  tcp_outgoing():
+ *
+ *  Send data from the guest (len can be 0) to the outside, after what is left
+ *  from before; what the host's socket doesn't take now stays in outgoing_buf.
+ *  Data that doesn't fit there is outside of the guest's window; the guest
+ *  sends it again.
+ *
+ *  Returns false if the connection has failed.
+ */
+static bool tcp_outgoing(struct tcp_connection *c, const unsigned char *data,
+	int len)
+{
+	ssize_t res;
+
+	if (len > TCP_OUTGOING_BUF_LEN - c->outgoing_buf_len)
+		len = TCP_OUTGOING_BUF_LEN - c->outgoing_buf_len;
+	if (len > 0) {
+		memcpy(c->outgoing_buf + c->outgoing_buf_len, data, len);
+		c->outgoing_buf_len += len;
+		c->outside_acknr += len;
+	}
+	if (c->outgoing_buf_len == 0)
+		return true;
+
+	socket_clear_error();
+	res = send(c->socket, (const char *) c->outgoing_buf,
+	    c->outgoing_buf_len, 0);
+	if (res > 0) {
+		c->outgoing_buf_len -= res;
+		memmove(c->outgoing_buf, c->outgoing_buf + res,
+		    c->outgoing_buf_len);
+	} else if (!socket_would_block(socket_error())) {
+		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ TCP: write "
+		    "error %i ]\n", socket_error());
+		tcp_outside_failed(c);
+		return false;
+	}
+	return true;
+}
+
+
+/*
+ *  tcp_outside_reset():
+ *
+ *  Reset a connection that failed on the guest's side too, and forget about
+ *  it.  (Without the RST, the guest would send its data again and again, for
+ *  minutes.)  seqnr must be the next that the guest expects: it ignores a RST
+ *  to the left of that.
+ */
+static void tcp_outside_reset(struct net *net, struct nic_data *nic,
+	int con_id, uint32_t seqnr)
+{
+	struct tcp_connection *c = &net->tcp_connections[con_id];
+
+	debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ TCP connection %i "
+	    "was reset by the outside ]\n", con_id);
+	c->state = TCP_OUTSIDE_CONNECTED;	/*  (no FIN)  */
+	c->outside_seqnr = seqnr;
+	net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 1);
+	tcp_closeconnection(net, con_id);
 }
 
 
@@ -438,9 +529,6 @@ static void net_ip_tcp(struct net *net, struct nic_data *nic,
 	int syn, ack, psh, rst, urg, fin;
 	uint32_t seqnr, acknr;
 	struct sockaddr_in remote_ip;
-	fd_set rfds;
-	struct timeval tv;
-	int send_ofs;
 
 	if (net_ip_debug) {
 		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ net: TCP: ");
@@ -570,6 +658,16 @@ static void net_ip_tcp(struct net *net, struct nic_data *nic,
 		return;
 	}
 
+	/*  A new connection from the same port, while we wait for the outside to
+	    close the one that the guest has closed?  Forget the old one.  */
+	if (con_id >= 0 && syn && !ack &&
+	    net->tcp_connections[con_id].inside_fin &&
+	    net->tcp_connections[con_id].outgoing_buf_len == 0) {
+		tcp_closeconnection(net, con_id);
+		free_con_id = con_id;
+		con_id = -1;
+	}
+
 	/*  Known connection, and SYN? Then ignore the packet.  */
 	if (con_id >= 0 && syn) {
 		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ net: TCP: ignoring redundant SYN packet from known"
@@ -674,73 +772,37 @@ static void net_ip_tcp(struct net *net, struct nic_data *nic,
 	}
 
 	if (rst) {
-		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ 'rst': disconnecting TCP connection %i ]\n", con_id);
-		net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 1);
-		tcp_closeconnection(net, con_id);
-		return;
-	}
-
-	if (ack && net->tcp_connections[con_id].state
-	    == TCP_OUTSIDE_DISCONNECTED2) {
-		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ 'ack': guestOS's final termination of TCP "
-		    "connection %i ]\n", con_id);
-
-		/*  Send an RST?  (TODO, this is wrong...)  */
-		net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 1);
-
-		/*  ... and forget about this connection:  */
-		tcp_closeconnection(net, con_id);
-		return;
-	}
-
-	if (fin && net->tcp_connections[con_id].state
-	    == TCP_OUTSIDE_DISCONNECTED) {
-		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ 'fin': response to outside's disconnection of "
-		    "TCP connection %i ]\n", con_id);
-
-		/*  Send an ACK:  */
-		net->tcp_connections[con_id].state = TCP_OUTSIDE_CONNECTED;
-		net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 0);
-		net->tcp_connections[con_id].state = TCP_OUTSIDE_DISCONNECTED2;
-		return;
-	}
-
-	if (fin) {
 		struct tcp_connection *c = &net->tcp_connections[con_id];
-		int32_t ofs = (int32_t) (c->outside_acknr - seqnr);
 
-		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ 'fin': guestOS disconnecting TCP connection %i ]\n",
-		    con_id);
+		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ 'rst': disconnecting TCP connection %i ]\n", con_id);
+		if (c->state == TCP_INSIDE_GONE)
+			return;
+		net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 1);
 
-		/*  The FIN can come with the last of the guest's data (or
-		    again, if we didn't take all of it the first time):  */
-		if ((c->state == TCP_OUTSIDE_CONNECTED ||
-		    c->state == TCP_OUTSIDE_DISCONNECTED2) && ofs >= 0 &&
-		    data_offset + ofs < len) {
-			res = send(c->socket, (const char *) packet +
-			    data_offset + ofs, len - data_offset - ofs, 0);
-			if (res > 0)
-				c->outside_acknr += res;
-			if (data_offset + ofs + res < len) {
-				/*  Not all of it: ack what we took; the
-				    guest sends the rest, and the FIN, again.  */
-				net_ip_tcp_connectionreply(net, nic, con_id,
-				    0, NULL, 0, 0);
+		if (c->outgoing_buf_len > 0 && !c->outside_reset) {
+			struct linger l;
+
+			/*  The guest had closed its direction, and we have
+			    acknowledged all of its data?  Then the outside
+			    must still get that (net_tcp_rx_avail()).  */
+			if (c->inside_fin) {
+				c->state = TCP_INSIDE_GONE;
 				return;
 			}
+
+			/*  Data is lost: a reset, so that it doesn't look
+			    like the normal end.  */
+			l.l_onoff = 1;
+			l.l_linger = 0;
+			setsockopt(c->socket, SOL_SOCKET, SO_LINGER,
+			    (const char *) &l, sizeof(l));
 		}
-
-		/*  The FIN counts as one byte (unless it came before):  */
-		if (seqnr + (len - data_offset) == c->outside_acknr)
-			c->outside_acknr ++;
-
-		/*  Send ACK:  */
-		net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 0);
-		net->tcp_connections[con_id].state = TCP_OUTSIDE_DISCONNECTED2;
-
-		/*  Return and send FIN:  */
-		goto ret;
+		tcp_closeconnection(net, con_id);
+		return;
 	}
+
+	if (net->tcp_connections[con_id].state == TCP_INSIDE_GONE)
+		return;
 
 	if (ack) {
 		struct tcp_connection *c = &net->tcp_connections[con_id];
@@ -755,7 +817,7 @@ static void net_ip_tcp(struct net *net, struct nic_data *nic,
 			    c->incoming_buf_len - adv);
 			c->incoming_buf_len -= adv;
 			c->incoming_buf_seqnr = acknr;
-			c->last_progress_ms = tcp_now_ms();
+			c->last_progress_ms = c->reset_ms = tcp_now_ms();
 			c->dupacks = 0;
 			if ((int32_t) (c->outside_seqnr - acknr) < 0)
 				c->outside_seqnr = acknr;
@@ -785,75 +847,58 @@ static void net_ip_tcp(struct net *net, struct nic_data *nic,
 	net->tcp_connections[con_id].last_used_timestamp = net->timestamp;
 
 
-	if (net->tcp_connections[con_id].state != TCP_OUTSIDE_CONNECTED) {
+	/*  Reset by the outside?  Then net_tcp_rx_avail() sends the RST, after
+	    the data that came before it.  But a guest that only sends, and
+	    doesn't read that data, would wait for minutes.  */
+	if (net->tcp_connections[con_id].outside_reset) {
+		if (ack && (fin || data_offset < len) && tcp_now_ms() -
+		    net->tcp_connections[con_id].reset_ms > TCP_RESET_WAIT_MS)
+			tcp_outside_reset(net, nic, con_id, acknr);
+		return;
+	}
+
+	/*  (After a FIN from the outside, the guest can still send.)  */
+	if (net->tcp_connections[con_id].state < TCP_OUTSIDE_CONNECTED) {
 		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ not connected to outside ]\n");
 		return;
 	}
 
 
-	if (data_offset >= len)
-		return;
-
-
 	/*
-	 *  We are here if this is a known connection, and data is to be
-	 *  transmitted to the outside world.
+	 *  We are here if this is a known connection, and there may be data
+	 *  to be transmitted to the outside world, or a FIN.
 	 */
+	{
+		struct tcp_connection *c = &net->tcp_connections[con_id];
+		int data_len = len > data_offset? len - data_offset : 0;
+		int32_t ofs = (int32_t) (c->outside_acknr - seqnr);
 
-	send_ofs = data_offset;
-	send_ofs += ((int32_t)net->tcp_connections[con_id].outside_acknr
-	    - (int32_t)seqnr);
-#if 1
-	debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ %i bytes of tcp data to be sent, beginning at seqnr %u, ",
-	    len - data_offset, seqnr);
-	debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "outside is at acknr %u ==> %i actual bytes to be sent ]\n",
-	    net->tcp_connections[con_id].outside_acknr, len - send_ofs);
-#endif
-
-	/*  Drop outgoing packet if the guest OS' seqnr is not
-	    the same as we have acked. (We have missed something, perhaps.)  */
-	if (seqnr != net->tcp_connections[con_id].outside_acknr) {
-		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "!! outgoing TCP packet dropped (seqnr = %u, "
-		    "outside_acknr = %u)\n", seqnr,
-		    net->tcp_connections[con_id].outside_acknr);
-		goto ret;
-	}
-
-	if (len - send_ofs > 0) {
-		/*  Is the socket available for output?  */
-		FD_ZERO(&rfds);		/*  write  */
-		FD_SET(net->tcp_connections[con_id].socket, &rfds);
-		tv.tv_sec = tv.tv_usec = 0;
-		socket_clear_error();
-		res = select(net->tcp_connections[con_id].socket+1,
-		    NULL, &rfds, NULL, &tv);
-		if (res < 1) {
-			net->tcp_connections[con_id].state =
-			    TCP_OUTSIDE_DISCONNECTED;
-			debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ TCP: disconnect on select for writing ]\n");
-			goto ret;
-		}
-
-		res = send(net->tcp_connections[con_id].socket,
-		    (const char *) packet + send_ofs, len - send_ofs, 0);
-
-		if (res > 0) {
-			net->tcp_connections[con_id].outside_acknr += res;
-		} else if (socket_would_block(socket_error())) {
-			/*  Just ignore this attempt.  */
+		if (data_len == 0 && !fin)
 			return;
-		} else {
-			debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ error writing %i bytes to TCP connection %i:"
-			    " error %i ]\n", len - send_ofs, con_id,
-			    socket_error());
-			net->tcp_connections[con_id].state =
-			    TCP_OUTSIDE_DISCONNECTED;
-			debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ TCP: disconnect on write() ]\n");
-			goto ret;
+
+		debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ %i bytes of tcp data%s, beginning at seqnr %u; "
+		    "outside is at acknr %u ]\n", data_len, fin? " and a FIN" :
+		    "", seqnr, c->outside_acknr);
+
+		/*  Skip what we have already.  If something before this is
+		    missing (ofs < 0), then the guest sends it all again.  */
+		if (!c->inside_fin && ofs >= 0) {
+			if (ofs < data_len && !tcp_outgoing(c, packet +
+			    data_offset + ofs, data_len - ofs))
+				return;
+
+			/*  The FIN counts as one byte, after all of the data.
+			    The other side gets it after the data, too: now,
+			    or from net_tcp_rx_avail().  It can still send.  */
+			if (fin && seqnr + data_len == c->outside_acknr) {
+				c->outside_acknr ++;
+				c->inside_fin = true;
+				if (c->outgoing_buf_len == 0)
+					shutdown(c->socket, SHUT_WR);
+			}
 		}
 	}
 
-ret:
 	/*  Send an ACK (or FIN) to the guest OS:  */
 	net_ip_tcp_connectionreply(net, nic, con_id, 0, NULL, 0, 0);
 }
@@ -2054,6 +2099,29 @@ void net_tcp_rx_avail(struct net *net, struct nic_data *nic)
 			CHECK_ALLOCATION(net->tcp_connections[con_id].
 			    incoming_buf = (unsigned char *) malloc(TCP_INCOMING_BUF_LEN));
 
+		/*  Data from the guest that the outside hasn't taken yet?
+		    When it has, open the guest's window again, or pass on
+		    the guest's FIN.  */
+		if (net->tcp_connections[con_id].outgoing_buf_len > 0 &&
+		    !net->tcp_connections[con_id].outside_reset &&
+		    tcp_outgoing(&net->tcp_connections[con_id], NULL, 0) &&
+		    net->tcp_connections[con_id].outgoing_buf_len == 0) {
+			if (net->tcp_connections[con_id].inside_fin)
+				shutdown(net->tcp_connections[con_id].socket,
+				    SHUT_WR);
+			else
+				net_ip_tcp_connectionreply(net, nic, con_id, 0,
+				    NULL, 0, 0);
+		}
+
+		/*  The guest is gone; was that the last of its data?  */
+		if (net->tcp_connections[con_id].state == TCP_INSIDE_GONE) {
+			if (net->tcp_connections[con_id].outgoing_buf_len == 0 ||
+			    net->tcp_connections[con_id].outside_reset)
+				tcp_closeconnection(net, con_id);
+			continue;
+		}
+
 		/*  Our FIN (at outside_seqnr) can be lost, as data can:
 		    send it again until the guest acknowledges it.  */
 		if (net->tcp_connections[con_id].state ==
@@ -2065,6 +2133,21 @@ void net_tcp_rx_avail(struct net *net, struct nic_data *nic)
 				c->last_progress_ms = now;
 				net_ip_tcp_connectionreply(net, nic, con_id, 0,
 				    NULL, 0, 0);
+			}
+
+			/*  Reset after the FIN, which the guest has?  */
+			if (c->outside_reset &&
+			    c->inside_acknr == c->outside_seqnr + 1) {
+				tcp_outside_reset(net, nic, con_id,
+				    c->inside_acknr);
+				continue;
+			}
+
+			/*  Both have closed, and both know?  */
+			if (c->inside_fin && c->outgoing_buf_len == 0 &&
+			    c->inside_acknr == c->outside_seqnr + 1) {
+				tcp_closeconnection(net, con_id);
+				continue;
 			}
 		}
 
@@ -2170,14 +2253,21 @@ void net_tcp_rx_avail(struct net *net, struct nic_data *nic)
 					    c->incoming_buf_len, 0);
 					if (res > 0)
 						c->incoming_buf_len += res;
-					else {
-						if (res < 0)
-							debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ TCP: read "
-							    "error %i ]\n",
-							    socket_error());
+					else if (res == 0)
 						c->outside_eof = 1;
+					else if (!socket_would_block(
+					    socket_error())) {
+						debugmsg(SUBSYS_NET, "net_ip", VERBOSITY_DEBUG, "[ TCP: read "
+						    "error %i ]\n",
+						    socket_error());
+						tcp_outside_failed(c);
 					}
 				}
+
+				/*  After a reset, nothing more comes than what
+				    is there to be read now:  */
+				if (c->outside_reset && (res2 <= 0 || res <= 0))
+					c->outside_eof = 1;
 			}
 
 			/*  Nothing acknowledged for a while? Then send
@@ -2219,8 +2309,14 @@ void net_tcp_rx_avail(struct net *net, struct nic_data *nic)
 				received_packets_this_tick ++;
 			}
 
-			/*  The outside has closed, and the guest has all of
-			    it: send a FIN.  */
+			/*  The outside has closed (or reset) the connection,
+			    and the guest has all of it: send a FIN (RST).  */
+			if (c->outside_eof && c->outside_reset &&
+			    c->incoming_buf_len == 0) {
+				tcp_outside_reset(net, nic, con_id,
+				    c->outside_seqnr);
+				continue;
+			}
 			if (c->outside_eof && c->incoming_buf_len == 0) {
 				c->state = TCP_OUTSIDE_DISCONNECTED;
 				c->last_progress_ms = now;
