@@ -2907,7 +2907,10 @@ int dev_sgi_ip12_init(struct machine *machine, struct memory *mem,
 		}
 
 	snprintf(tmpstr, sizeof(tmpstr), "%s.3.ip12.%i", cpu_path, LIO_SCSI);
-	d->scsi = dev_wd33c93_init(machine, tmpstr, 0, ip12_scsi_dma, d);
+	/*  A WD33C93A, as a 4D/35's hinv says.  (With a plain WD33C93, IRIX 5.3
+	    breaks its own large writes: it negotiates after it has set the
+	    transfer count.)  */
+	d->scsi = dev_wd33c93_init(machine, tmpstr, 1, ip12_scsi_dma, d);
 
 	d->rtc = dev_dp8573_init(machine, 1, 1970, d->nvram_file,
 	    EEPROM_WORDS * 2);
