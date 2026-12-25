@@ -49,6 +49,8 @@
  *		   (format 0, colorf()); 0x20 (4 integers) RGB colour
  *	0x7a	   writemask; 0x7b (4 integers, or one packed) RGB writemask
  *
+ *  IRIX 5.3's differences are listed at dev_sgi_gt_rel53().
+ *
  *  Each of the GM's 16 graphics contexts (IRIX switches them with the
  *  token at 0xc4) has its own state.  Pixels are 24-bit RGB, in the
  *  framebuffer that the textport also uses; y is from the bottom.
@@ -188,6 +190,15 @@ struct gt_cx {
 	int		cmov_out;	/*  it was clipped away, beyond the near
 					    or far plane: no characters  */
 	int		mx0, mx1, my0, my1;	/*  screen mask, inclusive  */
+	/*  IRIX 5.3's: the kernel says where the window is (token 0xd5: left,
+	    right, bottom, top), and libgl's viewport and screen mask are
+	    from its corner.  See gt_window53().  */
+	int		win[4];
+	float		wvp[4];		/*  left, right, bottom, top  */
+	float		wmsk[4];
+	int		wid53;		/*  token 0xd6, 0: see reg_f  */
+	uint32_t	gwmask;		/*  tokens 0x7a and 0x7b's, which  */
+	uint8_t		gmask[3];	/*  register 0 can differ from  */
 	uint32_t	ci;		/*  colour index  */
 	uint32_t	wmask;		/*  writemask(): the index bits written  */
 	uint32_t	reg_a;		/*  raster register 0xa: bits 0-3, the
@@ -320,6 +331,10 @@ struct sgi_gt {
 	uint8_t		auxmap[16][3];
 	int		dx0, dy0, dx1, dy1;	/*  dirty, fb coordinates  */
 	int		shown;		/*  the image is on the screen  */
+	int		rel53;		/*  IRIX 5.3's microcode, see
+					    dev_sgi_gt_rel53()  */
+	uint8_t		gamma[3][256];	/*  what the DACs make of r, g, b: only
+					    with that  */
 };
 
 
@@ -394,6 +409,10 @@ static void gt_reset_cx(struct gt_cx *c)
 	c->malpha = 1.0;
 	c->mx0 = 0; c->mx1 = GT_XSIZE - 1;
 	c->my0 = 0; c->my1 = GT_YSIZE - 1;
+	c->win[1] = c->wvp[1] = c->wmsk[1] = GT_XSIZE - 1;
+	c->win[3] = c->wvp[3] = c->wmsk[3] = GT_YSIZE - 1;
+	c->gwmask = GT_CMAPSIZE - 1;
+	c->gmask[0] = c->gmask[1] = c->gmask[2] = 0xff;
 }
 
 struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb, int subsys)
@@ -431,6 +450,8 @@ struct sgi_gt *dev_sgi_gt_init(struct vfb_data *fb, int subsys)
 
 static void gt_setauxmode(struct sgi_gt *g, struct gt_cx *c);
 static void gt_clear(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
+	int x1, int y1);
+static void gt_clearrect(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
 	int x1, int y1);
 
 static void gt_dirty(struct sgi_gt *g, int x0, int y0, int x1, int y1)
@@ -648,6 +669,17 @@ static void gt_span(struct sgi_gt *g, struct gt_cx *c, int x0, int x1, int y)
 		return;
 
 	fy = GT_YSIZE - 1 - y;
+
+	/*  5.3's X server draws window IDs with register 5's bit 0x200 only,
+	    and register 0 for the planes.  */
+	if (g->rel53 && GT_WIDS(c)) {
+		for (x = x0; x <= x1; x++)
+			if (GT_PATTERN(c, x, y))
+				g->wid[fy][x] = (g->wid[fy][x] & ~c->wmask) |
+				    (c->ci & c->wmask);
+		gt_dirty(g, x0, fy, x1, fy);
+		return;
+	}
 
 	/*  The aux planes: popup menus, overlay and underlay.  */
 	if (GT_AUX(c)) {
@@ -2223,6 +2255,71 @@ static void gt_clear23(struct sgi_gt *g, struct gt_cx *c)
 	gt_clear(g, c, x0, y0, x1, y1);
 }
 
+/*  The viewport and the screen mask on the screen, from the window's.  */
+static void gt_window53(struct gt_cx *c)
+{
+	const float *v = c->wvp, *m = c->wmsk;
+	int k[4], i;
+
+	c->vp[0] = (v[1] - v[0] + 1.0) / 2;
+	c->vp[1] = (v[1] + v[0]) / 2 + c->win[0];
+	c->vp[2] = (v[3] - v[2] + 1.0) / 2;
+	c->vp[3] = (v[3] + v[2]) / 2 + c->win[2];
+	for (i = 0; i < 4; i++) {
+		float x = !(m[i] > -1e4)? -1e4 : m[i] > 1e4? 1e4 : m[i];
+		k[i] = (int) x + c->win[i & 2];
+		/*  (No further than the window: also if its ID doesn't count,
+		    which is so when nothing covers it.)  */
+		if (i & 1? k[i] > c->win[i] : k[i] < c->win[i])
+			k[i] = c->win[i];
+	}
+	c->mx0 = k[0] < 0? 0 : k[0];
+	c->mx1 = k[1] > GT_XSIZE - 1? GT_XSIZE - 1 : k[1];
+	c->my0 = k[2] < 0? 0 : k[2];
+	c->my1 = k[3] > GT_YSIZE - 1? GT_YSIZE - 1 : k[3];
+}
+
+/*  Where the current context's window is, for token 0x9c.  */
+void dev_sgi_gt_origin(struct sgi_gt *g, int *x, int *y)
+{
+	*x = g->c[g->cx].win[0];
+	*y = g->c[g->cx].win[2];
+}
+
+/*  A clear in the viewport: with GM command 0x10's value, or the current
+    colour.  */
+static void gt_clear53(struct sgi_gt *g, struct gt_cx *c)
+{
+	float x0 = c->vp[1] - c->vp[0] + 0.5, x1 = c->vp[1] + c->vp[0] + 0.5;
+	float y0 = c->vp[3] - c->vp[2] + 0.5, y1 = c->vp[3] + c->vp[2] + 0.5;
+
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > GT_XSIZE) x1 = GT_XSIZE;
+	if (y1 > GT_YSIZE) y1 = GT_YSIZE;
+	if (x0 < x1 && y0 < y1)
+		gt_clearrect(g, c, (int) x0, (int) y0, (int) x1, (int) y1);
+}
+
+/*  Token 0x9d: from the X server's c2HSolidZeroSeg() and
+    c2SolidFillSpans().  Both ends are drawn; the pattern counts.  */
+static void gt_pixels53(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
+	int x1, int y1)
+{
+	int t;
+
+	if (x0 > x1) { t = x0; x0 = x1; x1 = t; }
+	if (y0 > y1) { t = y0; y0 = y1; y1 = t; }
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > GT_XSIZE - 1) x1 = GT_XSIZE - 1;
+	if (y1 > GT_YSIZE - 1) y1 = GT_YSIZE - 1;
+	c->filling = 1;
+	for (; y0 <= y1 && x0 <= x1; y0++)
+		gt_span(g, c, x0, x1, y0);
+	c->filling = 0;
+}
+
 /*  The end of a filled polygon, with (0x4c) or without (0x1c) an outline.  */
 static void gt_endpoly(struct sgi_gt *g, struct gt_cx *c, int outline)
 {
@@ -2513,7 +2610,14 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 				(NUM(0) == 3? c->cuem : c->cuea)[i] = NUM(i + 1);
 		break;
 	case 0x2d:
-		if (fmt == 3 && n == 4)
+		if (g->rel53 && n == 4) {
+			/*  Its left, right, bottom and top pixels (libgl's
+			    gl_do_viewport(), as integers, and the X server,
+			    as floats).  */
+			for (i = 0; i < 4; i++)
+				c->wvp[i] = NUM(i);
+			gt_window53(c);
+		} else if (fmt == 3 && n == 4)
 			for (i = 0; i < 4; i++)
 				c->vp[i] = f32(w[i]);
 		break;
@@ -2682,7 +2786,7 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 		break;
 	case 0x7a:		/*  writemask(), colour index  */
 		if (n == 1)
-			c->wmask = w[0] & (GT_CMAPSIZE - 1);
+			c->wmask = c->gwmask = w[0] & (GT_CMAPSIZE - 1);
 		break;
 	case 0x7b:
 		if (fmt == 0xb && n == 4) {
@@ -2694,10 +2798,67 @@ void dev_sgi_gt_token(struct sgi_gt *g, uint32_t op, uint32_t fmt,
 				c->mask[i] = w[0] >> (8 * i);
 			c->amask = w[0] >> 24;
 		}
+		memcpy(c->gmask, c->mask, sizeof(c->gmask));
 		break;
 	case 0x23:	/*  clear(), or the start of charstr()  */
+		if (g->rel53) {
+			/*  Only gives the current colour to what the GE
+			    doesn't draw itself: strings, clear().  */
+			c->clr_set = 0;
+			gt_string(c);
+			c->str = 1;
+			break;
+		}
 		c->clr_pend = 1;
 		c->clr_set = 0;
+		break;
+	case 0x4a:		/*  5.3: the colours are indices, or RGB (-2)  */
+		if (g->rel53 && n == 1)
+			c->cimode = (int32_t) w[0] > 0;
+		break;
+	case 0x79:		/*  5.3: scrmask()  */
+		if (g->rel53 && n == 4) {
+			for (i = 0; i < 4; i++)
+				c->wmsk[i] = NUM(i);
+			gt_window53(c);
+		}
+		break;
+	case 0xd5:		/*  5.3's kernel, with each context switch: the
+				    window's left, right, bottom, top  */
+		if (g->rel53 && n == 4 && intmask == 0xf) {
+			for (i = 0; i < 4; i++)
+				c->win[i] = (int32_t) w[i];
+			gt_window53(c);
+		}
+		break;
+	case 0xd6:		/*  the same: 0, its window ID; 1, 0x10 if that
+				    counts (register 0xf for the RV1: also from
+				    libgl's gl_setwidreg()); 2, not known  */
+		if (!g->rel53 || n != 2)
+			break;
+		if (w[0] == 0)
+			c->wid53 = w[1] & 0xff;
+		else if (w[0] == 1)
+			c->reg_f = w[1];
+		c->wid = (c->reg_f & 0x10)? c->wid53 : -1;
+		break;
+	case 0x7c: case 0x7d: case 0x7e:
+		/*  5.3's clear(), zclear() and czclear(), in the viewport:
+		    register 5's values for the big blocks, for the edges.  */
+		if (g->rel53 && n >= 1)
+			gt_clear53(g, c);
+		break;
+	case 0x9e:		/*  5.3: the writemask again, after register 0  */
+		if (g->rel53) {
+			c->wmask = c->gwmask;
+			memcpy(c->mask, c->gmask, sizeof(c->mask));
+		}
+		break;
+	case 0x9d:		/*  5.3's X server: a line of pixels, across or
+				    up, from x, y to x, y on the screen  */
+		if (g->rel53 && n == 4)
+			gt_pixels53(g, c, (int32_t) w[0], (int32_t) w[1],
+			    (int32_t) w[2], (int32_t) w[3]);
 		break;
 	case 0xc4:
 		if (n == 1 && w[0] < GT_NCX)
@@ -2794,6 +2955,12 @@ void dev_sgi_gt_dma(struct sgi_gt *g, int what, const float *v, int n)
 static int gt_readraw(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 	uint32_t *v)
 {
+	/*  5.3's gl_readdisplay() reads the window IDs by a pixel DMA, too:
+	    see dev_sgi_gt_readrow().  */
+	if (g->rel53 && GT_WIDS(c)) {
+		*v = g->wid[fy][x];
+		return 1;
+	}
 	switch (GT_READSRC(c)) {
 	case GT_READZ: *v = g->zbuf[fy][x]; return 1;
 	case GT_READAUX: *v = g->ovl[fy][x]; return 1;
@@ -3028,8 +3195,9 @@ uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
 /*  The same for GM command 0xa, readpixels() and readRGB(), which can read
     the window IDs, too: gl_readscreen() does after it has set register 5's
     bit 0x200 (gl_dm_load(1000)).  The bank then stays what it was, so it
-    doesn't count (inferred).  Whether pixel DMAs and rectcopy() heed the
-    bit isn't known: here they don't.  */
+    doesn't count (inferred).  Pixel DMAs and rectcopy() heed the bit only
+    with IRIX 5.3, whose libgl needs it for the first.  (So the GT may well
+    do that with 3.3.2, too, but there nothing shows it.)  */
 uint32_t dev_sgi_gt_readrow(struct sgi_gt *g, int x, int y, int rgb)
 {
 	if (GT_WIDS(&g->c[g->cx]) && x >= 0 && x < GT_XSIZE && y >= 0 &&
@@ -3166,6 +3334,13 @@ void dev_sgi_gt_pattern(struct sgi_gt *g, const uint16_t *a, int n)
 			c->pat[i] = a[2 + i] | (uint32_t) a[2 + 32 + i] << 16;
 		else
 			c->pat[i] = a[2 + (i & 15)] * 0x10001U;
+}
+
+/*  GM commands 0x71 and 0x72 (5.3's X server, c2EnablePattern() and
+    c2DisablePattern()): the last pattern on or off.  */
+void dev_sgi_gt_pattern_on(struct sgi_gt *g, int on)
+{
+	g->c[g->cx].pat_on = on;
 }
 
 void dev_sgi_gt_scrmask(struct sgi_gt *g, int x0, int x1, int y0, int y1)
@@ -3329,10 +3504,18 @@ void dev_sgi_gt_clearvalue(struct sgi_gt *g, uint32_t value)
  */
 void dev_sgi_gt_clear(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 {
-	struct gt_cx *c = &g->c[g->cx], old = *c;
+	struct gt_cx *c = &g->c[g->cx];
 
 	if ((c->reg_5 & 0x1c000) == 0x14000)
 		x1 = x0 + (x1 - x0) * 64;
+	gt_clearrect(g, c, x0, y0, x1, y1);
+}
+
+static void gt_clearrect(struct sgi_gt *g, struct gt_cx *c, int x0, int y0,
+	int x1, int y1)
+{
+	struct gt_cx old = *c;
+
 	if (c->clr_set) {
 		/*  Writemask and pattern don't matter.  */
 		c->cimode = !(c->reg_0 >> 24);
@@ -3361,7 +3544,17 @@ void dev_sgi_gt_register(struct sgi_gt *g, int reg, uint32_t value)
 		if (value & 2)
 			c->dbl = 1;
 		break;
-	case 0: c->reg_0 = value; break;
+	case 0:
+		c->reg_0 = value;
+		/*  The planes that are written: 5.3's X server sets them only
+		    here, not with tokens 0x7a and 0x7b.  */
+		if (g->rel53) {
+			int i;
+			c->wmask = value & (GT_CMAPSIZE - 1);
+			for (i = 0; i < 3; i++)
+				c->mask[i] = value >> (8 * i);
+		}
+		break;
 	case 0xf: c->reg_f = value; break;
 	case 5: c->reg_5 = value; break;
 	}
@@ -3561,6 +3754,22 @@ void dev_sgi_gt_loadcx(struct sgi_gt *g, int cx, int from, uint32_t gen)
 	g->c[cx].clr_pend = 0;
 }
 
+/*  The same for IRIX 5.3, whose kernel itself takes contexts away from
+    programs and gives them back when there are more than 16: a copy of
+    context cx, and back.  */
+size_t dev_sgi_gt_cxsize(void)
+{
+	return sizeof(struct gt_cx);
+}
+
+void dev_sgi_gt_copycx(struct sgi_gt *g, int cx, void *buf, int load)
+{
+	if (load)
+		memcpy(&g->c[cx], buf, sizeof(struct gt_cx));
+	else
+		memcpy(buf, &g->c[cx], sizeof(struct gt_cx));
+}
+
 /*  mapcolor(), from the GM command that carries it.  */
 void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr)
 {
@@ -3654,6 +3863,11 @@ static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 				memcpy(p, g->imgb[y][x], 3);
 			else
 				memcpy(p, g->img[y][x], 3);
+			if (g->rel53) {
+				p[0] = g->gamma[0][p[0]];
+				p[1] = g->gamma[1][p[1]];
+				p[2] = g->gamma[2][p[2]];
+			}
 		}
 	}
 	gt_fb_update(g->fb, x0, y0, x1, y1);
@@ -3737,6 +3951,14 @@ void dev_sgi_gt_loadcursor(struct sgi_gt *g, const uint16_t *a, int n)
 {
 	int x, y;
 
+	if (a == NULL) {		/*  no cursor  */
+		g->cur_loaded = 0;
+		if (g->shown && g->cur_drawn)
+			gt_copy(g, g->cur_dx, g->cur_dy, g->cur_dx +
+			    GT_CURSOR - 1, g->cur_dy + GT_CURSOR - 1);
+		g->cur_drawn = 0;
+		return;
+	}
 	if (n < 512)
 		return;
 	for (y = 0; y < GT_CURSOR; y++)
@@ -3769,6 +3991,71 @@ void dev_sgi_gt_auxmode(struct sgi_gt *g, uint32_t mode)
 
 	c->auxmode = mode & 0xff;
 	gt_setauxmode(g, c);
+}
+
+/*
+ *  IRIX 5.3's microcode runs, or not any more.  The tokens are those of
+ *  3.3.2 but for:
+ *
+ *	0x23	doesn't clear, see above
+ *	0x2d	the viewport's edges
+ *	0x4a	colour indices or RGB
+ *	0x79	scrmask()
+ *	0x7c	to 0x7e: clear(), zclear(), czclear()
+ *	0x9c	arguments of a GM command, x and y in the window
+ *	0x9d	a line of pixels
+ *	0x9e	the writemask again
+ *	0xd5	where the window is
+ *	0xd6	its ID
+ *
+ *  The mode of a window ID (GM functions 0x33 and 0x34) comes with the
+ *  bank that it shows; the colours go through a gamma table.
+ */
+void dev_sgi_gt_rel53(struct sgi_gt *g, int on)
+{
+	int i;
+
+	g->rel53 = on;
+	for (i = 0; i < 256; i++)
+		g->gamma[0][i] = g->gamma[1][i] = g->gamma[2][i] = i;
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+}
+
+/*  _doxmapmode() in gm2_7.u: bits 0 and 1, how the colour planes are shown
+    (1 indices, 0 RGB: here each pixel knows itself); 2, bank B; 3 to 6, the
+    aux planes; 7, the lower two of these are an underlay.  */
+void dev_sgi_gt_displaymode(struct sgi_gt *g, unsigned id, uint32_t mode)
+{
+	int bank = (mode & 4) != 0;
+
+	if (id > 255 || (g->auxmode[id] == (mode & 0xf8) && g->disp[id] == bank))
+		return;
+	g->auxmode[id] = mode & 0xf8;
+	g->disp[id] = bank;
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+}
+
+/*  gammaramp() (GM function 0x1d in 5.3).  */
+void dev_sgi_gt_gamma(struct sgi_gt *g, const uint16_t *ramp)
+{
+	int i;
+
+	for (i = 0; i < 3 * 256; i++)
+		g->gamma[i >> 8][i & 255] = ramp[i];
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+}
+
+/*  An entry of the colour map, or of the aux planes' (GM function 9 in
+    5.3), 0x00BBGGRR.  */
+uint32_t dev_sgi_gt_getmap(struct sgi_gt *g, unsigned index, int aux)
+{
+	const uint8_t *e = aux? g->auxmap[index & 15] :
+	    g->cmap[index % GT_CMAPSIZE];
+
+	return e[0] | e[1] << 8 | (uint32_t) e[2] << 16;
 }
 
 /*  auxmapcolor() (GM function 0x14): an overlay colour.  */
