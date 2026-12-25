@@ -267,11 +267,30 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 #endif
 
 	cached_pc = cpu->pc;
+#ifdef DYNTRANS_MIPS
+	uint32_t old_sp = cpu->cd.mips.gpr[MIPS_GPR_SP];
+#endif
 
 	cpu->n_translated_instrs = 0;
 
+	/*
+	 *  The CPUs run in turn.  When one of them waits in its kernel's idle
+	 *  loop, the turns are short, so that it sees within a few hundred
+	 *  instructions that another CPU has work for it, as on a real
+	 *  machine.  IRIX counts on that: a new process goes to the idle CPU,
+	 *  and its parent runs on.  With a full turn, the parent's CPU often
+	 *  took the new process instead, before the idle CPU ran.
+	 */
+	cpu->dyntrans_turn = N_SAFE_DYNTRANS_LIMIT;
+	if (cpu->machine->ncpus > 1) {
+		for (int i = 0; i < cpu->machine->ncpus; i++)
+			if (cpu->machine->cpus[i]->running &&
+			    cpu->machine->cpus[i]->idle_turns > 0)
+				cpu->dyntrans_turn = N_DYNTRANS_SHORT_TURN;
+	}
+
 	/*  Stop early for a device event? (See machine_add_event.)  */
-	cpu->dyntrans_chunk = N_SAFE_DYNTRANS_LIMIT;
+	cpu->dyntrans_chunk = cpu->dyntrans_turn;
 	if (cpu->machine->events.n > 0) {
 		int64_t left = (int64_t) (cpu->machine->events.next -
 		    cpu->ninstrs);
@@ -369,7 +388,7 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 			/*  Close to a device event: one instruction at a
 			    time, to stop right at it.  (Or when a device
 			    wants exact instruction counts.)  */
-			if ((cpu->dyntrans_chunk < N_SAFE_DYNTRANS_LIMIT &&
+			if ((cpu->dyntrans_chunk < cpu->dyntrans_turn &&
 			    cpu->dyntrans_chunk - cpu->n_translated_instrs
 			    < 120) || cpu->ninstrs < cpu->exact_count_until) {
 				while (cpu->n_translated_instrs <
@@ -485,6 +504,38 @@ int DYNTRANS_RUN_INSTR_DEF(struct cpu *cpu)
 	}
 
 #ifdef DYNTRANS_MIPS
+	/*
+	 *  In the idle loop?  That is an R2000/R3000 kernel, with all
+	 *  interrupts enabled, that began and ended its turns in the same
+	 *  few instructions with the same stack pointer, for at least
+	 *  N_IDLE_INSTRS instructions, or that is back there.
+	 */
+	if (cpu->machine->ncpus > 1 &&
+	    cpu->cd.mips.cpu_type.exc_model == EXC3K) {
+		uint32_t pc = cpu->pc, sp = cpu->cd.mips.gpr[MIPS_GPR_SP];
+		uint32_t mask = STATUS_IM_MASK | MIPS_SR_KU_CUR |
+		    MIPS_SR_INT_IE;
+		int spun = 0;
+		if (cpu->idle_turns > 0)
+			cpu->idle_turns --;
+		if ((cpu->cd.mips.coproc[0]->reg[COP0_STATUS] & mask) ==
+		    (STATUS_IM_MASK | MIPS_SR_INT_IE)) {
+			if (pc - (uint32_t) cached_pc + 128 < 256 &&
+			    sp == old_sp)
+				spun = cpu->idle_instrs +
+				    cpu->n_translated_instrs;
+			if (spun >= N_IDLE_INSTRS) {
+				spun = N_IDLE_INSTRS;
+				cpu->idle_pc = pc;
+				cpu->idle_sp = sp;
+			}
+			if (pc - cpu->idle_pc + 128 < 256 &&
+			    sp == cpu->idle_sp)
+				cpu->idle_turns = N_IDLE_TURNS;
+		}
+		cpu->idle_instrs = spun;
+	}
+
 	/*  Update the count register (on everything except EXC3K):  */
 	if (cpu->cd.mips.cpu_type.exc_model != EXC3K) {
 		uint32_t old;

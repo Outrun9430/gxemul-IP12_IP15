@@ -330,6 +330,9 @@ struct cpu_family {
 
 #define	N_DYNTRANS_IDLE_BREAK		N_SAFE_DYNTRANS_LIMIT
 #define	N_LOCKED_EXTRA			2400	/*  see lock_owner()  */
+#define	N_DYNTRANS_SHORT_TURN		240	/*  see idle_turns  */
+#define	N_IDLE_TURNS			64	/*  see idle_turns  */
+#define	N_IDLE_INSTRS			4000	/*  see idle_instrs  */
 
 #define	MAX_DYNTRANS_READAHEAD		128
 
@@ -460,9 +463,26 @@ struct cpu {
 	/*  Instruction translation cache:  */
 	int		n_translated_instrs;
 
-	/*  Instructions to run in a dyntrans call: N_SAFE_DYNTRANS_LIMIT,
-	    or fewer to stop at a device event (see machine_add_event).  */
+	/*  Instructions to run in a dyntrans call: dyntrans_turn, or
+	    fewer to stop at a device event (see machine_add_event).  */
 	int		dyntrans_chunk;
+
+	/*  A full turn: N_SAFE_DYNTRANS_LIMIT, or N_DYNTRANS_SHORT_TURN
+	    while a CPU of the machine is idle (see idle_turns).  */
+	int		dyntrans_turn;
+
+	/*  On a machine with several CPUs: not 0 if this one is in its
+	    kernel's idle loop, or was in one of its last N_IDLE_TURNS turns
+	    (it leaves the loop for each interrupt), and where that loop is:
+	    pc and stack pointer.  */
+	int		idle_turns;
+	uint32_t	idle_pc;
+	uint32_t	idle_sp;
+
+	/*  Instructions in the latest turns in a row that began and ended
+	    at the same place in the kernel.  It is the idle loop after
+	    N_IDLE_INSTRS: copying or clearing a page takes fewer.  */
+	int		idle_instrs;
 
 	/*  Hardware locks that this CPU's kernel has taken and not yet
 	    freed, and SCSI interrupts that it has seen and not yet taken,
