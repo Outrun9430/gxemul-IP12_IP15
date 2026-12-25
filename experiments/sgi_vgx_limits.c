@@ -8,7 +8,7 @@
  *
  *	cc -o sgi_vgx_limits sgi_vgx_limits.c -lgl_s -lm -lc_s
  *	./sgi_vgx_limits [read | split | select | sizes | coords | entry |
- *	    loops]
+ *	    surfaces | smooth | loops]
  *
  *  It prints a line for each test, and "end".  The pipe is at 0x1000 in a
  *  GL program: a command is a store to 0x1000 + op, its further words go to
@@ -237,6 +237,196 @@ static split()
 	result("split: pixels over the ends of pages", ok);
 }
 
+/*  NURBS surfaces: a map's orders, points and range, strips and meshes that
+    libgl wouldn't send  */
+static float nasty[6] = { 1e30, -1e30, 1e-30, 0., 0., 0. };
+
+static map(which, uo, vo, op, npts, x)
+int which, uo, vo, op, npts; double x;
+{
+	int i, k, n = op == 0x410 ? 2 : op == 0x418 ? 3 : op == 0x420 ? 4 : 5;
+
+	OP(0x3e0) = which; ARG = uo; ARG = vo;
+	for (i = 0; i < npts; i++) {
+		OPF(op) = i & 1 ? x : -x;
+		for (k = 1; k < n; k++)
+			ARGF = k == 1 ? (i & 2 ? x : -x) : 1.;
+	}
+}
+
+static range(which, a, b, c, d)
+int which; double a, b, c, d;
+{
+	OP(0x400) = which; ARGF = a; ARGF = b; ARGF = c; ARGF = d;
+}
+
+static sstrip(u, v, un, vn, du, n)
+double u, v, un, vn, du; int n;
+{
+	OPF(0x3f0) = u; ARGF = v; ARGF = un; ARGF = vn; ARGF = du; ARG = n;
+}
+
+/*  The longest strips on all of the screen, as huge points and lines, and
+    smooth but beside the mask.  Without a limit each is minutes of drawing,
+    in which the emulator does nothing else (the guest's clock may not show
+    it).  */
+static hugestrips()
+{
+	static float p[4][2] = { { 10., 10. }, { 1270., 10. }, { 10., 1010. },
+	    { 1270., 1010. } };
+	int i, k;
+
+	winposition(0L, 1279L, 0L, 1023L);
+	reshapeviewport();
+	ortho2(-0.5, 1279.5, -0.5, 1023.5);
+	cpack(0x00ffffff);
+	OP(0x3e0) = 0; ARG = 2; ARG = 2;
+	for (i = 0; i < 4; i++) {
+		OPF(0x418) = p[i][0]; ARGF = p[i][1]; ARGF = 0.;
+	}
+	range(0, 0., 1., 0., 1.);
+	for (k = 0; k < 4; k++) {
+		if (k == 2) pntsmooth(SMP_ON);	/*  (this sets the size)  */
+		OPF(0x3c0) = 30000.; OPF(0x3b8) = 1000000.;
+		if (k < 3) OP(0x378) = k == 1 ? 3 : 2;
+		else { scrmask(1275, 1279, 0, 1023); OP(0x3d8) = 1; }
+		sstrip(0., 1., 1., 0., .001, 1000);
+		if (k == 2) pntsmooth(SMP_OFF);
+		OP(0x378) = 1; OP(0x3d8) = 0;
+		OPF(0x3c0) = 1.; OPF(0x3b8) = 1.;
+		finish();
+		printf("surfaces: huge strip %d\n", k); fflush(stdout);
+	}
+	OP(0x3e8) = 0;
+	winposition(100L, 399L, 300L, 599L);
+	reshapeviewport();
+	ortho2(-0.5, 299.5, -0.5, 299.5);
+}
+
+static surfaces()
+{
+	static int o[7] = { 0, 1, 8, 9, 1000, 0x7fffffff, 0x80000000 };
+	int i, k, t;
+
+	*(long *) &nasty[4] = 0x7f800000;		/*  infinity  */
+	*(long *) &nasty[5] = 0x7fc00001;		/*  not a number  */
+	/*  a strip and a mesh without a map at all  */
+	OP(0x3e8) = 0;
+	sstrip(0., 1., .5, 0., .1, 10);
+	OP(0x3f8) = 0;
+	for (i = 0; i < 4; i++) { OPF(0x410) = i & 1; ARGF = i >> 1; }
+	OP(0x0c8) = 0;
+	/*  orders and map numbers, with too few and too many points  */
+	for (i = 0; i < 7; i++)
+		for (k = 0; k < 7; k++) {
+			map(i % 4 ? 0 : o[k], o[i], o[k], 0x410 + 8 * (k & 3),
+			    k & 1 ? 3 : 100, 100.);
+			range(0, 0., 1., 0., 1.);
+			range(o[i], 0., 1., 0., 1.);
+			OP(0x408) = o[k]; ARG = 1;
+			sstrip(0., 1., .1, 0., .1, 10);
+			OP(0x3f8) = 0;
+			OPF(0x410) = 0.; ARGF = 0.;
+			OPF(0x410) = 1.; ARGF = 0.;
+			OPF(0x410) = 0.; ARGF = 1.;
+			OP(0x0c8) = 0;
+			OP(0x3e8) = 0; OP(0x408) = 0; ARG = 0;
+		}
+	OP(0x408) = 1; ARG = 0;		/*  not rational, for what follows  */
+	/*  points, ranges and steps  */
+	for (i = 0; i < 6; i++) {
+		map(0, 2, 2, 0x418, 4, nasty[i]);
+		range(0, 0., 1., 0., 1.);
+		sstrip(0., 1., .1, 0., .1, 10);
+		map(0, 2, 2, 0x418, 4, 100.);
+		sstrip(0., 1., .1, 0., .1, 10);
+		range(0, nasty[i], nasty[i], nasty[i], nasty[i]);
+		sstrip(0., 1., .1, 0., .1, 10);
+		range(0, 0., 1., 0., 1.);
+		sstrip(nasty[i], nasty[i], 0., nasty[i], nasty[i], 10);
+		OP(0x3e8) = 0;
+	}
+	result("surfaces: lives", works());
+	/*  how many: 1000 at most from libgl  */
+	t = ticks();
+	map(0, 2, 2, 0x418, 4, 1000.);
+	range(0, 0., 1., 0., 1.);
+	for (i = 0; i < 7; i++)
+		sstrip(0., 1., .1, 0., .1, o[i]);
+	/*  to and fro over all of the window  */
+	for (i = 0; i < 20; i++)
+		sstrip(0., 1., 1., 0., i & 1 ? 1e6 : 1., 1000);
+	OP(0x3e8) = 0;
+	finish();
+	printf("surfaces: strips %d\n", ticks() - t); fflush(stdout);
+	cpack(0); clear(); cpack(0x00ff8040);
+	map(0, 2, 2, 0x418, 4, 1000.);
+	range(0, 0., 1., 0., 1.);
+	sstrip(0., 1., 1., 0., .1, 10);
+	OP(0x3e8) = 0;
+	{
+		unsigned long p;
+
+		lrectread(150, 150, 150, 150, &p);
+		result("surfaces: the strips draw", (p & 0xffffff) == 0xff8040);
+	}
+	hugestrips();
+	/*  a control point that isn't one, and libgl's own surface after it  */
+	OPF(0x428) = 1.; ARGF = 1.; ARGF = 1.; ARGF = 1.; ARGF = 1.;
+	{
+		static double kn[4] = { 0., 0., 1., 1. };
+		static double c[2][2][3] = { 20., 20., 0., 60., 20., 0.,
+		    20., 60., 0., 60., 60., 0. };
+		unsigned long p[2];
+
+		cpack(0); clear(); cpack(0x00ff8040);
+		bgnsurface();
+		nurbssurface(4L, kn, 4L, kn, 24L, 48L, c, 2L, 2L, N_V3D);
+		endsurface();
+		lrectread(40, 40, 40, 40, p); lrectread(80, 40, 80, 40, p + 1);
+		result("surfaces: a right one after them",
+		    (p[0] & 0xffffff) == 0xff8040 && (p[1] & 0xffffff) == 0);
+	}
+	result("surfaces: still draws", works());
+}
+
+/*  polysmooth() and polymode(): modes there aren't, and huge polygons  */
+static smooth()
+{
+	static unsigned long m[4] = { 3, 0x10000, 0x7fffffff, 0xffffffff };
+	float v[4][2];
+	int i, k, t = ticks();
+
+	*(long *) &nasty[4] = 0x7f800000;
+	*(long *) &nasty[5] = 0x7fc00001;
+	for (i = 0; i < 4; i++) {
+		OP(0x3d8) = m[i]; tri(); OP(0x3d8) = 0;
+		OP(0x378) = m[i]; tri(); OP(0x378) = 1;
+	}
+	for (k = 0; k < 6; k++) {
+		if (k < 3) polysmooth((long) k); else polymode((long) k - 1);
+		for (i = 0; i < 6; i++) {
+			v[0][0] = v[0][1] = 10.; v[1][0] = nasty[i];
+			v[1][1] = 20.; v[2][0] = 100.; v[2][1] = nasty[i];
+			v[3][0] = 5.; v[3][1] = -nasty[i];
+			bgnpolygon(); v2f(v[0]); v2f(v[1]); v2f(v[2]);
+			v2f(v[3]); endpolygon();
+			bgntmesh(); v2f(v[0]); v2f(v[1]); v2f(v[2]);
+			v2f(v[3]); endtmesh();
+		}
+		v[0][0] = v[0][1] = v[1][1] = v[3][0] = -1e6;
+		v[1][0] = v[2][0] = v[2][1] = v[3][1] = 1e6;
+		for (i = 0; i < 20; i++) {
+			bgnpolygon(); v2f(v[0]); v2f(v[1]); v2f(v[2]);
+			v2f(v[3]); endpolygon();
+		}
+		polysmooth(PYSM_OFF); polymode(PYM_FILL);
+	}
+	finish();
+	printf("smooth: polygons %d\n", ticks() - t); fflush(stdout);
+	result("smooth: still draws", works());
+}
+
 /*  The vertex DMA armed, as v3f() does, and then a loop, not vertices: the
     clock must go on, so that the alarm ends it.  kind 0: only a loop, 1: with
     vertices (of a command that does nothing now, passthrough()), 2: with an
@@ -301,6 +491,8 @@ int argc; char **argv;
 	if (all || strcmp(a, "sizes") == 0) sizes();
 	if (all || strcmp(a, "coords") == 0) coords();
 	if (all || strcmp(a, "entry") == 0) entry();
+	if (all || strcmp(a, "surfaces") == 0) surfaces();
+	if (all || strcmp(a, "smooth") == 0) smooth();
 	if (all || strcmp(a, "loops") == 0) loops();
 	if (all) result("draws, at the end", works());
 	printf("end, %d failed\n", bad);

@@ -83,9 +83,15 @@ void mips_pc_to_pointers(struct cpu *cpu);
 #define	ZMAX		0x7fffff
 #define	TEXBANK		0x20000		/*  words, more than enough  */
 #define	NIMP		0x800		/*  instructions of IMP microcode  */
+#define	MAXORDER	8		/*  GD_NURBS_ORDER  */
+#define	MAXSTRIP	1000		/*  libgl's longest strip of a surface  */
+#define	STRIPPIXELS	(32 * XS * YS)	/*  drawn for one, at most  */
+#define	ROWCOST		8		/*  a polygon's row, in pixels  */
 
-/*  Attributes of a vertex, interpolated:  */
+/*  Attributes of a vertex, interpolated; the first NFLAT are a polygon's or
+    line's last vertex's with shademodel(FLAT):  */
 enum { A_R, A_G, A_B, A_A, A_CI, A_S, A_T, A_Q, A_FOG, NATTR };
+#define	NFLAT	(A_CI + 1)
 
 struct vtx {
 	float	x, y, z, w;		/*  clip coordinates  */
@@ -103,6 +109,23 @@ enum prim { P_NONE, P_POINT, P_LINE, P_CLOSED, P_POLY, P_OLDPOLY, P_TMESH,
 /*  The planes that an IMP bank register selects:  */
 enum plane { PL_NONE, PL_A, PL_B, PL_Z, PL_AUX, PL_WID, PL_WID2, PL_OVA,
 	PL_OVB, PL_ZCOL };
+
+/*  polymode()  */
+enum { PYM_FILL = 1, PYM_POINT, PYM_LINE, PYM_HOLLOW };
+
+/*  polysmooth()  */
+enum { PYSM_OFF, PYSM_ON, PYSM_SHRINK };
+
+/*  One patch of a NURBS surface: what it gives, and its control points.  */
+enum { M_POS, M_TEX, M_COLOR, NMAPS };
+
+struct patch {
+	int	on, rational;
+	int	uo, vo;			/*  orders  */
+	int	n;			/*  points received  */
+	float	p[MAXORDER * MAXORDER][5];
+	float	u[2], v[2];		/*  offset and scale, to 0..1  */
+};
 
 struct light {
 	float	col[3], pos[4], dir[3], exp, spread;
@@ -142,7 +165,7 @@ struct vcx {
 	uint32_t ls;
 	int	lsrep;
 	float	lw, ptsize;
-	int	zbuffer, cue, ptsmooth, lnsmooth;
+	int	zbuffer, cue, ptsmooth, lnsmooth, pysmooth;
 	int	fog;			/*  fogvertex()  */
 	float	fogd, fogc[3];
 	float	cr[8];			/*  lRGBrange(), lshaderange()  */
@@ -175,6 +198,11 @@ struct vcx {
 	    with which registers to go on (see dev_sgi_vgxgl_dma()):  */
 	uint32_t dma_pc, dma_gpr[32], dma_at, dma_r[32];
 	int	entry;
+
+	/*  NURBS surfaces: the maps, and the one whose points come next, or
+	    -1:  */
+	struct patch patch[NMAPS];
+	int	loading;
 
 	/*  Primitive assembly:  */
 	enum prim prim;
@@ -251,6 +279,12 @@ struct vgx_gl {
 
 	/*  To draw each pixel of a polygon and its outline once:  */
 	uint32_t	*stamp, once, nstamp;
+
+	/*  How fill() draws, if not every pixel in full; and how much work
+	    all drawing was, in pixels, about (those outside of the mask that
+	    take time count too):  */
+	enum { F_ALL, F_SHRINK, F_MARK, F_HOLLOW } fmode;
+	int64_t		filled;
 
 	/*  With a texture: its components, the environment, and how fast
 	    s, t and q change along x and y:  */
@@ -928,14 +962,94 @@ static int right_of(double x, double slope)
 	return to_int(c) + (c == x && slope >= 1);
 }
 
+/*  Where a polygon's edges cross a row, from the left.  */
+#define	MAXCROSS	32
+struct cross {
+	double	x;
+	float	z, a[NATTR];
+	int	ix;
+};
+
+static int crossings(const struct vtx *v, int n, float y, struct cross *cr)
+{
+	struct cross t;
+	int i, j, k, nc = 0;
+
+	for (i = 0; i < n; i++) {
+		const struct vtx *p = &v[i], *q = &v[(i + 1) % n];
+		float f;
+		if (p->sy > q->sy) {
+			const struct vtx *s = p; p = q; q = s;
+		}
+		if (!(p->sy <= y && q->sy > y) || nc >= MAXCROSS)
+			continue;
+		f = (y - p->sy) / (q->sy - p->sy);
+		t.x = p->sx + ((double) y - p->sy) *
+		    ((double) q->sx - p->sx) / ((double) q->sy - p->sy);
+		t.ix = right_of(t.x, ((double) q->sx - p->sx) /
+		    ((double) q->sy - p->sy));
+		t.z = p->sz + f * (q->sz - p->sz);
+		for (k = 0; k < NATTR; k++)
+			t.a[k] = p->a[k] + f * (q->a[k] - p->a[k]);
+		for (j = nc++; j > 0 && (cr[j - 1].x > t.x ||
+		    (cr[j - 1].x == t.x && cr[j - 1].ix > t.ix)); j--)
+			cr[j] = cr[j - 1];
+		cr[j] = t;
+	}
+	return nc;
+}
+
+/*  Of polymode(PYM_HOLLOW), is a filled pixel at the polygon's edge?  */
+static int at_edge(struct vgx_gl *g, int x, int y)
+{
+	struct vcx *c = g->c;
+	const uint32_t *p = &g->stamp[(YS - 1 - y) * XS + x];
+
+	return (x > c->mx0 && p[-1] != g->nstamp) ||
+	    (x < c->mx1 && p[1] != g->nstamp) ||
+	    (y > c->my0 && p[XS] != g->nstamp) ||
+	    (y < c->my1 && p[-XS] != g->nstamp);
+}
+
+/*  How far x, y is from the nearest edge, up to 1.  */
+static float edge_dist(const struct vtx *v, int n, int x, int y)
+{
+	float m = 1;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		const struct vtx *p = &v[i], *q = &v[(i + 1) % n];
+		float dx = q->sx - p->sx, dy = q->sy - p->sy;
+		float ex = x - p->sx, ey = y - p->sy, l = dx * dx + dy * dy;
+		float t = l > 0? (ex * dx + ey * dy) / l : 0, d;
+		t = t > 0? (t < 1? t : 1) : 0;
+		d = hypotf(ex - t * dx, ey - t * dy);
+		if (d < m)
+			m = d;
+	}
+	return m;
+}
+
+/*  A pixel in a polygon that isn't just filled.  */
+static void fill_pixel(struct vgx_gl *g, const struct vtx *v, int n, int x,
+	int y, float z, const float *a)
+{
+	if (g->fmode == F_MARK)
+		g->stamp[(YS - 1 - y) * XS + x] = g->nstamp;
+	else if (g->fmode == F_SHRINK)
+		plot_cov(g, x, y, z, a, edge_dist(v, n, x, y));
+	else if (at_edge(g, x, y))
+		pixel(g, x, y, z, a);
+}
+
 /*  A polygon, convex or not, by its crossings of each row of pixel
     centres.  */
 static void fill(struct vgx_gl *g, struct vtx *v, int n)
 {
 	struct vcx *c = g->c;
-	struct cross { double x; float z, a[NATTR]; int ix; } cr[32], t;
+	struct cross cr[MAXCROSS];
 	float ymin = 1e9, ymax = -1e9;
-	int i, j, k, y, y0, y1;
+	int i, k, y, y0, y1;
 
 	if (n < 3)
 		return;
@@ -949,28 +1063,8 @@ static void fill(struct vgx_gl *g, struct vtx *v, int n)
 	y0 = ymin < c->my0? c->my0 : to_int(ceilf(ymin));
 	y1 = ymax > c->my1 + 1? c->my1 : to_int(ceilf(ymax)) - 1;
 	for (y = y0; y <= y1; y++) {
-		int nc = 0;
-		for (i = 0; i < n; i++) {
-			struct vtx *p = &v[i], *q = &v[(i + 1) % n];
-			float f;
-			if (p->sy > q->sy) {
-				struct vtx *s = p; p = q; q = s;
-			}
-			if (!(p->sy <= y && q->sy > y) || nc >= 32)
-				continue;
-			f = (y - p->sy) / (q->sy - p->sy);
-			t.x = p->sx + ((double) y - p->sy) *
-			    ((double) q->sx - p->sx) / ((double) q->sy - p->sy);
-			t.ix = right_of(t.x, ((double) q->sx - p->sx) /
-			    ((double) q->sy - p->sy));
-			t.z = p->sz + f * (q->sz - p->sz);
-			for (k = 0; k < NATTR; k++)
-				t.a[k] = p->a[k] + f * (q->a[k] - p->a[k]);
-			for (j = nc++; j > 0 && (cr[j - 1].x > t.x ||
-			    (cr[j - 1].x == t.x && cr[j - 1].ix > t.ix)); j--)
-				cr[j] = cr[j - 1];
-			cr[j] = t;
-		}
+		int nc = crossings(v, n, y, cr);
+		g->filled += ROWCOST;
 		for (i = 0; i + 1 < nc; i += 2) {
 			struct cross *l = &cr[i], *r = &cr[i + 1];
 			float dx = r->x - l->x, d[NATTR], a[NATTR], z, dz, o;
@@ -988,14 +1082,155 @@ static void fill(struct vgx_gl *g, struct vtx *v, int n)
 				a[k] = l->a[k] + d[k] * o;
 			}
 			for (x = x0; x <= x1; x++) {
-				if (patbit(c, x, y))
-					pixel(g, x, y, z, a);
+				if (g->fmode == F_MARK || patbit(c, x, y)) {
+					if (g->fmode == F_ALL)
+						pixel(g, x, y, z, a);
+					else
+						fill_pixel(g, v, n, x, y, z, a);
+				}
 				z += dz;
 				for (k = 0; k < NATTR; k++)
 					a[k] += d[k];
 			}
+			g->filled += x1 - x0 + 1;
 			dirty(g, x0, y, x1, y);
 		}
+	}
+}
+
+/*  A part of an edge, over dy of a row's height, from x0 to x1 (0 is the left
+    side of the first of the row's w pixels): what is to the right of it, as
+    the changes from each pixel to the next.  */
+static void edge_cover(double *d, int w, double x0, double x1, double dy)
+{
+	double x, e, h;
+	int i;
+
+	if (x0 > x1) {
+		x = x0; x0 = x1; x1 = x;
+	}
+	if (x0 >= w)
+		return;
+	if (x1 <= 0) {
+		d[0] += dy;
+		return;
+	}
+	h = x1 > x0? dy / (x1 - x0) : 0;
+	if (x0 < 0) {
+		d[0] += h * -x0;
+		dy -= h * -x0;
+		x0 = 0;
+	}
+	if (x1 > w)
+		x1 = w;
+	for (x = x0, i = (int) x0; i < w; i++, x = e) {
+		double part;
+		e = x1 < i + 1? x1 : i + 1;
+		part = h != 0? h * (e - x) : dy;
+		d[i] += part * (1 - ((x + e) / 2 - i));
+		d[i + 1] += part * ((x + e) / 2 - i);
+		if (e >= x1)
+			break;
+	}
+}
+
+/*
+ *  polysmooth(PYSM_ON):  each pixel that the polygon touches, with the part
+ *  of it (a square around its centre) that is covered.  Two polygons with a
+ *  common edge cover its pixels to 100% together, as the GL Programming Guide
+ *  (vol. II, 15.3.3) wants for blendfunction(BF_MIN_SA_MDA, BF_ONE).
+ *
+ *  Where the centre is outside, the colour and z are those of the nearest
+ *  place in the polygon, along the row (inferred).
+ */
+static void fill_smooth(struct vgx_gl *g, struct vtx *v, int n)
+{
+	struct vcx *c = g->c;
+	struct cross cr[MAXCROSS];
+	double d[XS + 1];
+	float ymin = 1e9, ymax = -1e9;
+	int i, k, x, y, y0, y1, w = c->mx1 - c->mx0 + 1;
+
+	if (n < 3 || w <= 0)
+		return;
+	for (i = 0; i < n; i++) {
+		if (!(fabsf(v[i].sx) < 1e6f && fabsf(v[i].sy) < 1e6f)) {
+			fill(g, v, n);
+			return;
+		}
+		if (v[i].sy < ymin) ymin = v[i].sy;
+		if (v[i].sy > ymax) ymax = v[i].sy;
+	}
+	raster_state(g);
+	if (g->tx_env != TV_NONE)
+		tex_slopes(g, v, n);
+	y0 = clampi((int) floorf(ymin + 0.5f), c->my0, YS);
+	y1 = clampi((int) ceilf(ymax - 0.5f), -1, c->my1);
+	memset(d, 0, (w + 1) * sizeof(d[0]));
+	for (y = y0; y <= y1; y++) {
+		double sum = 0, xmin = w, xmax = 0;
+		float cy = y;
+		int nc, x0, x1;
+
+		g->filled += ROWCOST;
+		for (i = 0; i < n; i++) {
+			const struct vtx *p = &v[i], *q = &v[(i + 1) % n];
+			double sign = 1, a, b, xa, xb, m;
+			if (p->sy > q->sy) {
+				const struct vtx *t = p; p = q; q = t;
+				sign = -1;
+			}
+			a = p->sy > y - 0.5? p->sy : y - 0.5;
+			b = q->sy < y + 0.5? q->sy : y + 0.5;
+			if (!(a < b))
+				continue;
+			m = ((double) q->sx - p->sx) / ((double) q->sy - p->sy);
+			xa = p->sx + (a - p->sy) * m + 0.5 - c->mx0;
+			xb = p->sx + (b - p->sy) * m + 0.5 - c->mx0;
+			if (xa < xmin) xmin = xa;
+			if (xb < xmin) xmin = xb;
+			if (xa > xmax) xmax = xa;
+			if (xb > xmax) xmax = xb;
+			edge_cover(d, w, xa, xb, sign * (b - a));
+		}
+		x0 = xmin > 0? (int) xmin : 0;
+		x1 = xmax < w? (int) xmax : w - 1;
+		if (x0 > x1)
+			continue;
+
+		/*  The last row that crosses the polygon, or the first:  */
+		if (cy >= ymax) cy = nextafterf(ymax, ymin);
+		if (cy < ymin) cy = ymin;
+		nc = crossings(v, n, cy, cr);
+		for (x = x0; x <= x1; x++) {
+			float cov, best = 1e9, f = 0, a[NATTR], z;
+			struct cross *l = NULL;
+			sum += d[x];
+			cov = fabs(sum);
+			if (cov < 1.0f / 512 || !patbit(c, x + c->mx0, y))
+				continue;
+			for (i = 0; i + 1 < nc; i += 2) {
+				double px = x + c->mx0, len;
+				float o = px < cr[i].x? cr[i].x - px :
+				    px > cr[i + 1].x? px - cr[i + 1].x : 0;
+				if (l != NULL && o >= best)
+					continue;
+				best = o;
+				l = &cr[i];
+				len = l[1].x - l->x;
+				f = len > 0? (px - l->x) / len : 0;
+				f = f > 0? (f < 1? f : 1) : 0;
+			}
+			if (l == NULL)
+				continue;
+			z = l->z + f * (l[1].z - l->z);
+			for (k = 0; k < NATTR; k++)
+				a[k] = l->a[k] + f * (l[1].a[k] - l->a[k]);
+			plot_cov(g, x + c->mx0, y, z, a, cov > 0.999f? 1 : cov);
+		}
+		/*  (edge_cover() changed no others)  */
+		memset(d + x0, 0, (x1 - x0 + 2) * sizeof(d[0]));
+		g->filled += x1 - x0 + 1;
 	}
 }
 
@@ -1038,6 +1273,7 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 		n = to_int(steep? floorf(q->sy + 0.5f) - floorf(y0 + 0.5f) :
 		    floorf(q->sx + 0.5f) - floorf(x0 + 0.5f)) - 1;
 	}
+	g->filled += n + 1;
 	for (i = 0; i <= n; i++) {
 		float f = n? (float) i / n : 0;
 		if (smooth) {
@@ -1073,6 +1309,8 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 		k1 = (steep? c->mx1 - x : c->my1 - y);
 		if (k0 < -(w / 2)) k0 = -(w / 2);
 		if (k1 > w - w / 2 - 1) k1 = w - w / 2 - 1;
+		if (k1 >= k0)
+			g->filled += k1 - k0 + 1;
 		for (k = k0; k <= k1; k++)
 			plot(g, steep? x + k : x, steep? y : y + k,
 			    p->sz + f * (q->sz - p->sz), a);
@@ -1095,6 +1333,8 @@ static void point(struct vgx_gl *g, struct vtx *p)
 		y0 = clampi(to_int(floorf(p->sy - r)), c->my0, YS);
 		x1 = clampi(to_int(ceilf(p->sx + r)), -1, c->mx1);
 		y1 = clampi(to_int(ceilf(p->sy + r)), -1, c->my1);
+		if (x1 >= x0 && y1 >= y0)
+			g->filled += (int64_t) (x1 - x0 + 1) * (y1 - y0 + 1);
 		for (y = y0; y <= y1; y++)
 			for (x = x0; x <= x1; x++) {
 				float d = r + 0.5f - hypotf(x - p->sx,
@@ -1108,6 +1348,8 @@ static void point(struct vgx_gl *g, struct vtx *p)
 	y1 = clampi(y0 + w / 2, -1, c->my1);
 	x0 = clampi(x0 - (w - 1) / 2, c->mx0, XS);
 	y0 = clampi(y0 - (w - 1) / 2, c->my0, YS);
+	if (x1 >= x0 && y1 >= y0)
+		g->filled += (int64_t) (x1 - x0 + 1) * (y1 - y0 + 1);
 	for (y = y0; y <= y1; y++)
 		for (x = x0; x <= x1; x++)
 			plot(g, x, y, p->sz, p->a);
@@ -1510,7 +1752,7 @@ static void do_line(struct vgx_gl *g, const struct vtx *pp,
 	int k;
 
 	if (c->flat)
-		memcpy(p.a, q.a, sizeof(p.a));
+		memcpy(p.a, q.a, NFLAT * sizeof(float));
 	for (k = 0; k < NCLIP(c); k++) {
 		if (!CLIPPED(c, k))
 			continue;
@@ -1588,7 +1830,7 @@ static void do_poly(struct vgx_gl *g, const struct vtx *pv, int n,
 	memcpy(b[0], pv, n * sizeof(struct vtx));
 	if (c->flat)
 		for (i = 0; i + 1 < n; i++)
-			memcpy(b[0][i].a, b[0][n - 1].a, sizeof(b[0][i].a)),
+			memcpy(b[0][i].a, b[0][n - 1].a, NFLAT * sizeof(float)),
 			memcpy(b[0][i].back, b[0][n - 1].back,
 			    sizeof(b[0][i].back));
 	for (k = 0; k < NCLIP(c) && n > 0; k++) {
@@ -1637,6 +1879,41 @@ static void do_poly(struct vgx_gl *g, const struct vtx *pv, int n,
 		}
 		return;
 	}
+	if (c->polymode == PYM_POINT) {
+		for (i = 0; i < n; i++)
+			point(g, &b[cur][i]);
+		return;
+	}
+	if (c->polymode == PYM_LINE) {
+		for (i = 0; i < n; i++)
+			line(g, &b[cur][i], &b[cur][(i + 1) % n]);
+		return;
+	}
+	if (c->polymode == PYM_HOLLOW) {
+		/*  (A VGX uses the stencil for this.)  */
+		if (++g->nstamp == 0)
+			g->nstamp = 1;
+		g->fmode = F_MARK;
+		fill(g, b[cur], n);
+		g->fmode = F_HOLLOW;
+		fill(g, b[cur], n);
+		g->fmode = F_ALL;
+		return;
+	}
+	if (c->pysmooth && !(c->rmode & 8)) {
+		/*  In RGB mode only.  An edge that is drawn already isn't
+		    drawn again (inferred).  */
+		outline = 0;
+		if (c->pysmooth == PYSM_ON) {
+			fill_smooth(g, b[cur], n);
+			return;
+		}
+		/*  PYSM_SHRINK: only the pixels that would be filled, less of
+		    those near an edge; and that of the triangles that the
+		    polygon is made of (polysmooth(3G), BUGS).  How much less is
+		    inferred: as if the edge were half a pixel further in.  */
+		g->fmode = F_SHRINK;
+	}
 	if (outline) {
 		if (++g->nstamp == 0)
 			g->nstamp = 1;
@@ -1653,6 +1930,7 @@ static void do_poly(struct vgx_gl *g, const struct vtx *pv, int n,
 		}
 	} else
 		fill(g, b[cur], n);
+	g->fmode = F_ALL;
 	if (outline) {
 		uint32_t ls = c->ls;
 		float lw = c->lw;
@@ -1732,7 +2010,7 @@ static void vertex(struct vgx_gl *g, float x, float y, float z, float w)
 		}
 		q[0] = c->tm[0]; q[1] = c->tm[1]; q[2] = v; q[3] = c->tm[2];
 		if (c->flat)
-			memcpy(q[3].a, v.a, sizeof(v.a));
+			memcpy(q[3].a, v.a, NFLAT * sizeof(float));
 		do_poly(g, q, 4, 0);
 		c->tm[0] = c->tm[2];
 		c->tm[1] = v;
@@ -2183,16 +2461,25 @@ static void readback(struct vgx_gl *g, const uint32_t *w, int n)
 	g->mem(g->extra, p, b, 4, 1);
 }
 
-/*  Floats go back in the GM's own format: the exponent 2 more and the
-    halfwords exchanged (libgl changes them back).  */
+/*  Floats go back in the GM's own format (the VAX's): the exponent 2 more
+    and the halfwords exchanged (libgl changes them back). There's no minus
+    zero in it: libgl makes a NaN of a sign bit with an exponent of 0.  */
 static void readback_f(struct vgx_gl *g, const float *f, int n)
 {
 	uint32_t w[16];
+	uint32_t e;
 	int i;
 
 	for (i = 0; i < n; i++) {
 		memcpy(&w[i], &f[i], 4);
-		if (w[i] & 0x7f800000)
+		e = (w[i] >> 23) & 0xff;
+		if (f[i] != f[i])
+			w[i] = 0x80000000;
+		else if (e == 0)
+			w[i] = 0;
+		else if (e > 253)
+			w[i] |= 0x7fffffff;
+		else
 			w[i] += 2 << 23;
 		w[i] = (w[i] << 16) | (w[i] >> 16);
 	}
@@ -2237,7 +2524,8 @@ static void cx_reset(struct vcx *c)
 	c->n[2] = 1;
 	c->att[0] = 1;
 	c->first = -1;
-	c->polymode = 1;
+	c->polymode = PYM_FILL;
+	c->loading = -1;
 	memset(c->pat, 0xff, sizeof(c->pat));
 	c->imp[0x19] = 0xffffffff;
 	c->imp[0x1f] = 0xf;
@@ -2426,6 +2714,205 @@ static void set_color(struct vcx *c, const float *f)
 		m->diffuse[3] = f[3] / 255;
 }
 
+/*
+ *  NURBS surfaces:  libgl's bgnsurface() to endsurface() cut the surface into
+ *  Bezier patches and each patch into strips and, at its sides and where it is
+ *  trimmed, meshes; the board works out the points on it.
+ *
+ *  A patch has up to three maps: its position, texture coordinates and
+ *  colour.  For each come 3e0 (the map, its orders in u and v), the control
+ *  points (410 to 428: 2 to 5 floats; v is the faster index) and 400 (the map,
+ *  and the offset and scale of u and v that make the patch's part 0 to 1).
+ *  408 with 2 or 4 says that there is a texture or a colour map, and with one
+ *  more than the map's number * 2, whether it is rational.  3f0 is a strip
+ *  between two values of v; 3f8 starts a mesh of single points u, v (410).
+ *  (From libgl's nurbsback.o, and gl.h.)
+ */
+static void map_start(struct vcx *c, const uint32_t *w)
+{
+	struct patch *m;
+
+	c->loading = -1;
+	if (w[0] >= NMAPS)
+		return;
+	m = &c->patch[w[0]];
+	m->n = m->uo = m->vo = 0;
+	if (w[1] < 1 || w[1] > MAXORDER || w[2] < 1 || w[2] > MAXORDER)
+		return;
+	m->uo = w[1];
+	m->vo = w[2];
+	m->u[0] = m->v[0] = 0;
+	m->u[1] = m->v[1] = 1;
+	c->loading = w[0];
+}
+
+static void map_point(struct vcx *c, const uint32_t *w, int n)
+{
+	struct patch *m;
+
+	if (c->loading < 0)
+		return;
+	m = &c->patch[c->loading];
+	memset(m->p[m->n], 0, sizeof(m->p[0]));
+	vec(m->p[m->n], w, n);
+	if (++m->n >= m->uo * m->vo)
+		c->loading = -1;
+}
+
+static void map_range(struct vcx *c, const uint32_t *w)
+{
+	if (w[0] < NMAPS) {
+		vec(c->patch[w[0]].u, w + 1, 2);
+		vec(c->patch[w[0]].v, w + 3, 2);
+	}
+}
+
+/*  No texture and colour map.  (Inferred: libgl doesn't turn them off, but
+    sends 408 0 0 before the first one of a surface, and 3e8 after it.)  */
+static void map_reset(struct vcx *c)
+{
+	c->patch[M_TEX].on = c->patch[M_COLOR].on = 0;
+	c->loading = -1;
+}
+
+static void map_param(struct vcx *c, const uint32_t *w)
+{
+	if (w[0] == 0)
+		map_reset(c);
+	else if (w[0] < 2 * NMAPS) {
+		if (w[0] & 1)
+			c->patch[w[0] / 2].rational = w[1] & 1;
+		else
+			c->patch[w[0] / 2].on = w[1] & 1;
+	}
+}
+
+/*  Bernstein's polynomials of an order at t, and their derivatives.  */
+static void bernstein(int order, float t, float *b, float *d)
+{
+	int i, k;
+
+	b[0] = 1;
+	d[0] = 0;
+	for (k = 1; k < order; k++) {
+		b[k] = 0;
+		for (i = k; i >= 0; i--) {	/*  order k, still in b[]  */
+			float l = i > 0? b[i - 1] : 0;
+			d[i] = k * (l - b[i]);
+			b[i] = (1 - t) * b[i] + t * l;
+		}
+	}
+}
+
+/*  r[0] a map's value at u, v, r[1] and r[2] how it changes along them.
+    (A trimmed patch's points can be a little outside of it.)  */
+static int map_eval(const struct patch *m, float u, float v, float r[3][5])
+{
+	float bu[MAXORDER], du[MAXORDER], bv[MAXORDER], dv[MAXORDER];
+	int i, j, k;
+
+	memset(r, 0, 3 * sizeof(r[0]));
+	if (m->uo == 0 || m->n < m->uo * m->vo)
+		return 0;
+	bernstein(m->uo, u * m->u[1] + m->u[0], bu, du);
+	bernstein(m->vo, v * m->v[1] + m->v[0], bv, dv);
+	for (i = 0; i < m->uo; i++)
+		for (j = 0; j < m->vo; j++) {
+			const float *p = m->p[i * m->vo + j];
+			for (k = 0; k < 5; k++) {
+				r[0][k] += bu[i] * bv[j] * p[k];
+				r[1][k] += du[i] * bv[j] * p[k];
+				r[2][k] += bu[i] * dv[j] * p[k];
+			}
+		}
+	return 1;
+}
+
+/*  The normal is the product of the changes along u and v (inferred that it
+    isn't the other way round).  r[] is from map_eval(); 0 if there is none
+    here, such as at a pole.  */
+static int surf_normal(const struct patch *m, float r[3][5], float *n)
+{
+	float d[2][3], l;
+	int i, k;
+
+	for (i = 0; i < 2; i++)
+		for (k = 0; k < 3; k++)
+			d[i][k] = m->rational? r[i + 1][k] * r[0][3] -
+			    r[0][k] * r[i + 1][3] : r[i + 1][k];
+	for (k = 0; k < 3; k++)
+		n[k] = d[0][(k + 1) % 3] * d[1][(k + 2) % 3] -
+		    d[0][(k + 2) % 3] * d[1][(k + 1) % 3];
+	l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	if (!(l > 1e-12f && l < 1e30f))
+		return 0;
+	for (k = 0; k < 3; k++)
+		n[k] /= l;
+	return 1;
+}
+
+/*  A point of the surface: like t2f(), c4f(), n3f() and v4f() of what the
+    maps give there.  */
+static void surf_vertex(struct vgx_gl *g, float u, float v)
+{
+	struct vcx *c = g->c;
+	const struct patch *m = &c->patch[M_TEX];
+	float r[3][5], n[3], f[4], w;
+	int i;
+
+	if (m->on && map_eval(m, u, v, r)) {
+		w = m->rational && r[0][2] != 0? r[0][2] : 1;
+		c->st[0] = r[0][0] / w;
+		c->st[1] = r[0][1] / w;
+	}
+	m = &c->patch[M_COLOR];
+	if (m->on && map_eval(m, u, v, r)) {
+		w = m->rational && r[0][4] != 0? r[0][4] : 1;
+		for (i = 0; i < 4; i++)
+			f[i] = r[0][i] / w * 255;
+		set_color(c, f);
+	}
+	m = &c->patch[M_POS];
+	if (!map_eval(m, u, v, r))
+		return;
+	for (i = 0; i < 4; i++)
+		f[i] = i < 3 || m->rational? r[0][i] : 1;
+	i = surf_normal(m, r, n);
+	if (!i && m->u[1] != 0 && m->v[1] != 0) {
+		/*  A little nearer to the patch's middle (inferred):  */
+		float mu = (0.5f - m->u[0]) / m->u[1];
+		float mv = (0.5f - m->v[0]) / m->v[1];
+		map_eval(m, u + (mu - u) * 0.01f, v + (mv - v) * 0.01f, r);
+		i = surf_normal(m, r, n);
+	}
+	if (i)
+		normal(c, n);
+	c->litcol = 1;
+	vertex(g, f[0], f[1], f[2], f[3]);
+}
+
+/*  A strip: u, v, the next u, the next v, the step of u and how many.  libgl
+    goes from the larger v to the smaller.  The meshes that it makes itself
+    for a trimmed edge are counterclockwise in u and v, so the strips are too:
+    the side that the normal is on is the front.  */
+static void strip(struct vgx_gl *g, const uint32_t *w)
+{
+	float u = fl(w[0]), du = fl(w[4]);
+	int i, n = (int32_t) w[5];
+
+	if (n < 1 || n > MAXSTRIP)
+		return;
+	begin(g, P_TMESH);
+	g->filled = 0;
+	/*  (A surface that folds back on itself all the way could keep us busy
+	    for a very long time.)  */
+	for (i = 0; i <= n && g->filled < STRIPPIXELS; i++) {
+		surf_vertex(g, u + i * du, fl(w[1]));
+		surf_vertex(g, u + i * du, fl(w[3]));
+	}
+	end(g);
+}
+
 #define	S16HI(w)	((float) (int16_t) ((w) >> 16))
 #define	S16LO(w)	((float) (int16_t) (w))
 #define	I32(w)		((float) (int32_t) (w))
@@ -2532,6 +3019,18 @@ static int exec_draw(struct vgx_gl *g, int op, const uint32_t *w, int n)
 		    p[2] + fl(w[2])); break;
 	case 0x340: move_to(c, p[0] + I32(w[0]), p[1] + I32(w[1]),
 		    p[2] + I32(w[2])); break;
+
+	/*  A NURBS surface's control points, or 410 in a mesh or line:  */
+	case 0x3f8: begin(g, P_TMESH); break;
+	case 0x410:
+		if (c->loading < 0) {
+			surf_vertex(g, fl(w[0]), fl(w[1]));
+			break;
+		}
+		/*  FALLTHROUGH  */
+	case 0x418: case 0x420: case 0x428:
+		map_point(c, w, n);
+		break;
 
 	case 0x430: c->st[0] = fl(w[0]); c->st[1] = fl(w[1]); break;
 	case 0x438: c->st[0] = db(w); c->st[1] = db(w + 2); break;
@@ -2694,7 +3193,7 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x360: c->concave = w[0]; break;
 	case 0x368: c->subpixel = w[0]; break;
 	case 0x370: c->flat = fl(w[0]) != 0; break;
-	case 0x378: c->polymode = w[0]; break;
+	case 0x378: c->polymode = clampi(w[0], PYM_FILL, PYM_HOLLOW); break;
 	case 0x380:			/*  pick(), gselect()  */
 		if (fl(w[0]) != 0)
 			record_start(g, R_SELECT);
@@ -2749,6 +3248,15 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x3c0: c->ptsize = fl(w[0]); break;
 	case 0x3c8: c->lnsmooth = w[0] != 0; break;
 	case 0x3d0: c->ptsmooth = w[0] != 0; break;
+	/*  libgl sends PYSM_OFF while there is a texture or a polymode()  */
+	case 0x3d8: c->pysmooth = w[0] <= PYSM_SHRINK? w[0] : PYSM_OFF; break;
+
+	/*  NURBS surfaces:  */
+	case 0x3e0: map_start(c, w); break;
+	case 0x3e8: map_reset(c); break;
+	case 0x3f0: strip(g, w); break;
+	case 0x400: map_range(c, w); break;
+	case 0x408: map_param(c, w); break;
 
 	/*  Reading back:  */
 	case 0x498:
