@@ -1244,6 +1244,15 @@ static uint32_t ip12_enet_read(struct ip12_data *d, uint32_t off)
 	case ENET_SEEQ + 4 * SEEQ_TXCMD:
 		return d->seeq_txstat;
 	}
+
+	/*
+	 *  The 8003's station address can't be read.  The 80C03 has a
+	 *  collision counter there, and IRIX 5.3 takes a zero for one: then
+	 *  it uses the 80C03's other registers, which an 8003 doesn't have.
+	 */
+	if (off >= ENET_SEEQ && off < ENET_SEEQ + 4 * SEEQ_RXCMD)
+		return 0xff;
+
 	return d->hpc_reg[off >> 2];
 }
 
