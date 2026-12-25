@@ -25,7 +25,7 @@
  *  SUCH DAMAGE.
  *
  *
- *  COMMENT: SGI VGX graphics: the Graphics Manager's text console only
+ *  COMMENT: SGI VGX graphics: the Graphics Manager
  *
  *  The VGX ("Stapuft" in IRIX's package names, "bn" in its kernel) is the
  *  POWER Series' other graphics board set.  Its Graphics Manager, the GM3,
@@ -45,15 +45,14 @@
  *	    GM2 has 2 (gt_intr()).
  *
  *	o)  grcond doesn't load the GM's microcode (gm3.u) with commands 48
- *	    and 49, but with requests in command 55: type 0 with 2036 bytes,
- *	    then type 6, as seen here.
+ *	    and 49, but with requests in command 55.  They are answered here
+ *	    as if done; the microcode isn't run.  Message 56 then says that
+ *	    it runs.
  *
- *  This is only what the PROM, sash and the kernel need for the console.
- *  Not done: anything that draws.  The requests of commands 51 and 55 are
- *  answered with an error (message 60, status -1): grcond then says "can't
- *  load GM operational ucode", and puts the textport back.  They, other
- *  commands, and accesses to the other registers, which read as 0, are
- *  logged ("sgi_vgx", warnings).
+ *  The words written to the pipe, and the GM's commands that come through
+ *  it, are done by dev_sgi_vgxgl.c.  Commands and registers that aren't done
+ *  are logged ("sgi_vgx").  With GXEMUL_VGX_TRACE=file in the environment,
+ *  all words written to the pipe go to that file.
  */
 
 #include <stdio.h>
@@ -80,6 +79,7 @@
 #define	VGX_REG_LENGTH		0x400000
 #define	VGX_REG_RESET		0x000
 #define	VGX_REG_TYPE		0x008
+#define	VGX_REG_PIPE		0x300000
 
 /*  The type register: FIFO not half full, running, not halted, and the
     GM3's controls and data FIFOs not half full; revision 0.  */
@@ -89,6 +89,8 @@
 #define	VGX_TYPE_CFIFO		0x08
 #define	VGX_TYPE_DFIFO		0x10
 
+#define	VGX_UCODE_GM		0x107	/*  gm3.u: an a.out file  */
+#define	VGX_SPANS		5
 #define	VGX_INTR_STATUS		5	/*  GM3 to host  */
 
 #define	GMCOMM_ADDR		0x1000
@@ -109,10 +111,36 @@
 #define	GMCMD_START		54
 #define	GMCMD_GENERIC		55
 
+#define	GMMSG_CXWAKE		55	/*  data: a mask of contexts to wake  */
+#define	GMMSG_UCODEUP		56	/*  the microcode runs: graphics usable  */
 #define	GMMSG_CMDDATA		60	/*  data for the host, which waits  */
+
+/*  The requests of commands 51 and 55 (see vgx_request()):  */
+#define	GMREQ_LOAD		0
+#define	GMREQ_VERIFY		1
+#define	GMREQ_RDDATA		2
+#define	GMREQ_WRDATA		3
+#define	GMREQ_WAITDATA		4
+#define	GMREQ_DISPINFO		6
+#define	GMREQ_VIDEO		8
+
+#define	GM_REPLY_MAX		0x7f4	/*  data in a message  */
+#define	GM_MSGQ			32
+#define	GM_MSGQ_KEEP		8	/*  not for CXWAKE, which can wait  */
+#define	GM_UCODE_MAGIC		0xbeef	/*  gm3.u runs  */
+#define	GMSTAT_CURX		0x04
+#define	GMSTAT_CURY		0x08
+#define	GMSTAT_FEEDP		0x58	/*  each context's readback buffer  */
+#define	GMSTAT_RVSTATE		0xac
+#define	GMSTAT_DISPINFO		0xb0
+
+/*  Microcode kept, each up to:  */
+#define	VGX_NUCODE		64
+#define	VGX_UCODE_MAX		0x100000
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	VGX_START_TICKS		2
+#define	VGX_RETRACE_TICKS	41	/*  60 Hz, see dev_sgi_gm.c  */
 
 /*  The textport:  */
 #define	TX_COLS			80
@@ -130,6 +158,8 @@ struct sgi_vgx {
 	struct machine	*machine;
 	int		subsys;
 	struct vfb_data	*fb;
+	struct vgx_gl	*gl;
+	int		retrace_ticks;
 
 	int		running;	/*  the reset register's 1  */
 	int		start_ticks;	/*  to 0xbaad  */
@@ -137,11 +167,20 @@ struct sgi_vgx {
 	void		(*intr)(void *, int);
 	void		*intr_extra;
 
-	/*  A message that waits for the host to take the one before (the
-	    host sends one command at a time, so there is never more):  */
-	int		msg_pending;
-	uint32_t	msg_code, msg_len;
-	uint8_t		msg_data[12];
+	/*  Messages that wait for the host to take the one before:  */
+	int		msgq_head, msgq_n;
+	struct vgx_msg {
+		uint32_t	code, len;
+		uint8_t		data[GM_REPLY_MAX];
+	} msgq[GM_MSGQ];
+
+	/*  Microcode loaded (nothing runs it, but libgl reads it back):  */
+	struct vgx_ucode {
+		uint32_t	type, slot, size;
+		uint8_t		*data;
+	} ucode[VGX_NUCODE];
+	int		ucode_n;
+	int		ucode_ticks;	/*  to 0xbeef  */
 
 	/*  The textport:  */
 	int		tx_on;
@@ -509,32 +548,52 @@ static void tx_putc(struct sgi_vgx *d, int ch)
 static void vgx_msg(struct sgi_vgx *d, uint32_t code, const void *data,
 	uint32_t len)
 {
-	if (d->msg_pending)
+	struct vgx_msg *m;
+
+	if (d->msgq_n >= GM_MSGQ) {
 		debugmsg(d->subsys, "", VERBOSITY_ERROR,
-		    "message %i lost", (int) d->msg_code);
-	d->msg_pending = 1;
-	d->msg_code = code;
-	d->msg_len = len;
+		    "message %i lost: the host may wait for it for ever",
+		    (int) code);
+		return;
+	}
+	m = &d->msgq[(d->msgq_head + d->msgq_n++) % GM_MSGQ];
+	m->code = code;
+	m->len = len;
 	if (len > 0)
-		memcpy(d->msg_data, data, len);
+		memcpy(m->data, data, len);
+}
+
+static void vgx_gl_mem(void *extra, uint32_t paddr, void *buf, size_t len,
+	int writeflag)
+{
+	vgx_mem((struct sgi_vgx *) extra, paddr, buf, len, writeflag);
+}
+
+static void vgx_gl_msg(void *extra, uint32_t code, const void *data,
+	uint32_t len)
+{
+	vgx_msg((struct sgi_vgx *) extra, code, data, len);
 }
 
 /*  Gives the host the message, when it has taken the one before.  */
 static void vgx_msg_deliver(struct sgi_vgx *d)
 {
 	uint32_t a = GMCOMM_ADDR + GMCOMM_MSG;
+	struct vgx_msg *m = &d->msgq[d->msgq_head];
 
-	if (!d->msg_pending || vgx_rd32(d, a) != 0)
+	if (d->msgq_n == 0 || vgx_rd32(d, a) != 0)
 		return;
 
-	d->msg_pending = 0;
-	vgx_wr32(d, a + 4, d->msg_code);
-	vgx_wr32(d, a + 8, d->msg_len);
-	if (d->msg_len > 0)
-		vgx_mem(d, a + 12, d->msg_data, d->msg_len, 1);
+	d->msgq_head = (d->msgq_head + 1) % GM_MSGQ;
+	d->msgq_n --;
+	vgx_wr32(d, a + 4, m->code);
+	vgx_wr32(d, a + 8, m->len);
+	if (m->len > 0)
+		vgx_mem(d, a + 12, m->data, m->len, 1);
 	vgx_wr32(d, a, 1);
-	debugmsg(d->subsys, "", VERBOSITY_DEBUG, "message %i to the host",
-	    (int) d->msg_code);
+	if (m->code != GMMSG_CXWAKE)
+		debugmsg(d->subsys, "", VERBOSITY_DEBUG, "message %i to the host",
+	    (int) m->code);
 	d->intr(d->intr_extra, VGX_INTR_STATUS);
 }
 
@@ -542,6 +601,128 @@ static void vgx_msg_deliver(struct sgi_vgx *d)
 /*****************************************************************************/
 /*  Commands  */
 
+
+/*  The place of microcode type, slot; made if there is none.  */
+static struct vgx_ucode *vgx_ucode_find(struct sgi_vgx *d, uint32_t type,
+	uint32_t slot, int make)
+{
+	struct vgx_ucode *u;
+	int i;
+
+	for (i = 0; i < d->ucode_n; i++)
+		if (d->ucode[i].type == type && d->ucode[i].slot == slot)
+			return &d->ucode[i];
+	if (!make || d->ucode_n >= VGX_NUCODE)
+		return NULL;
+	u = &d->ucode[d->ucode_n++];
+	memset(u, 0, sizeof(*u));
+	u->type = type;
+	u->slot = slot;
+	return u;
+}
+
+/*  gm_dispinfo_t: hwmask (1: a screen 0), screens, and each screen's x and
+    y size, spans and 1 for no alpha planes.  Also in the status block, from
+    where the kernel sets up its lists of the texture memory.  */
+static const uint32_t vgx_dispinfo[6] = { 1, 1, VGX_XSIZE, VGX_YSIZE,
+	VGX_SPANS, 0 };
+
+/*
+ *  The requests of commands 51 and 55, from libgl's gl_loaducode(),
+ *  gl_verifyucode(), gl_rddata(), gl_wrdata(), gl_waitdata(),
+ *  gl_dispinfo() and gl_setgetvideo() (they use sgigsc 106).  Each has a
+ *  header of words and then data; [0] is the request.  The reply: [0] the
+ *  same, [1] the status, 0 if done, [2] and then the data from byte 12.
+ *
+ *	0  load microcode: [2] 20 + the data's length, [3] type, [4] place,
+ *	   [5] start address, [6] index and [7] count of elements, data.
+ *	   A last one with count 0 starts it.
+ *	1  read microcode back: as 0, [1] the length wanted.
+ *	2  read a board's register or memory: [1] length, [3] element size,
+ *	   [4] address, [5] count, [6] step.
+ *	3  write: the same, and data from [7].
+ *	4  wait for a register to have a value.
+ *	6  the display information: 72 bytes.
+ *	8  set, or get, a video register.
+ */
+static void vgx_request(struct sgi_vgx *d, uint32_t arg, uint32_t len)
+{
+	uint8_t reply[GM_REPLY_MAX];
+	uint32_t w[8], i, rlen = 12, n, ofs;
+	struct vgx_ucode *u;
+
+	memset(reply, 0, sizeof(reply));
+	for (i = 0; i < 8; i++)
+		w[i] = i * 4 < len? vgx_rd32(d, arg + 4 * i) : 0;
+	vgx_mem(d, arg, reply, 4, 0);
+
+	switch (w[0]) {
+
+	case GMREQ_LOAD:
+	case GMREQ_VERIFY:
+		n = w[0] == GMREQ_VERIFY? w[1] : len > 32? len - 32 : 0;
+		if (w[0] == GMREQ_LOAD && (w[7] == 0 || w[6] == 0))
+			debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode "
+			    "0x%x, place 0x%x: %s 0x%x", (int) w[3], (int) w[4],
+			    w[7] == 0? "start at" : "load", (int) w[5]);
+		if (w[7] == 0) {
+			if (w[0] == GMREQ_LOAD && w[3] == VGX_UCODE_GM)
+				d->ucode_ticks = VGX_START_TICKS;
+			break;
+		}
+		if (n > GM_REPLY_MAX - 12)
+			n = GM_REPLY_MAX - 12;
+		u = vgx_ucode_find(d, w[3], w[4], w[0] == GMREQ_LOAD);
+		if (u == NULL || w[6] >= VGX_UCODE_MAX)
+			break;
+		ofs = w[6] * (n / w[7]);
+		if (ofs >= VGX_UCODE_MAX)
+			break;
+		if (w[0] == GMREQ_VERIFY) {
+			if (ofs < u->size)
+				memcpy(reply + 12, u->data + ofs,
+				    n < u->size - ofs? n : u->size - ofs);
+			rlen = 12 + n;
+			break;
+		}
+		if (ofs + n > u->size) {
+			CHECK_ALLOCATION(u->data = realloc(u->data, ofs + n));
+			memset(u->data + u->size, 0, ofs + n - u->size);
+			u->size = ofs + n;
+		}
+		vgx_mem(d, arg + 32, u->data + ofs, n, 0);
+		break;
+
+	case GMREQ_RDDATA:
+		rlen = 12 + (w[1] < GM_REPLY_MAX - 12? w[1] :
+		    GM_REPLY_MAX - 12);
+		/*  FALLTHROUGH  */
+	case GMREQ_WRDATA:
+	case GMREQ_VIDEO:
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "request %i: %x %x "
+		    "%x %x %x %x %x", (int) w[0], w[1], w[2], w[3], w[4], w[5],
+		    w[6], w[7]);
+		break;
+
+	case GMREQ_WAITDATA:
+		break;
+
+	case GMREQ_DISPINFO:
+		for (i = 0; i < 24; i++)
+			reply[12 + i] = vgx_dispinfo[i / 4] >>
+			    (24 - 8 * (i & 3));
+		rlen = 12 + 72;
+		break;
+
+	default:
+		debugmsg(d->subsys, "", VERBOSITY_WARNING, "request %i "
+		    "(%i bytes: %x %x %x) not done", (int) w[0], (int) len,
+		    w[1], w[2], w[3]);
+		memset(reply + 4, 0xff, 4);
+	}
+
+	vgx_msg(d, GMMSG_CMDDATA, reply, rlen);
+}
 
 /*
  *  dev_sgi_vgx_doorbell():
@@ -551,7 +732,6 @@ static void vgx_msg_deliver(struct sgi_vgx *d)
 void dev_sgi_vgx_doorbell(struct sgi_vgx *d)
 {
 	uint32_t comm = GMCOMM_ADDR, cmd, len, i;
-	uint8_t reply[12];
 	char buf[2048];
 
 	if (!d->running || vgx_rd32(d, comm + GMCOMM_BUSY) == 0)
@@ -571,6 +751,7 @@ void dev_sgi_vgx_doorbell(struct sgi_vgx *d)
 		debugmsg(d->subsys, "", VERBOSITY_INFO,
 		    "textport on (monitor 0x%08x)",
 		    vgx_rd32(d, comm + GMCOMM_ARG));
+		dev_sgi_vgxgl_reset(d->gl);
 		tx_init(d);
 		vgx_wr32(d, comm + GMCOMM_TXOK, 1);
 		break;
@@ -591,14 +772,7 @@ void dev_sgi_vgx_doorbell(struct sgi_vgx *d)
 
 	case GMCMD_DIAG:
 	case GMCMD_GENERIC:
-		/*  The reply: the request's type, and -1, an error.  */
-		debugmsg(d->subsys, "", VERBOSITY_WARNING,
-		    "command %i (request %i, %i bytes) not done", (int) cmd,
-		    (int) vgx_rd32(d, comm + GMCOMM_ARG), (int) len);
-		memset(reply, 0, sizeof(reply));
-		vgx_mem(d, comm + GMCOMM_ARG, reply, 4, 0);
-		memset(reply + 4, 0xff, 4);
-		vgx_msg(d, GMMSG_CMDDATA, reply, sizeof(reply));
+		vgx_request(d, comm + GMCOMM_ARG, len);
 		break;
 
 	default:
@@ -622,13 +796,49 @@ void dev_sgi_vgx_doorbell(struct sgi_vgx *d)
  */
 void dev_sgi_vgx_tick(struct sgi_vgx *d)
 {
+	uint8_t b[4];
+	uint32_t w;
+	int i;
+
 	if (d->running && d->start_ticks > 0 && --d->start_ticks == 0) {
 		vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_ALIVE_MAGIC);
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "running");
 	}
+	if (d->running && d->ucode_ticks > 0 && --d->ucode_ticks == 0) {
+		vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_UCODE_MAGIC);
+		vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_RVSTATE, 1);
+		for (i = 0; i < 6; i++)
+			vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
+			    GMSTAT_DISPINFO + 4 * i, vgx_dispinfo[i]);
+		vgx_msg(d, GMMSG_UCODEUP, NULL, 0);
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
+	}
+	if (d->running && --d->retrace_ticks <= 0) {
+		d->retrace_ticks = VGX_RETRACE_TICKS;
+		if (d->msgq_n < GM_MSGQ - GM_MSGQ_KEEP &&
+		    (w = dev_sgi_vgxgl_retrace(d->gl)) != 0) {
+			for (i = 0; i < 4; i++)
+				b[i] = w >> (24 - 8 * i);
+			vgx_msg(d, GMMSG_CXWAKE, b, 4);
+		}
+	}
 	if (d->running)
 		vgx_msg_deliver(d);
-	tx_refresh(d);
+	if (!dev_sgi_vgxgl_flush(d->gl,
+	    (int32_t) vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURX),
+	    VGX_YSIZE - 1 - (int32_t) vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
+	    GMSTAT_CURY)))
+		tx_refresh(d);
+}
+
+/*
+ *  dev_sgi_vgx_dma():
+ *
+ *  A store that arms the vertex DMA.
+ */
+void dev_sgi_vgx_dma(struct cpu *cpu, struct sgi_vgx *d)
+{
+	dev_sgi_vgxgl_dma(d->gl, cpu);
 }
 
 DEVICE_ACCESS(sgi_vgx)
@@ -647,7 +857,10 @@ DEVICE_ACCESS(sgi_vgx)
 		for (i = 0; i < len; i++)
 			v = (v << 8) | data[i];
 		v <<= 8 * (4 - len - (relative_addr & 3));
-
+		if (offset >= VGX_REG_PIPE) {
+			dev_sgi_vgxgl_write(d->gl, offset - VGX_REG_PIPE, v);
+			return 1;
+		}
 		if (offset != VGX_REG_RESET) {
 			debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_WARNING,
 			    "write to 0x%06x: 0x%08x", offset, v);
@@ -655,10 +868,12 @@ DEVICE_ACCESS(sgi_vgx)
 		}
 		debugmsg_cpu(cpu, d->subsys, "", VERBOSITY_INFO,
 		    "reset register: %i", (int) (v & 1));
-		if (!(v & 1))
-			d->msg_pending = 0;
+		if (!(v & 1)) {
+			d->msgq_n = 0;
+			dev_sgi_vgxgl_reset(d->gl);
+		}
 		if (!(v & 1) || !d->running)
-			d->start_ticks = 0;
+			d->start_ticks = d->ucode_ticks = 0;
 		d->running = v & 1;
 		return 1;
 	}
@@ -704,6 +919,8 @@ struct sgi_vgx *dev_sgi_vgx_init(struct machine *machine, struct memory *mem,
 
 	d->fb = dev_fb_init(machine, mem, VGX_FAKE_FB_ADDRESS, VFB_GENERIC,
 	    VGX_XSIZE, VGX_YSIZE, VGX_XSIZE, VGX_YSIZE, 24, "SGI VGX");
+	d->gl = dev_sgi_vgxgl_init(d->fb, d->subsys, d, vgx_gl_mem,
+	    vgx_gl_msg);
 	memory_device_register(mem, "sgi_vgx", baseaddr, length,
 	    dev_sgi_vgx_access, d, DM_DEFAULT, NULL);
 

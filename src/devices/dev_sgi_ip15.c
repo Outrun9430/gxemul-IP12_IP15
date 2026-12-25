@@ -2145,7 +2145,9 @@ DEVICE_ACCESS(sgi_ip15_gtdma)
 {
 	struct ip15_data *d = (struct ip15_data *) extra;
 
-	if (writeflag == MEM_WRITE)
+	if (writeflag == MEM_WRITE && d->vgx != NULL)
+		dev_sgi_vgx_dma(cpu, d->vgx);
+	else if (writeflag == MEM_WRITE)
 		dev_sgi_gm_gtdma(cpu, d->gm);
 	else
 		memset(data, 0, len);
@@ -2413,7 +2415,7 @@ int dev_sgi_ip15_init(struct machine *machine, struct memory *mem,
 		memory_device_register(mem, "sgi_ip15_gfx", IP15_GFX_BASE,
 		    IP15_GFX_LENGTH, dev_sgi_ip15_empty_access, d, DM_DEFAULT,
 		    NULL);
-	if (d->gm != NULL)
+	if (d->gm != NULL || d->vgx != NULL)
 		memory_device_register(mem, "sgi_ip15_gtdma", IP15_GTDMA_BASE,
 		    IP15_GTDMA_LENGTH, dev_sgi_ip15_gtdma_access, d,
 		    DM_DEFAULT, NULL);

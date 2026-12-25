@@ -63,7 +63,8 @@ Detailed notes, configurations and known problems: [doc/machine_sgi_ip6.html](do
 | GL lighting: specular highlights, local lights with attenuation, local viewer, `lmcolor()` | Works in RGB mode and in colour map mode (there with infinite lights), for text too |
 | Pixel, z-buffer and overlay plane reads, drawing into z (`zdraw()`), z-tested text, image transfers (`lrectwrite()`, `writepixels()`, `writeRGB()`, rectcopy) with `rectzoom()`, `mapcolor` recolouring | Works; `feedback()` with its record layout partly inferred; some other readbacks are missing |
 | 8254 CPU speed timing: 40 MHz on every CPU, also after a reboot from IRIX | Works |
-| VME boards (bus is empty), VGX graphics, the GT's own GM/GE/RE processors | Not emulated |
+| VGX graphics instead of the GT (`"graphics": "vgx"`; needs a disk with the VGX's files) | Partial: textport, 4Sight, GL demos, textures, drawn at a high level; not compared with a real VGX |
+| VME boards (bus is empty), the GT's and VGX's own processors | Not emulated |
 | Data cache contents (the PROM data cache tests pass) | Works |
 | Instruction cache contents (the PROM I-cache test passes) | Works |
 

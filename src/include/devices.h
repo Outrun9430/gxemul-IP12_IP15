@@ -697,6 +697,18 @@ struct sgi_vgx *dev_sgi_vgx_init(struct machine *machine, struct memory *mem,
 	void *intr_extra);
 void dev_sgi_vgx_doorbell(struct sgi_vgx *d);
 void dev_sgi_vgx_tick(struct sgi_vgx *d);
+void dev_sgi_vgx_dma(struct cpu *cpu, struct sgi_vgx *d);
+
+/*  dev_sgi_vgxgl.c:  */
+struct vgx_gl;
+struct vgx_gl *dev_sgi_vgxgl_init(struct vfb_data *fb, int subsys,
+	void *extra, void (*mem)(void *, uint32_t, void *, size_t, int),
+	void (*msg)(void *, uint32_t, const void *, uint32_t));
+void dev_sgi_vgxgl_reset(struct vgx_gl *g);
+void dev_sgi_vgxgl_write(struct vgx_gl *g, uint32_t ofs, uint32_t v);
+void dev_sgi_vgxgl_dma(struct vgx_gl *g, struct cpu *cpu);
+int dev_sgi_vgxgl_flush(struct vgx_gl *g, int cx, int cy);
+uint32_t dev_sgi_vgxgl_retrace(struct vgx_gl *g);
 
 /*  dev_sgi_kbd.c:  */
 struct sgi_kbd_data;

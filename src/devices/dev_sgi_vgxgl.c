@@ -1,0 +1,3395 @@
+/*
+ *  Copyright (C) 2026  Antoni Sawicki.  All rights reserved.
+ *
+ *  Redistribution and use in source and binary forms, with or without
+ *  modification, are permitted provided that the following conditions are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *  2. Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *  3. The name of the author may not be used to endorse or promote products
+ *     derived from this software without specific prior written permission.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ *  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ *  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ *  ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ *  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ *  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ *  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ *  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ *  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ *  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ *  SUCH DAMAGE.
+ *
+ *
+ *
+ *  COMMENT: SGI VGX graphics: the pipe, by high-level emulation
+ *
+ *  dev_sgi_vgx.c has the Graphics Manager and the registers; it gives this
+ *  file every word written to the pipe.  Nothing runs the microcode of the
+ *  Geometry Engines, the raster managers (IMP) or the span processors: this
+ *  does what the commands of IRIX 3.3.2's libgl (STAPUFTIP7GT) and kernel
+ *  (bn_dev) mean, found by reading those two.  "Inferred" says that a
+ *  meaning is guessed from its use.
+ *
+ *  A command is a store to the pipe's address + op (op < 0x800, 8 bytes
+ *  apart); the word stored is its first argument.  Further arguments are
+ *  stored to the pipe + 0x800.
+ *
+ *  The frame buffer, as libgl sees it: two banks, A and B, of 32 bits (RGB
+ *  and alpha, or a colour index in the low 12 bits), 24 bits of z, 4 aux
+ *  planes (popup menus, overlay, underlay) and window ID planes.  The IMP
+ *  registers 0x22 to 0x24 say which planes the first, second and third
+ *  write of the IMP's program for a pixel goes to.
+ *
+ *  Screen coordinates here: x from the left, y from the bottom.
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cpu.h"
+#include "device.h"
+#include "devices.h"
+#include "machine.h"
+#include "memory.h"
+#include "misc.h"
+
+void mips32_pc_to_pointers(struct cpu *cpu);
+void mips_pc_to_pointers(struct cpu *cpu);
+
+#define	XS		1280
+#define	YS		1024
+#define	NCX		16
+#define	CMAPSIZE	4096
+#define	NSTACK		40
+#define	MAXPOLY		260
+#define	CURSOR		64
+#define	GMBUF		1024
+#define	GMSTAT_FEEDP	(0x1000 + 0x1400 + 0x58)  /*  readback buffers  */
+#define	GMSTAT_PICKREADY (0x1000 + 0x1400 + 0x10)
+#define	GMMSG_FEEDBACK	61
+#define	GMMSG_COPYDONE	66
+#define	MAXNAMES	999		/*  inferred: as on the GT  */
+#define	RECPART		4080		/*  sent at once  */
+#define	RECMAX		(8 << 20)
+#define	MAXLIGHTS	32
+#define	ZMIN		(-0x800000)
+#define	ZMAX		0x7fffff
+#define	TEXBANK		0x20000		/*  words, more than enough  */
+#define	NIMP		0x800		/*  instructions of IMP microcode  */
+
+/*  Attributes of a vertex, interpolated:  */
+enum { A_R, A_G, A_B, A_A, A_CI, A_S, A_T, A_Q, A_FOG, NATTR };
+
+struct vtx {
+	float	x, y, z, w;		/*  clip coordinates  */
+	float	a[NATTR];
+	float	back[5];		/*  the other side's r,g,b,a,index  */
+	float	cd[6];			/*  distances to clipplane()s  */
+	float	sx, sy, sz;		/*  screen  */
+};
+
+enum record { R_NONE, R_SELECT, R_FEEDBACK, R_BBOX };
+
+enum prim { P_NONE, P_POINT, P_LINE, P_CLOSED, P_POLY, P_OLDPOLY, P_TMESH,
+	P_QSTRIP };
+
+/*  The planes that an IMP bank register selects:  */
+enum plane { PL_NONE, PL_A, PL_B, PL_Z, PL_AUX, PL_WID, PL_WID2, PL_OVA,
+	PL_OVB, PL_ZCOL };
+
+struct light {
+	float	col[3], pos[4], dir[3], exp, spread;
+	int	spot, next;
+};
+
+struct mat {
+	float	emission[3], ambient[3], diffuse[4], specular[3], shine;
+	float	ci[3];			/*  ambient, diffuse, specular  */
+};
+
+struct vcx {
+	int	wid;
+	uint32_t dispmode;
+
+	/*  Matrices, row vectors: v' = v * M  */
+	int	mm;			/*  mmode()  */
+	int	ci_last;		/*  the colour is an index  */
+	float	mv[NSTACK][16], proj[16], tex[16], total[16];
+	int	nmode;
+	int	mvp, total_ok;
+
+	/*  The viewport's centre and half sizes, and the screenmask; as the
+	    program gave them, relative to the window, in vp[] and mask[].  */
+	float	vcx, vcy, vhx, vhy, vzh, vzc;
+	int	mx0, my0, mx1, my1;
+	int	ox, oy;				/*  the window's origin  */
+	float	vp[4];
+	int	mask[4];
+
+	/*  Colours, 0 to 255:  */
+	float	col[4], ci, st[2];
+	float	n[3];			/*  the normal, in eye coordinates  */
+	int	flat, backface, frontface, concave, subpixel, polymode;
+	uint32_t rmode;
+	uint32_t pat[32];
+	uint32_t ls;
+	int	lsrep;
+	float	lw, ptsize;
+	int	zbuffer, cue, ptsmooth, lnsmooth;
+	int	fog;			/*  fogvertex()  */
+	float	fogd, fogc[3];
+	float	cr[8];			/*  lRGBrange(), lshaderange()  */
+
+	/*  Lighting:  */
+	int	lit, litcol, lmcolor, nlights, first, sel, localviewer;
+	int	twoside, backmat;
+	float	ambsum[3], att[3];
+	struct mat mat[2];
+	struct light light[32];
+	int	ltgt;
+
+	int	clip_on;
+	float	clip[6][4];
+
+	/*  Textures: texbind()'s, as commands 470 and 478 gave them, and where
+	    the kernel put it; texgen(), whose planes are in eye coordinates
+	    for TG_CONTOUR.  */
+	int	tx_on, tx_w, tx_h, tx_max, tx_entmin;
+	uint32_t tx_wrap, tx_base;
+	int	tg_on[2], tg_eye[2];
+	float	tg_plane[2][4];
+
+	/*  The IMP's registers and program, and where that starts.  (Each
+	    process loads its own at the same addresses.)  */
+	uint32_t imp[64];
+	uint32_t impcode[NIMP][2];
+
+	/*  Vertex DMA that was stopped: the arm, its registers, and where and
+	    with which registers to go on (see dev_sgi_vgxgl_dma()):  */
+	uint32_t dma_pc, dma_gpr[32], dma_at, dma_r[32];
+	int	entry;
+
+	/*  Primitive assembly:  */
+	enum prim prim;
+	struct vtx v[MAXPOLY], tm[3], first_v;
+	int	nv, tmn, tmp;
+	float	gpos[4];		/*  move(), draw(): object coord.  */
+	float	rpos[4];
+
+	/*  The character position, and the character being drawn:  */
+	float	cx, cy, cz, ceye[4];
+	int	cvalid;
+	int	ch_h, ch_wpr, ch_n;
+	float	ch_x, ch_y, ch_mx, ch_my;
+
+	/*  pixmode() and pixel transfers:  */
+	uint32_t pm[16];
+	float	pc[16];
+	int	px_on, px_x, px_y;
+	int	px_skip;		/*  bits at a row's start  */
+	int	px_cpos;		/*  writepixels()  */
+
+	/*  pick(), gselect(), feedback() and bbox2(); see record_end():  */
+	enum record rec;
+	int	hit, nnames;
+	uint16_t names[MAXNAMES];
+};
+
+/*  What they have recorded, on its way to the host; by context.  */
+struct recbuf {
+	uint8_t	*b;
+	int	n, size, pos, sent, busy, last;
+};
+
+struct vgx_gl {
+	struct vfb_data	*fb;
+	int		subsys;
+	void		*extra;
+	void		(*mem)(void *, uint32_t, void *, size_t, int);
+	void		(*msg)(void *, uint32_t, const void *, uint32_t);
+	FILE		*trace;		/*  for debugging  */
+
+	uint32_t	*pl[2];		/*  banks A and B  */
+	int32_t		*z;
+	uint8_t		*aux, *wid, *wid2;
+
+	uint8_t		cmap[CMAPSIZE][3], auxmap[16][3], curmap[4][3];
+	uint8_t		ovmap[256][3];
+	uint32_t	widmode[256];
+	int		cmap_dirty;
+
+	int		cx;		/*  the current context  */
+	struct vcx	*c;
+	struct vcx	cxs[NCX];
+
+	/*  The command being received:  */
+	int		op, n, want;
+	uint32_t	w[32];
+	uint8_t		count[0x100];	/*  words of each command  */
+
+	/*  Data for the GM (cursors), and the host's pages for a copy:  */
+	uint32_t	gmbuf[GMBUF], pages[GMBUF];
+	int		ngmbuf, npages;
+
+	uint32_t	*texram, texptr;	/*  and where data go  */
+
+	uint32_t	swap_wait;	/*  bit n: context n  */
+	struct recbuf	recbuf[NCX];
+
+	/*  What the raster state means, made when it has changed:  */
+	int		rs_ok;
+	int		nw;
+	enum plane	wr[3];
+	int		widtest, wid_cmp, ztest, zfunc, blend, atest;
+
+	/*  To draw each pixel of a polygon and its outline once:  */
+	uint32_t	*stamp, once, nstamp;
+
+	/*  With a texture: its components, the environment, and how fast
+	    s, t and q change along x and y:  */
+	int		tx_nc, tx_env, tx_lin[2];
+	float		tx_d[2][3];
+
+	/*  The screen:  */
+	int		shown;
+	int		dx0, dy0, dx1, dy1;	/*  y from the top here  */
+	uint8_t		cur[CURSOR][CURSOR];
+	int		cur_on, cur_drawn, cur_moved, cur_x, cur_y;
+	uint8_t		opwarned[0x100];
+};
+
+
+/*****************************************************************************/
+/*  Matrices  */
+
+
+static void m_ident(float *m)
+{
+	int i;
+
+	for (i = 0; i < 16; i++)
+		m[i] = i % 5 == 0;
+}
+
+/*  r = a * b  */
+static void m_mult(float *r, const float *a, const float *b)
+{
+	float t[16];
+	int i, j;
+
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++)
+			t[4 * i + j] = a[4 * i] * b[j] +
+			    a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j] +
+			    a[4 * i + 3] * b[12 + j];
+	memcpy(r, t, sizeof(t));
+}
+
+static void m_vec(float *r, const float *v, const float *m)
+{
+	float t[4];
+	int j;
+
+	for (j = 0; j < 4; j++)
+		t[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] +
+		    v[3] * m[12 + j];
+	memcpy(r, t, sizeof(t));
+}
+
+/*  The matrix that loadmatrix() and the like change:  */
+static float *cur_matrix(struct vcx *c)
+{
+	return c->mm == 1? c->proj : c->mm == 3? c->tex : c->mv[c->mvp];
+}
+
+static void pre_mult(struct vcx *c, const float *m)
+{
+	float *cm = cur_matrix(c);
+
+	m_mult(cm, m, cm);
+	c->total_ok = 0;
+}
+
+static void m_rot(struct vcx *c, int axis, float deg)
+{
+	float m[16], s = sin(deg * M_PI / 180), k = cos(deg * M_PI / 180);
+	int a = (axis + 1) % 3, b = (axis + 2) % 3;
+
+	m_ident(m);
+	m[4 * a + a] = m[4 * b + b] = k;
+	m[4 * a + b] = s;
+	m[4 * b + a] = -s;
+	pre_mult(c, m);
+}
+
+/*  The product of the matrices, and the one for normals: the inverse
+    transpose of the upper left of the ModelView matrix.  */
+static void m_update(struct vcx *c)
+{
+	const float *m = c->mv[c->mvp];
+
+	if (c->total_ok)
+		return;
+	c->total_ok = 1;
+	if (c->mm == 0)
+		memcpy(c->total, m, sizeof(c->total));
+	else
+		m_mult(c->total, m, c->proj);
+}
+
+/*  n3f(): the normal goes to eye coordinates by the inverse transpose of the
+    matrix, at once (inferred: crv() then multiplies the matrix by its own,
+    and the curve is still lit).  nmode(3G): unless told to always make it
+    unit length, the GL does so only if the matrix isn't orthonormal; that a
+    uniform scale is taken out is inferred.  */
+static void normal(struct vcx *c, const float *n)
+{
+	const float *m = c->mv[c->mvp];
+	float t[9], det, l[3], len = 0, s;
+	int i, j, ortho = 1;
+
+	for (i = 0; i < 3; i++)
+		for (j = 0; j < 3; j++) {
+			int i1 = (i + 1) % 3, i2 = (i + 2) % 3;
+			int j1 = (j + 1) % 3, j2 = (j + 2) % 3;
+			t[3 * i + j] = m[4 * i1 + j1] * m[4 * i2 + j2] -
+			    m[4 * i1 + j2] * m[4 * i2 + j1];
+		}
+	det = m[0] * t[0] + m[1] * t[1] + m[2] * t[2];
+	for (i = 0; i < 3; i++) {
+		int k = (i + 1) % 3;
+		float d = m[4 * i] * m[4 * k] + m[4 * i + 1] * m[4 * k + 1] +
+		    m[4 * i + 2] * m[4 * k + 2];
+		l[i] = m[4 * i] * m[4 * i] + m[4 * i + 1] * m[4 * i + 1] +
+		    m[4 * i + 2] * m[4 * i + 2];
+		if (fabsf(d) > 1e-3f * l[i])
+			ortho = 0;
+	}
+	if (fabsf(l[0] - l[1]) > 2e-3f * l[0] ||
+	    fabsf(l[0] - l[2]) > 2e-3f * l[0])
+		ortho = 0;
+	for (i = 0; i < 3; i++) {
+		c->n[i] = n[0] * t[i] + n[1] * t[3 + i] + n[2] * t[6 + i];
+		len += c->n[i] * c->n[i];
+	}
+	/*  The cofactors of a matrix with scale s are s * s times a
+	    rotation.  */
+	s = ortho && !c->nmode? l[0] : sqrtf(len);
+	if (det < 0)
+		s = -s;
+	for (i = 0; i < 3 && s != 0; i++)
+		c->n[i] /= s;
+}
+
+
+/*****************************************************************************/
+/*  Pixels  */
+
+
+static void dirty(struct vgx_gl *g, int x0, int y0, int x1, int y1)
+{
+	int t = YS - 1 - y1, b = YS - 1 - y0;
+
+	if (x0 < g->dx0) g->dx0 = x0;
+	if (x1 > g->dx1) g->dx1 = x1;
+	if (t < g->dy0) g->dy0 = t;
+	if (b > g->dy1) g->dy1 = b;
+}
+
+static void dirty_all(struct vgx_gl *g)
+{
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = XS - 1; g->dy1 = YS - 1;
+}
+
+static int clampi(int v, int lo, int hi)
+{
+	return v < lo? lo : v > hi? hi : v;
+}
+
+/*  A guest's coordinate, size or number: they can be anything, also inf or
+    not a number, which a cast alone must not get.  */
+static int to_int(double f)
+{
+	return f >= 1000000? 1000000 : f <= -1000000? -1000000 :
+	    f == f? (int) f : 0;
+}
+
+/*  The planes that a bank register's value v writes: bits 19 to 26, from
+    the values that libgl's drawmode(), frontbuffer(), backbuffer() and
+    zdraw() give; what else the bits do is not known.  */
+static enum plane plane_of(uint32_t v)
+{
+	switch ((v >> 19) & 0xff) {
+	case 0x01:	return PL_A;
+	case 0x05:	return PL_B;
+	case 0x09:			/*  zclear(), zdraw()  */
+	case 0x89:
+	case 0x88:	return PL_Z;
+	case 0x42:	return PL_AUX;
+	case 0x83:	return PL_WID;
+	case 0x03:	return PL_WID2;
+	case 0x81:	return PL_OVA;
+	case 0x85:	return PL_OVB;
+	}
+	return PL_NONE;
+}
+
+/*
+ *  The IMP runs a small program for each group of pixels: libgl loads one
+ *  that fits its zbuffer(), wmpack(), blendfunction(), frontbuffer() and so
+ *  on.  What the program writes is read from it: an instruction with 0x180
+ *  and without 0x400 in its second word writes the planes of bank register
+ *  0x22 + (bits 12-13), and with 0x580 it reads them: register 0x24's for
+ *  the z test, 0x22's for blending.  An instruction with 0x49 in bits
+ *  16 to 23 is the last.  (Inferred, from libgl's 70 programs.)
+ */
+enum { TV_NONE, TV_MODULATE, TV_BLEND, TV_DECAL };
+
+static void tex_state(struct vgx_gl *g)
+{
+	struct vcx *c = g->c;
+	uint32_t (*p)[2] = &c->impcode[0x94], a = p[0][0], b = p[1][0];
+	int i;
+
+	g->nw = 1;
+	g->wr[0] = plane_of(c->imp[0x22]);
+	g->ztest = c->imp[0x28] & 1;
+	if (g->ztest)
+		g->wr[g->nw++] = plane_of(c->imp[0x24]);
+	g->blend = c->impcode[0x80][1] != 0x003e0000;
+	g->atest = 0;
+	for (i = 0; i < 16; i++) {
+		if ((p[i][0] & 0xf00) == 0xe00)
+			g->atest = 1;
+		if ((p[i][1] & 0x00ff0000) == 0x00490000)
+			break;
+	}
+	g->tx_env = TV_MODULATE;
+	switch (a) {
+	case 0x00860004: g->tx_nc = 2; break;
+	case 0x00041d09: g->tx_nc = b == 0x000c0004? 4 : 3; break;
+	case 0x00a84d47:
+	case 0x00881d03:
+		g->tx_env = TV_BLEND;
+		g->tx_nc = p[2][0] == 0x00280d47? 2 : 1;
+		break;
+	case 0x00080d06:
+	case 0x80280e06:
+		g->tx_env = TV_DECAL;
+		g->tx_nc = b == 0x01c80cc9? 4 : 3;
+		break;
+	default: g->tx_nc = 1;
+	}
+	/*  Bilinear samples, for magnifying and for minifying:  */
+	g->tx_lin[0] = (c->impcode[c->entry][0] & 0xff) == 0x1c;
+	g->tx_lin[1] = (c->impcode[c->tx_entmin][0] & 0xff) == 0x1c;
+}
+
+static void raster_state(struct vgx_gl *g)
+{
+	struct vcx *c = g->c;
+	int i, e, wrote[4], rd[4], atest = 0;
+
+	if (g->rs_ok)
+		return;
+	g->rs_ok = 1;
+	memset(wrote, 0, sizeof(wrote));
+	memset(rd, 0, sizeof(rd));
+	for (e = c->entry, i = 0; i < 64 && e < NIMP; i++, e++) {
+		uint32_t w1 = g->c->impcode[e][1];
+		if (g->c->impcode[e][0] == 0x0e180e04)
+			atest = 1;	/*  afunction(0, AF_NOTEQUAL)  */
+		if ((w1 & 0x580) == 0x180)
+			wrote[(w1 >> 12) & 3] = 1;
+		if ((w1 & 0x580) == 0x580)
+			rd[(w1 >> 12) & 3] = 1;
+		if ((w1 & 0x00ff0000) == 0x00490000)
+			break;
+	}
+	g->atest = atest;
+	g->nw = 0;
+	for (i = 0; i < 3; i++)
+		if (wrote[i]) {
+			enum plane p = plane_of(c->imp[0x22 + i]);
+			if (p == PL_Z && i < 2)
+				p = PL_ZCOL;	/*  zdraw()  */
+			if (p != PL_NONE)
+				g->wr[g->nw++] = p;
+		}
+	g->widtest = (c->imp[0x28] & 4) && (c->imp[0x22] & 0x24800);
+	g->wid_cmp = c->wid;
+	g->ztest = rd[2] && (c->imp[0x28] & 1);
+	g->zfunc = c->imp[0x26] & 7;
+	g->blend = rd[0];
+	g->tx_env = TV_NONE;
+	if (c->tx_on)
+		tex_state(g);
+}
+
+static int z_pass(int f, int32_t z, int32_t old)
+{
+	return ((f & 1) && z < old) || ((f & 2) && z == old) ||
+	    ((f & 4) && z > old);
+}
+
+/*  blendfunction()'s factors, from IMP register 0x10: libgl's value for
+    each is in its table, see blendfunction().  */
+static float blend_f(int which, int inv, const float *s, const float *d,
+	int i, int src)
+{
+	float f;
+
+	switch (which) {
+	case 1:	f = src? d[i] : s[i]; break;
+	case 2: f = s[3]; break;
+	case 3: f = d[3]; break;
+	default: f = 0;
+	}
+	f /= 255;
+	return inv? 1 - f : f;
+}
+
+static uint32_t blend(struct vgx_gl *g, uint32_t new, uint32_t old)
+{
+	uint32_t r = g->c->imp[0x10], v = 0;
+	float s[4], d[4];
+	int i, sw, dw;
+
+	for (i = 0; i < 4; i++) {
+		s[i] = (new >> (8 * i)) & 0xff;
+		d[i] = (old >> (8 * i)) & 0xff;
+	}
+	sw = (r & 0x80)? 0 : (r & 0xe000) == 0x8000? 1 :
+	    (r & 0xe000) == 0x6000? 2 : 3;
+	dw = (r & 0x100)? 0 : ((r >> 18) & 0xf) == 1? 1 :
+	    ((r >> 18) & 0xf) == 7? 2 : 3;
+	for (i = 0; i < 4; i++) {
+		float fs, fd, x;
+		if ((r & 0xffffff) == 0x3c7020) {	/*  BF_MIN_SA_MDA  */
+			fs = s[3] < 255 - d[3]? s[3] / 255 : 1 - d[3] / 255;
+			fd = 1;
+		} else {
+			fs = blend_f(sw, r & 0x20, s, d, i, 1);
+			fd = blend_f(dw, r & 0x40, s, d, i, 0);
+		}
+		x = s[i] * fs + d[i] * fd + 0.5;
+		v |= (uint32_t) (x < 0? 0 : x > 255? 255 : x) << (8 * i);
+	}
+	return v;
+}
+
+static int patbit(struct vcx *c, int x, int y)
+{
+	return !(c->rmode & 0x20) ||
+	    ((c->pat[x & 31] >> (y & 31)) & 1);	/*  (transposed)  */
+}
+
+/*  One pixel: a value for each of the planes that the IMP writes.  */
+static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
+{
+	struct vcx *c = g->c;
+	int o = (YS - 1 - y) * XS + x, i;
+	uint32_t m, *p;
+
+	if (g->widtest && g->wid[o] != g->wid_cmp)
+		return;
+	if (g->once) {			/*  the pattern is the outline's too  */
+		if (g->stamp[o] == g->once || !patbit(c, x, y))
+			return;
+		g->stamp[o] = g->once;
+	}
+	if (g->ztest && !z_pass(g->zfunc, z, g->z[o]))
+		return;
+	for (i = 0; i < g->nw; i++)
+		switch (g->wr[i]) {
+		case PL_A:
+		case PL_B:
+			p = &g->pl[g->wr[i] == PL_B][o];
+			m = c->imp[0x19];
+			if (g->blend && !(c->rmode & 8))
+				*p = (*p & ~m) | (blend(g, v, *p) & m);
+			else
+				*p = (*p & ~m) | (v & m);
+			break;
+		case PL_OVA:
+		case PL_OVB:
+			p = &g->pl[g->wr[i] == PL_OVB][o];
+			m = c->imp[0x19] & 0xff000000;
+			*p = (*p & ~m) | ((v << 24) & m);
+			break;
+		case PL_Z:
+			if (c->imp[0x1c])
+				g->z[o] = z;
+			break;
+		case PL_ZCOL:
+			m = c->imp[0x19] & 0xffffff;
+			g->z[o] = (int32_t) (((g->z[o] & ~m) | (v & m)) << 8)
+			    >> 8;
+			break;
+		case PL_AUX:
+			m = c->imp[0x1f] & 0xf;
+			if ((m & 3) == 0 && v < 4)
+				v <<= 2;	/*  popup planes  */
+			g->aux[o] = (g->aux[o] & ~m) | (v & m);
+			break;
+		case PL_WID:
+			g->wid[o] = v;
+			break;
+		case PL_WID2:
+			g->wid2[o] = v;
+			break;
+		default:
+			break;
+		}
+}
+
+/*
+ *  Textures.  The kernel puts them in the texture RAM (a word per texel, all
+ *  levels, each with a border of one texel all round) and says where; the
+ *  bank and the way a word is used come with that (command 080).  A word is:
+ *  for 1 component that of the texel in the low 8 bits (and of its
+ *  neighbours to the right and above, in the others), for 2 intensity and
+ *  alpha in bits 0 and 8 (and the right neighbour's), else r, g, b and a from
+ *  bit 0 on.  (Found with a texture of numbered texels.)
+ */
+static uint32_t *tex_at(struct vgx_gl *g, uint32_t base, int o)
+{
+	return &g->texram[(base & ~(TEXBANK - 1)) | ((base + o) &
+	    (TEXBANK - 1))];
+}
+
+static int tex_wrap(int i, int n, int clamp)
+{
+	if (clamp)
+		return i < 0? 0 : i >= n? n - 1 : i;
+	return i & (n - 1);
+}
+
+static void tex_fetch(struct vgx_gl *g, int lev, int i, int j, float f,
+	float *t)
+{
+	struct vcx *c = g->c;
+	int o = 0, l, w = c->tx_w, h = c->tx_h;
+	uint32_t v;
+
+	for (l = 0; l < lev; l++) {
+		o += (w + 2) * (h + 2);
+		w = w > 1? w >> 1 : 1;
+		h = h > 1? h >> 1 : 1;
+	}
+	i = tex_wrap(i, w, c->tx_wrap & 0x04000000);
+	j = tex_wrap(j, h, c->tx_wrap & 0x00000500);
+	v = *tex_at(g, c->tx_base, o + (j + 1) * (w + 2) + i + 1);
+	if (g->tx_nc < 3) {
+		t[0] += f * (v & 0xff);
+		t[3] += f * (g->tx_nc == 2? (v >> 8) & 0xff : 255);
+	} else {
+		t[0] += f * (v & 0xff);
+		t[1] += f * ((v >> 8) & 0xff);
+		t[2] += f * ((v >> 16) & 0xff);
+		t[3] += f * (g->tx_nc == 4? v >> 24 : 255);
+	}
+}
+
+static void tex_level(struct vgx_gl *g, int lev, int lin, float s, float t,
+	float f, float *r)
+{
+	struct vcx *c = g->c;
+	int w = c->tx_w >> lev, h = c->tx_h >> lev, i, j;
+	float fi, fj;
+
+	s *= w > 0? w : 1;
+	t *= h > 0? h : 1;
+	if (lin)
+		s -= 0.5f, t -= 0.5f;
+	if (!(fabsf(s) < 1e6f && fabsf(t) < 1e6f))
+		s = t = 0;
+	i = (int) floorf(s); j = (int) floorf(t);
+	if (!lin) {
+		tex_fetch(g, lev, i, j, f, r);
+		return;
+	}
+	fi = s - i; fj = t - j;
+	tex_fetch(g, lev, i, j, f * (1 - fi) * (1 - fj), r);
+	tex_fetch(g, lev, i + 1, j, f * fi * (1 - fj), r);
+	tex_fetch(g, lev, i, j + 1, f * (1 - fi) * fj, r);
+	tex_fetch(g, lev, i + 1, j + 1, f * fi * fj, r);
+}
+
+/*  a[] a pixel's colour, before and after; s and t are over w there.  */
+static void texture(struct vgx_gl *g, float *a)
+{
+	struct vcx *c = g->c;
+	float iq = a[A_Q] != 0? 1 / a[A_Q] : 1, s = a[A_S] * iq, t = a[A_T] * iq;
+	float r[4] = { 0, 0, 0, 0 }, m = 0, lod;
+	int i, minify;
+
+	for (i = 0; i < 2; i++) {
+		float ds = (g->tx_d[i][0] - s * g->tx_d[i][2]) * iq * c->tx_w;
+		float dt = (g->tx_d[i][1] - t * g->tx_d[i][2]) * iq * c->tx_h;
+		if (ds * ds + dt * dt > m)
+			m = ds * ds + dt * dt;
+	}
+	minify = m > 1.0001f;
+	if (minify && c->tx_max > 0) {
+		lod = 0.5f * log2f(m);
+		if (lod > c->tx_max)
+			lod = c->tx_max;
+		if (c->tx_on == 3) {		/*  between two levels  */
+			int l = (int) lod;
+			lod -= l;
+			tex_level(g, l, g->tx_lin[1], s, t, 1 - lod, r);
+			if (lod > 0)
+				tex_level(g, l + 1, g->tx_lin[1], s, t, lod, r);
+		} else
+			tex_level(g, (int) (lod + 0.5f), g->tx_lin[1], s, t,
+			    1, r);
+	} else
+		tex_level(g, 0, g->tx_lin[minify], s, t, 1, r);
+
+	if (g->tx_nc < 3)
+		r[1] = r[2] = r[0];
+	for (i = 0; i < 4; i++)
+		r[i] /= 255;
+	switch (g->tx_env) {
+	case TV_MODULATE:
+		for (i = 0; i < 4; i++)
+			a[i] *= r[i];
+		break;
+	case TV_BLEND:
+		for (i = 0; i < 3; i++)
+			a[i] += r[i] * (((c->imp[8] >> (8 * i)) & 0xff) - a[i]);
+		a[A_A] *= r[3];
+		break;
+	case TV_DECAL:		/*  (libgl has multiplied r, g, b by a)  */
+		for (i = 0; i < 3; i++)
+			a[i] += 255 * r[i] - r[3] * a[i];
+		break;
+	}
+}
+
+/*  How s, t and q change over the polygon's plane; along a line, just by
+    its direction.  */
+static void tex_slopes(struct vgx_gl *g, const struct vtx *v, int n)
+{
+	static const int at[3] = { A_S, A_T, A_Q };
+	int i, k;
+
+	memset(g->tx_d, 0, sizeof(g->tx_d));
+	if (n == 2) {
+		float dx = v[1].sx - v[0].sx, dy = v[1].sy - v[0].sy;
+		float l = fabsf(dx) > fabsf(dy)? fabsf(dx) : fabsf(dy);
+		for (k = 0; k < 3 && l > 0; k++)
+			g->tx_d[0][k] = (v[1].a[at[k]] - v[0].a[at[k]]) / l;
+		return;
+	}
+	for (i = 1; i + 1 < n; i++) {
+		float x1 = v[i].sx - v[0].sx, y1 = v[i].sy - v[0].sy;
+		float x2 = v[i + 1].sx - v[0].sx, y2 = v[i + 1].sy - v[0].sy;
+		float d = x1 * y2 - x2 * y1;
+		if (fabsf(d) < 1e-3f)
+			continue;
+		for (k = 0; k < 3; k++) {
+			float a1 = v[i].a[at[k]] - v[0].a[at[k]];
+			float a2 = v[i + 1].a[at[k]] - v[0].a[at[k]];
+			g->tx_d[0][k] = (a1 * y2 - a2 * y1) / d;
+			g->tx_d[1][k] = (a2 * x1 - a1 * x2) / d;
+		}
+		return;
+	}
+}
+
+/*  One pixel: a[] its attributes (colours 0 to 255).  */
+static void pixel(struct vgx_gl *g, int x, int y, float zf, const float *a)
+{
+	float b[NATTR];
+	int32_t z = zf <= ZMIN? ZMIN : zf >= ZMAX? ZMAX : (int32_t)
+	    floorf(zf + 0.5f);
+	uint32_t v = 0;
+	int i;
+
+	if (g->tx_env != TV_NONE) {
+		memcpy(b, a, sizeof(b));
+		texture(g, b);
+		a = b;
+	}
+	if (g->atest && a[A_A] < 0.5f)
+		return;
+	if (g->c->rmode & 8)
+		v = a[A_CI] <= 0? 0 : (uint32_t) a[A_CI];
+	else if (g->c->fog) {
+		float f = a[A_FOG];
+		for (i = 0; i < 4; i++) {
+			float t = i < 3? a[i] + f * (g->c->fogc[i] - a[i]) :
+			    a[i];
+			v |= (uint32_t) (t <= 0? 0 : t >= 255? 255 :
+			    t + 0.5f) << (8 * i);
+		}
+	} else
+		for (i = 0; i < 4; i++)
+			v |= (uint32_t) (a[i] <= 0? 0 : a[i] >= 255? 255 :
+			    a[i] + 0.5f) << (8 * i);
+	pixel_v(g, x, y, z, v);
+}
+
+/*  depthcue() at screen z.  */
+static void cue(struct vcx *c, float z, float *a)
+{
+	int i;
+
+	if (!c->cue)
+		return;
+	if (z < c->cr[0]) z = c->cr[0];
+	if (z > c->cr[1]) z = c->cr[1];
+	if (c->rmode & 8)
+		a[A_CI] = c->cr[2] * z + c->cr[5];
+	else
+		for (i = 0; i < 3; i++)
+			a[i] = c->cr[2 + i] * z + c->cr[5 + i];
+}
+
+/*  A row of pixels with constant attributes.  */
+static void hline(struct vgx_gl *g, int x0, int x1, int y, float z,
+	const float *a)
+{
+	struct vcx *c = g->c;
+	int x;
+
+	if (y < c->my0 || y > c->my1)
+		return;
+	if (x0 < c->mx0) x0 = c->mx0;
+	if (x1 > c->mx1) x1 = c->mx1;
+	if (x0 > x1)
+		return;
+	for (x = x0; x <= x1; x++)
+		if (patbit(c, x, y))
+			pixel(g, x, y, z, a);
+	dirty(g, x0, y, x1, y);
+}
+
+static void plot(struct vgx_gl *g, int x, int y, float z, const float *a)
+{
+	struct vcx *c = g->c;
+
+	if (x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1)
+		return;
+	pixel(g, x, y, z, a);
+	dirty(g, x, y, x, y);
+}
+
+
+/*  A pixel of which linesmooth() or pntsmooth() covers a part: that scales
+    alpha, or becomes the low 4 bits of a colour index.  */
+static void plot_cov(struct vgx_gl *g, int x, int y, float z,
+	const float *a, float cov)
+{
+	float t[NATTR];
+
+	if (cov <= 0)
+		return;
+	memcpy(t, a, sizeof(t));
+	if (g->c->rmode & 8)
+	{
+		int i = (int) (cov * 15 + 0.5f);
+		if (i == 0)
+			return;
+		t[A_CI] = (float) (((int) t[A_CI] & ~15) | i);
+	} else
+		t[A_A] *= cov;
+	plot(g, x, y, z, t);
+}
+
+
+/*****************************************************************************/
+/*  Primitives in screen coordinates  */
+
+
+/*  Up to a pixel centre; what is meant to be halfway goes up.  */
+static float snap(float f)
+{
+	return floorf(f + 0.502f);
+}
+
+/*  The first pixel to the right of an edge's crossing with row y.  One that
+    the edge goes through belongs to the polygon with the point a little to
+    the right of the centre and (a little more) above.  */
+static int right_of(double x, double slope)
+{
+	double c = ceil(x);
+
+	return to_int(c) + (c == x && slope >= 1);
+}
+
+/*  A polygon, convex or not, by its crossings of each row of pixel
+    centres.  */
+static void fill(struct vgx_gl *g, struct vtx *v, int n)
+{
+	struct vcx *c = g->c;
+	struct cross { double x; float z, a[NATTR]; int ix; } cr[32], t;
+	float ymin = 1e9, ymax = -1e9;
+	int i, j, k, y, y0, y1;
+
+	if (n < 3)
+		return;
+	raster_state(g);
+	if (g->tx_env != TV_NONE)
+		tex_slopes(g, v, n);
+	for (i = 0; i < n; i++) {
+		if (v[i].sy < ymin) ymin = v[i].sy;
+		if (v[i].sy > ymax) ymax = v[i].sy;
+	}
+	y0 = ymin < c->my0? c->my0 : to_int(ceilf(ymin));
+	y1 = ymax > c->my1 + 1? c->my1 : to_int(ceilf(ymax)) - 1;
+	for (y = y0; y <= y1; y++) {
+		int nc = 0;
+		for (i = 0; i < n; i++) {
+			struct vtx *p = &v[i], *q = &v[(i + 1) % n];
+			float f;
+			if (p->sy > q->sy) {
+				struct vtx *s = p; p = q; q = s;
+			}
+			if (!(p->sy <= y && q->sy > y) || nc >= 32)
+				continue;
+			f = (y - p->sy) / (q->sy - p->sy);
+			t.x = p->sx + ((double) y - p->sy) *
+			    ((double) q->sx - p->sx) / ((double) q->sy - p->sy);
+			t.ix = right_of(t.x, ((double) q->sx - p->sx) /
+			    ((double) q->sy - p->sy));
+			t.z = p->sz + f * (q->sz - p->sz);
+			for (k = 0; k < NATTR; k++)
+				t.a[k] = p->a[k] + f * (q->a[k] - p->a[k]);
+			for (j = nc++; j > 0 && (cr[j - 1].x > t.x ||
+			    (cr[j - 1].x == t.x && cr[j - 1].ix > t.ix)); j--)
+				cr[j] = cr[j - 1];
+			cr[j] = t;
+		}
+		for (i = 0; i + 1 < nc; i += 2) {
+			struct cross *l = &cr[i], *r = &cr[i + 1];
+			float dx = r->x - l->x, d[NATTR], a[NATTR], z, dz, o;
+			int x0 = l->ix < c->mx0? c->mx0 : l->ix;
+			int x1 = r->ix > c->mx1 + 1? c->mx1 : r->ix - 1, x;
+			if (x0 > x1)
+				continue;
+			o = x0 - l->x;
+			dz = dx > 0? (r->z - l->z) / dx : 0;
+			z = l->z + dz * o;
+			if (dx <= 0)
+				dx = 1;
+			for (k = 0; k < NATTR; k++) {
+				d[k] = (r->a[k] - l->a[k]) / dx;
+				a[k] = l->a[k] + d[k] * o;
+			}
+			for (x = x0; x <= x1; x++) {
+				if (patbit(c, x, y))
+					pixel(g, x, y, z, a);
+				z += dz;
+				for (k = 0; k < NATTR; k++)
+					a[k] += d[k];
+			}
+			dirty(g, x0, y, x1, y);
+		}
+	}
+}
+
+/*  A line, both ends included.  The line style starts anew with each: that
+    is resetls(TRUE), the default (FALSE isn't done).  */
+static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
+{
+	struct vcx *c = g->c;
+	float x0 = p->sx, y0 = p->sy, dx = q->sx - x0, dy = q->sy - y0;
+	float l = fabsf(dx) > fabsf(dy)? fabsf(dx) : fabsf(dy), a[NATTR];
+	int i, k, k0, k1, n, w = to_int(c->lw + 0.5f);
+	int x, y, sx, sy, ex, ey, err;
+	int steep = fabsf(dy) > fabsf(dx);
+	int smooth = c->lnsmooth && (c->rmode & 2) && w <= 1;
+
+	if (w < 1) w = 1;
+	if (!(l <= 8 * XS))		/*  (or not a number)  */
+		return;
+	raster_state(g);
+	if (g->tx_env != TV_NONE) {
+		struct vtx e[2];
+		e[0] = *p; e[1] = *q;
+		tex_slopes(g, e, 2);
+	}
+	if (!smooth) {
+		x = to_int(floorf(x0 + 0.5f)); y = to_int(floorf(y0 + 0.5f));
+		ex = to_int(floorf(q->sx + 0.5f)) - x;
+		ey = to_int(floorf(q->sy + 0.5f)) - y;
+		sx = ex > 0? 1 : -1; sy = ey > 0? 1 : -1;
+		ex = abs(ex); ey = abs(ey);
+		n = ex > ey? ex : ey;
+		err = ex - ey;
+	} else {		/*  (without the right or top end)  */
+		if ((steep? dy : dx) < 0) {
+			struct vtx *t = p; p = q; q = t;
+			x0 = p->sx; y0 = p->sy; dx = -dx; dy = -dy;
+		}
+		x = y = sx = sy = ex = ey = err = 0;
+		l = steep? floorf(y0 + 0.5f) - y0 : floorf(x0 + 0.5f) - x0;
+		n = to_int(steep? floorf(q->sy + 0.5f) - floorf(y0 + 0.5f) :
+		    floorf(q->sx + 0.5f) - floorf(x0 + 0.5f)) - 1;
+	}
+	for (i = 0; i <= n; i++) {
+		float f = n? (float) i / n : 0;
+		if (smooth) {
+			f = (i + l) / (steep? dy : dx);
+			x = to_int(floorf(x0 + 0.5f)) + (steep? 0 : i);
+			y = to_int(floorf(y0 + 0.5f)) + (steep? i : 0);
+		} else if (i > 0) {	/*  Bresenham's  */
+			int e2 = 2 * err;
+			if (e2 >= -ey) { err -= ey; x += sx; }
+			if (e2 <= ex) { err += ex; y += sy; }
+		}
+		if (c->ls != 0xffff) {
+			int on = c->ls & (0x8000 >>	/*  bit 15 first  */
+			    ((i / c->lsrep) & 15));
+			if (!on)
+				continue;
+		}
+		for (k = 0; k < NATTR; k++)
+			a[k] = p->a[k] + f * (q->a[k] - p->a[k]);
+		if (smooth) {
+			float m = steep? x0 + f * dx : y0 + f * dy;
+			int im = to_int(floorf(m));
+			for (k = 0; k < 2; k++)
+				plot_cov(g, steep? im + k : x, steep? y :
+				    im + k, p->sz + f * (q->sz - p->sz), a,
+				    k? m - im : 1 - (m - im));
+			continue;
+		}
+		/*  Only what is in the mask of a wide line:  */
+		if (steep? y < c->my0 || y > c->my1 : x < c->mx0 || x > c->mx1)
+			continue;
+		k0 = (steep? c->mx0 - x : c->my0 - y);
+		k1 = (steep? c->mx1 - x : c->my1 - y);
+		if (k0 < -(w / 2)) k0 = -(w / 2);
+		if (k1 > w - w / 2 - 1) k1 = w - w / 2 - 1;
+		for (k = k0; k <= k1; k++)
+			plot(g, steep? x + k : x, steep? y : y + k,
+			    p->sz + f * (q->sz - p->sz), a);
+	}
+}
+
+static void point(struct vgx_gl *g, struct vtx *p)
+{
+	struct vcx *c = g->c;
+	int w = to_int(c->ptsize + 0.5f), x, y, x1, y1;
+	int x0 = to_int(snap(p->sx)), y0 = to_int(snap(p->sy));
+
+	if (w < 1) w = 1;
+	raster_state(g);
+	memset(g->tx_d, 0, sizeof(g->tx_d));
+	/*  (Only what is in the mask of a large one.)  */
+	if (c->ptsmooth && (c->rmode & 1)) {
+		float r = c->ptsize / 2 < 0.5f? 0.5f : c->ptsize / 2;
+		x0 = clampi(to_int(floorf(p->sx - r)), c->mx0, XS);
+		y0 = clampi(to_int(floorf(p->sy - r)), c->my0, YS);
+		x1 = clampi(to_int(ceilf(p->sx + r)), -1, c->mx1);
+		y1 = clampi(to_int(ceilf(p->sy + r)), -1, c->my1);
+		for (y = y0; y <= y1; y++)
+			for (x = x0; x <= x1; x++) {
+				float d = r + 0.5f - hypotf(x - p->sx,
+				    y - p->sy);
+				plot_cov(g, x, y, p->sz, p->a,
+				    d > 1? 1 : d);
+			}
+		return;
+	}
+	x1 = clampi(x0 + w / 2, -1, c->mx1);
+	y1 = clampi(y0 + w / 2, -1, c->my1);
+	x0 = clampi(x0 - (w - 1) / 2, c->mx0, XS);
+	y0 = clampi(y0 - (w - 1) / 2, c->my0, YS);
+	for (y = y0; y <= y1; y++)
+		for (x = x0; x <= x1; x++)
+			plot(g, x, y, p->sz, p->a);
+}
+
+
+/*****************************************************************************/
+/*  Vertices  */
+
+
+/*  out: r, g, b, alpha and the colour index  */
+static void light_side(struct vcx *c, const float *pos, const float *n,
+	const struct mat *m, float *out)
+{
+	int i, k, l = c->first;
+	float di = 0, si = 0;
+
+	for (i = 0; i < 3; i++)
+		out[i] = m->emission[i] + m->ambient[i] * c->ambsum[i];
+	out[3] = m->diffuse[3];
+	for (k = 0; k < c->nlights && l >= 0 && l < 32; k++) {
+		struct light *li = &c->light[l];
+		float d[3], len = 0, nl = 0, nh = 0, h[3], e[3] = { 0, 0, 1 };
+		float att = 1, hl = 0;
+		for (i = 0; i < 3; i++) {
+			d[i] = li->pos[i];
+			if (li->pos[3] != 0)
+				d[i] = d[i] / li->pos[3] - pos[i];
+			len += d[i] * d[i];
+		}
+		len = sqrtf(len);
+		if (len > 0)
+			for (i = 0; i < 3; i++) d[i] /= len;
+		if (li->pos[3] != 0) {
+			att = c->att[0] + c->att[1] * len +
+			    c->att[2] * len * len;
+			att = att > 0? 1 / att : 1;
+		}
+		if (li->spot) {
+			float cs = -(d[0] * li->dir[0] + d[1] * li->dir[1] +
+			    d[2] * li->dir[2]);
+			att *= cs <= 0 || cs < li->spread? 0 :
+			    powf(cs, li->exp);
+		}
+		if (c->localviewer) {
+			float el = sqrtf(pos[0] * pos[0] + pos[1] * pos[1] +
+			    pos[2] * pos[2]);
+			if (el > 0)
+				for (i = 0; i < 3; i++) e[i] = -pos[i] / el;
+		}
+		for (i = 0; i < 3; i++) {
+			nl += n[i] * d[i];
+			h[i] = d[i] + e[i];
+			hl += h[i] * h[i];
+		}
+		hl = sqrtf(hl);
+		for (i = 0; i < 3 && hl > 0; i++)
+			nh += n[i] * h[i] / hl;
+		if (nl > 0) {
+			float s = nh > 0 && m->shine > 0?
+			    att * powf(nh, m->shine) : 0;
+			for (i = 0; i < 3; i++)
+				out[i] += (att * nl * m->diffuse[i] +
+				    s * m->specular[i]) * li->col[i];
+			/*  the colour index takes no notice of the light's
+			    colour (Programming Guide, 9)  */
+			di += att * nl;
+			si += s;
+		}
+		l = li->next;
+	}
+	di = di > 1? 1 : di;
+	si = si > 1? 1 : si;
+	/*  libgl sends the diffuse and specular index less the ambient one.
+	    That the specular light takes the place of the diffuse is inferred
+	    from that.  */
+	out[4] = m->ci[0] + di * (1 - si) * m->ci[1] + si * m->ci[2];
+	for (i = 0; i < 4; i++)
+		out[i] = out[i] <= 0? 0 : out[i] * 255;
+}
+
+/*  A vertex in object coordinates, with the current attributes.  */
+static void make_vertex(struct vgx_gl *g, struct vtx *v, const float *p)
+{
+	struct vcx *c = g->c;
+	float r[4];
+	int i;
+
+	m_update(c);
+	m_vec(r, p, c->total);
+	v->x = r[0]; v->y = r[1]; v->z = r[2]; v->w = r[3];
+	for (i = 0; i < 4; i++)
+		v->a[i] = c->col[i];
+	v->a[A_CI] = c->ci;
+	v->a[A_FOG] = 0;
+	r[0] = c->st[0]; r[1] = c->st[1]; r[2] = 0; r[3] = 1;
+	for (i = 0; i < 2; i++)
+		if (c->tg_on[i]) {
+			float e[4];
+			if (c->tg_eye[i])
+				m_vec(e, p, c->mv[c->mvp]);
+			else
+				memcpy(e, p, sizeof(e));
+			r[i] = e[0] * c->tg_plane[i][0] + e[1] *
+			    c->tg_plane[i][1] + e[2] * c->tg_plane[i][2] +
+			    e[3] * c->tg_plane[i][3];
+		}
+	m_vec(r, r, c->tex);
+	v->a[A_S] = r[0]; v->a[A_T] = r[1]; v->a[A_Q] = r[3];
+	if (c->lit && c->litcol) {
+		float e[4], n[3];
+		m_vec(e, p, c->mv[c->mvp]);
+		light_side(c, e, c->n, &c->mat[0], v->a);
+		if (c->twoside) {
+			for (i = 0; i < 3; i++) n[i] = -c->n[i];
+			light_side(c, e, n, &c->mat[c->backmat], v->back);
+		}
+	}
+	if (c->fog) {		/*  exponential  */
+		float e[4];
+		m_vec(e, p, c->mv[c->mvp]);
+		v->a[A_FOG] = 1 - expf(5.5f * c->fogd * e[2]);
+		if (v->a[A_FOG] < 0)
+			v->a[A_FOG] = 0;
+	}
+	if (c->clip_on) {
+		float e[4];
+		m_vec(e, p, c->mv[c->mvp]);
+		for (i = 0; i < 6; i++)
+			v->cd[i] = e[0] * c->clip[i][0] +
+			    e[1] * c->clip[i][1] + e[2] * c->clip[i][2] +
+			    e[3] * c->clip[i][3];
+	}
+}
+
+/*  A plane of clipplane() or texgen() to eye coordinates: multiplied by the
+    inverse of the matrix in use, so this solves mv * e = p.  */
+static void eye_plane(struct vcx *c, float *r, const float *p)
+{
+	double a[4][5], t;
+	int i, j, l;
+
+	for (i = 0; i < 4; i++) {
+		for (j = 0; j < 4; j++)
+			a[i][j] = c->mv[c->mvp][4 * i + j];
+		a[i][4] = p[i];
+	}
+	for (i = 0; i < 4; i++) {
+		for (l = i, j = i + 1; j < 4; j++)
+			if (fabs(a[j][i]) > fabs(a[l][i]))
+				l = j;
+		if (a[l][i] == 0)
+			return;
+		for (j = 0; j < 5; j++) {
+			t = a[i][j]; a[i][j] = a[l][j]; a[l][j] = t;
+		}
+		for (l = 0; l < 4; l++) {
+			t = a[l][i] / a[i][i];
+			for (j = i; l != i && j < 5; j++)
+				a[l][j] -= t * a[i][j];
+		}
+	}
+	for (i = 0; i < 4; i++)
+		r[i] = a[i][4] / a[i][i];
+}
+
+/*  To the screen, and depthcue().  */
+static void project(struct vcx *c, struct vtx *v, int dosnap)
+{
+	float iw = v->w != 0? 1 / v->w : 1;
+
+	v->sx = v->x * iw * c->vhx + c->vcx;
+	v->sy = v->y * iw * c->vhy + c->vcy;
+	v->sz = v->z * iw * c->vzh + c->vzc;
+	if (dosnap && !c->subpixel) {
+		v->sx = snap(v->sx);
+		v->sy = snap(v->sy);
+	}
+	cue(c, v->sz, v->a);
+	v->a[A_S] *= iw; v->a[A_T] *= iw; v->a[A_Q] *= iw;
+
+	/*  Colours are cut at 1.0 only now, after the clipping (K. Akeley and
+	    T. Jermoluk, High-Performance Polygon Rendering, 3.2.2, about the
+	    GT; inferred for the VGX).  */
+	if (!(c->rmode & 8)) {
+		int i;
+		for (i = 0; i < 4; i++) {
+			if (v->a[i] > 255) v->a[i] = 255;
+			if (v->back[i] > 255) v->back[i] = 255;
+		}
+	}
+}
+
+/*  The distance to clipping plane k: x, y, z >= -w and <= w, and from 6 on
+    those of clipplane().  */
+#define	NCLIP(c)	((c)->clip_on? 12 : 6)
+#define	CLIPPED(c, k)	((k) < 6 || ((c)->clip_on & (1 << ((k) - 6))))
+static float cdist(const struct vtx *v, int k)
+{
+	float t = k < 2? v->x : k < 4? v->y : v->z;
+
+	if (k >= 6)
+		return v->cd[k - 6];
+
+	return k & 1? v->w - t : v->w + t;
+}
+
+static void lerp(struct vtx *r, const struct vtx *p, const struct vtx *q,
+	float f)
+{
+	int i;
+
+	r->x = p->x + f * (q->x - p->x);
+	r->y = p->y + f * (q->y - p->y);
+	r->z = p->z + f * (q->z - p->z);
+	r->w = p->w + f * (q->w - p->w);
+	for (i = 0; i < NATTR; i++)
+		r->a[i] = p->a[i] + f * (q->a[i] - p->a[i]);
+	for (i = 0; i < 5; i++)
+		r->back[i] = p->back[i] + f * (q->back[i] - p->back[i]);
+	for (i = 0; i < 6; i++)
+		r->cd[i] = p->cd[i] + f * (q->cd[i] - p->cd[i]);
+}
+
+
+/*
+ *  pick(), gselect(), feedback() and bbox2():  nothing is drawn then, and
+ *  the GM keeps records of what would have been.
+ *
+ *  For pick() and gselect() (command 380) that is the name stack, whenever
+ *  the names change or picking ends and something was hit since the last
+ *  change: the number of names and the names, 16 bits each.  For feedback()
+ *  and bbox2() (command 650) it is 32-bit floats: the type, the number of
+ *  floats that follow, and for each vertex x, y, z, r, g, b, a, s and t
+ *  (Graphics Library Programming Guide, vol. II, 007-1702-020, 17.3);
+ *  polygons come as triangles, which bbox2() in libgl relies on.
+ *
+ *  They go to the host in the context's readback buffer, after a word that
+ *  is not 0 and the length in bytes.  bbox2() waits for that word itself;
+ *  the others are asleep in the kernel, which wants message 61 with the
+ *  context and whether this was the last part, and then sets the buffer's
+ *  first word, or the context's word of pickready[], to 0.
+ */
+enum { FB_POINT = 1, FB_LINE, FB_POLYGON, FB_CMOV, FB_PASSTHROUGH };
+
+static void rec_put(struct vgx_gl *g, uint32_t v, int bytes)
+{
+	struct recbuf *r = &g->recbuf[g->cx];
+
+	if (r->n + bytes > r->size) {
+		if (r->size >= RECMAX)
+			return;
+		r->size = r->size? 2 * r->size : 4096;
+		CHECK_ALLOCATION(r->b = (uint8_t *) realloc(r->b, r->size));
+	}
+	while (bytes-- > 0)
+		r->b[r->n++] = v >> (8 * bytes);
+}
+
+static void rec_float(struct vgx_gl *g, float f)
+{
+	uint32_t v;
+
+	memcpy(&v, &f, 4);
+	rec_put(g, v, 4);
+}
+
+/*  Something was hit; n vertices of it, in screen coordinates.  */
+static void record(struct vgx_gl *g, int type, const struct vtx *v, int n)
+{
+	int i, k, ci = g->c->rmode & 8;
+
+	g->c->hit = 1;
+	if (g->c->rec == R_SELECT)
+		return;
+	rec_float(g, type);
+	rec_float(g, 9 * n);
+	for (i = 0; i < n; i++, v++) {
+		rec_float(g, v->sx);
+		rec_float(g, v->sy);
+		rec_float(g, v->sz);
+		for (k = 0; k < 4; k++)
+			rec_float(g, ci? (k? 0 : v->a[A_CI]) : v->a[k]);
+		rec_float(g, v->a[A_S]);
+		rec_float(g, v->a[A_T]);
+	}
+}
+
+/*  Before the names change, and at the end.  */
+static void record_names(struct vgx_gl *g)
+{
+	struct vcx *c = g->c;
+	int i;
+
+	if (c->rec == R_SELECT && c->hit) {
+		rec_put(g, c->nnames, 2);
+		for (i = 0; i < c->nnames; i++)
+			rec_put(g, c->names[i], 2);
+	}
+	c->hit = 0;
+}
+
+static uint32_t rd32(struct vgx_gl *g, uint32_t a)
+{
+	uint8_t b[4];
+
+	g->mem(g->extra, a, b, 4, 0);
+	return ((uint32_t) b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+}
+
+static void wr32(struct vgx_gl *g, uint32_t a, uint32_t v)
+{
+	uint8_t b[4] = { v >> 24, v >> 16, v >> 8, v };
+
+	g->mem(g->extra, a, b, 4, 1);
+}
+
+/*  Sends the next part, when the host has taken the one before.  */
+static void record_send(struct vgx_gl *g, int cx)
+{
+	struct recbuf *r = &g->recbuf[cx];
+	uint32_t p = rd32(g, GMSTAT_FEEDP + 4 * cx), ready;
+	uint8_t m[8];
+	int n = r->n - r->pos;
+
+	ready = GMSTAT_PICKREADY + 4 * cx;
+	if (r->sent && rd32(g, p) != 0 && rd32(g, ready) != 0)
+		return;
+	if ((r->sent && n <= 0) || p == 0) {
+		r->n = r->pos = r->sent = r->busy = 0;
+		return;
+	}
+	if (n > RECPART)
+		n = RECPART;
+	if (n > 0)
+		g->mem(g->extra, p + 8, r->b + r->pos, n, 1);
+	r->pos += n;
+	r->sent = 1;
+	wr32(g, p + 4, n);
+	wr32(g, ready, 1);
+	wr32(g, p, 1);
+	memset(m, 0, 8);
+	m[3] = cx;
+	m[7] = r->pos == r->n;
+	g->msg(g->extra, GMMSG_FEEDBACK, m, 8);
+}
+
+static void record_start(struct vgx_gl *g, enum record rec)
+{
+	struct recbuf *r = &g->recbuf[g->cx];
+
+	g->c->rec = rec;
+	g->c->hit = 0;
+	r->n = r->pos = r->sent = r->busy = 0;
+}
+
+static void record_end(struct vgx_gl *g)
+{
+	struct recbuf *r = &g->recbuf[g->cx];
+	enum record rec = g->c->rec;
+	uint32_t p = rd32(g, GMSTAT_FEEDP + 4 * g->cx);
+
+	record_names(g);
+	g->c->rec = R_NONE;
+	if (rec == R_BBOX) {
+		if (p == 0)
+			return;
+		if (r->n > RECPART)
+			r->n = RECPART;
+		if (r->n > 0)
+			g->mem(g->extra, p + 8, r->b, r->n, 1);
+		wr32(g, p + 4, r->n);
+		wr32(g, p, 1);
+		r->n = 0;
+	} else {
+		/*  Without a start the host waits too: for nothing, not for
+		    what is left of the last time.  */
+		if (rec == R_NONE)
+			r->n = r->pos = r->sent = 0;
+		r->busy = 1;
+		record_send(g, g->cx);
+	}
+}
+
+/*  To be called now and then.  */
+static void record_poll(struct vgx_gl *g)
+{
+	int i;
+
+	for (i = 0; i < NCX; i++)
+		if (g->recbuf[i].busy)
+			record_send(g, i);
+}
+
+static void do_line(struct vgx_gl *g, const struct vtx *pp,
+	const struct vtx *qq)
+{
+	struct vcx *c = g->c;
+	struct vtx p = *pp, q = *qq, t;
+	int k;
+
+	if (c->flat)
+		memcpy(p.a, q.a, sizeof(p.a));
+	for (k = 0; k < NCLIP(c); k++) {
+		if (!CLIPPED(c, k))
+			continue;
+		/*  A little more than the viewport: rounding must not lose
+		    the lines on its edge.  */
+		float dp = cdist(&p, k) + 1e-5f * fabsf(p.w);
+		float dq = cdist(&q, k) + 1e-5f * fabsf(q.w);
+		if (dp < 0 && dq < 0)
+			return;
+		if (dp < 0) {
+			lerp(&t, &p, &q, dp / (dp - dq)); p = t;
+		} else if (dq < 0) {
+			lerp(&t, &p, &q, dp / (dp - dq)); q = t;
+		}
+	}
+	project(c, &p, !c->rec);
+	project(c, &q, !c->rec);
+	if (c->rec) {
+		struct vtx v[2];
+		v[0] = p; v[1] = q;
+		record(g, FB_LINE, v, 2);
+	} else
+		line(g, &p, &q);
+}
+
+static void do_point(struct vgx_gl *g, const struct vtx *pp)
+{
+	struct vtx p = *pp;
+	int k;
+
+	for (k = 0; k < NCLIP(g->c); k++)
+		if (CLIPPED(g->c, k) && cdist(&p, k) < -1e-5f * fabsf(p.w))
+			return;
+	project(g->c, &p, 0);
+	if (g->c->rec)
+		record(g, FB_POINT, &p, 1);
+	else
+		point(g, &p);
+}
+
+static int convex(const struct vtx *v, int n)
+{
+	int i, sign = 0, turns = 0, dir = 0;
+
+	for (i = 0; i < n; i++) {
+		const struct vtx *a = &v[i], *b = &v[(i + 1) % n];
+		const struct vtx *c = &v[(i + 2) % n];
+		float x = (b->sx - a->sx) * (c->sy - b->sy) -
+		    (b->sy - a->sy) * (c->sx - b->sx);
+		int s = x > 0? 1 : x < 0? -1 : 0;
+		int d = b->sy > a->sy? 1 : b->sy < a->sy? -1 : 0;
+		if (s != 0 && sign == -s)
+			return 0;
+		if (s != 0)
+			sign = s;
+		if (d != 0 && dir != 0 && d != dir)
+			turns ++;
+		if (d != 0)
+			dir = d;
+	}
+	return turns <= 2;
+}
+
+static void do_poly(struct vgx_gl *g, const struct vtx *pv, int n,
+	int outline)
+{
+	struct vcx *c = g->c;
+	static struct vtx b[2][MAXPOLY + 8];
+	int i, k, m, cur = 0;
+
+	if (n > MAXPOLY)
+		n = MAXPOLY;
+	if (n < 1)
+		return;
+	memcpy(b[0], pv, n * sizeof(struct vtx));
+	if (c->flat)
+		for (i = 0; i + 1 < n; i++)
+			memcpy(b[0][i].a, b[0][n - 1].a, sizeof(b[0][i].a)),
+			memcpy(b[0][i].back, b[0][n - 1].back,
+			    sizeof(b[0][i].back));
+	for (k = 0; k < NCLIP(c) && n > 0; k++) {
+		struct vtx *s = b[cur], *d = b[cur ^ 1];
+		if (!CLIPPED(c, k))
+			continue;
+		for (i = 0; i < n; i++)
+			if (cdist(&s[i], k) < -1e-5f * fabsf(s[i].w))
+				break;
+		if (i == n)
+			continue;
+		for (i = m = 0; i < n; i++) {
+			struct vtx *p = &s[i], *q = &s[(i + 1) % n];
+			float dp = cdist(p, k), dq = cdist(q, k);
+			if (dp >= 0 && m < MAXPOLY + 8)
+				d[m++] = *p;
+			if ((dp >= 0) != (dq >= 0) && m < MAXPOLY + 8)
+				lerp(&d[m++], p, q, dp / (dp - dq));
+		}
+		n = m;
+		cur ^= 1;
+	}
+	if (n < 1)
+		return;
+	for (i = 0; i < n; i++)
+		project(c, &b[cur][i], !c->rec);
+	if (c->backface || c->frontface || (c->twoside && c->lit)) {
+		float area = 0;
+		for (i = 0; i < n; i++) {
+			struct vtx *p = &b[cur][i], *q = &b[cur][(i + 1) % n];
+			area += p->sx * q->sy - q->sx * p->sy;
+		}
+		if ((c->backface && area <= 0) || (c->frontface && area >= 0))
+			return;
+		if (c->twoside && c->lit && c->litcol && area < 0)
+			for (i = 0; i < n; i++)
+				memcpy(b[cur][i].a, b[cur][i].back,
+				    sizeof(b[cur][i].back));
+	}
+	if (c->rec) {
+		struct vtx t[3];
+		t[0] = b[cur][0];
+		for (i = 1; i + 1 < n; i++) {
+			t[1] = b[cur][i]; t[2] = b[cur][i + 1];
+			record(g, FB_POLYGON, t, 3);
+		}
+		return;
+	}
+	if (outline) {
+		if (++g->nstamp == 0)
+			g->nstamp = 1;
+		g->once = g->nstamp;
+	}
+	if (n > 3 && convex(b[cur], n)) {
+		/*  (The microcode makes triangles of polygons, as feedback()
+		    shows; which ones is inferred.)  */
+		struct vtx t[3];
+		t[0] = b[cur][0];
+		for (i = 1; i + 1 < n; i++) {
+			t[1] = b[cur][i]; t[2] = b[cur][i + 1];
+			fill(g, t, 3);
+		}
+	} else
+		fill(g, b[cur], n);
+	if (outline) {
+		uint32_t ls = c->ls;
+		float lw = c->lw;
+		int smooth = c->lnsmooth;
+		c->lnsmooth = 0;
+		c->ls = 0xffff;
+		c->lw = 1;
+		for (i = 0; i < n; i++)
+			line(g, &b[cur][i], &b[cur][(i + 1) % n]);
+		c->ls = ls;
+		c->lw = lw;
+		c->lnsmooth = smooth;
+		g->once = 0;
+	}
+}
+
+static void begin(struct vgx_gl *g, enum prim p)
+{
+	g->c->prim = p;
+	g->c->nv = 0;
+	g->c->tmn = g->c->tmp = 0;
+}
+
+static void end(struct vgx_gl *g)
+{
+	struct vcx *c = g->c;
+
+	if (c->prim == P_CLOSED && c->nv > 1)
+		do_line(g, &c->v[0], &c->first_v);
+	if (c->prim == P_POLY || c->prim == P_OLDPOLY)
+		do_poly(g, c->v, c->nv, c->prim == P_OLDPOLY);
+	c->prim = P_NONE;
+	c->nv = 0;
+}
+
+static void vertex(struct vgx_gl *g, float x, float y, float z, float w)
+{
+	struct vcx *c = g->c;
+	float p[4] = { x, y, z, w };
+	struct vtx v, q[4];
+
+	memcpy(c->rpos, p, sizeof(p));
+	make_vertex(g, &v, p);
+	switch (c->prim) {
+	case P_POINT:
+		do_point(g, &v);
+		break;
+	case P_LINE:
+	case P_CLOSED:
+		if (c->nv == 0)
+			c->first_v = v;
+		else
+			do_line(g, &c->v[0], &v);
+		c->v[0] = v;
+		if (c->nv < 2)
+			c->nv ++;
+		break;
+	case P_POLY:
+	case P_OLDPOLY:
+		if (c->nv < MAXPOLY)
+			c->v[c->nv++] = v;
+		break;
+	case P_TMESH:
+		if (c->tmn < 2) {
+			c->tm[c->tmn++] = v;
+			break;
+		}
+		q[0] = c->tm[0]; q[1] = c->tm[1]; q[2] = v;
+		do_poly(g, q, 3, 0);
+		c->tm[c->tmp] = v;
+		c->tmp ^= 1;
+		break;
+	case P_QSTRIP:
+		if (c->tmn < 3) {
+			c->tm[c->tmn++] = v;
+			break;
+		}
+		q[0] = c->tm[0]; q[1] = c->tm[1]; q[2] = v; q[3] = c->tm[2];
+		if (c->flat)
+			memcpy(q[3].a, v.a, sizeof(v.a));
+		do_poly(g, q, 4, 0);
+		c->tm[0] = c->tm[2];
+		c->tm[1] = v;
+		c->tmn = 2;
+		break;
+	default:
+		break;
+	}
+}
+
+static void move_to(struct vcx *c, float x, float y, float z)
+{
+	c->gpos[0] = x; c->gpos[1] = y; c->gpos[2] = z; c->gpos[3] = 1;
+}
+
+static void draw_to(struct vgx_gl *g, float x, float y, float z)
+{
+	struct vcx *c = g->c;
+	struct vtx p, q;
+
+	make_vertex(g, &p, c->gpos);
+	move_to(c, x, y, z);
+	make_vertex(g, &q, c->gpos);
+	do_line(g, &p, &q);
+}
+
+
+/*  curveit(), and the last part of crv() and the like: the matrix's rows are
+    the third, second and first differences and the point; step it and draw to
+    it, n times (Graphics Library Programming Guide, vol. II, 14.2).  */
+static void curve(struct vgx_gl *g, int n)
+{
+	struct vcx *c = g->c;
+	float save[16], *m = c->mv[c->mvp];
+	static const float o[4] = { 0, 0, 0, 1 };
+	struct vtx p, q;
+	int j;
+
+	if (n <= 0 || n > 10000)
+		return;
+	memcpy(save, m, sizeof(save));
+	make_vertex(g, &p, c->gpos);
+	while (n-- > 0) {
+		for (j = 0; j < 4; j++) {
+			m[12 + j] += m[8 + j];
+			m[8 + j] += m[4 + j];
+			m[4 + j] += m[j];
+		}
+		c->total_ok = 0;
+		make_vertex(g, &q, o);
+		do_line(g, &p, &q);
+		p = q;
+	}
+	memcpy(m, save, sizeof(save));
+	c->total_ok = 0;
+}
+
+
+/*****************************************************************************/
+/*  Clearing, characters, pixels  */
+
+
+/*  The current colour as a pixel's value.  */
+static uint32_t cur_value(struct vcx *c)
+{
+	uint32_t v = 0;
+	int i;
+
+	/*  (libgl's clear() turns bit 3 off, for colour indices too)  */
+	if ((c->rmode & 8) || c->ci_last)
+		return c->ci <= 0? 0 : (uint32_t) c->ci;
+	for (i = 0; i < 4; i++)
+		v |= (uint32_t) (c->col[i] <= 0? 0 : c->col[i] >= 255? 255 :
+		    c->col[i] + 0.5f) << (8 * i);
+	return v;
+}
+
+/*  clear(), zclear(), czclear(): one of these for each bank.  The area is
+    the viewport's, in the screenmask.  */
+static void clear(struct vgx_gl *g, const uint32_t *w)
+{
+	struct vcx *c = g->c;
+	enum plane p = plane_of(w[4]);
+	int x0 = to_int(ceilf(c->vcx - fabsf(c->vhx)));
+	int x1 = to_int(ceilf(c->vcx + fabsf(c->vhx))) - 1;
+	int y0 = to_int(ceilf(c->vcy - fabsf(c->vhy)));
+	int y1 = to_int(ceilf(c->vcy + fabsf(c->vhy))) - 1;
+	int x, y, test = (w[4] & 0x24800) != 0, wid = c->wid;
+	uint32_t v, m = w[0];
+
+	if (c->rec)
+		return;
+
+	/*  0.0: the value given  */
+	v = (w[10] == 0? w[11] : cur_value(c)) << (w[12] & 31);
+	if (x0 < c->mx0) x0 = c->mx0;
+	if (x1 > c->mx1) x1 = c->mx1;
+	if (y0 < c->my0) y0 = c->my0;
+	if (y1 > c->my1) y1 = c->my1;
+	if (x0 > x1 || y0 > y1)
+		return;
+	if (p == PL_NONE)
+		debugmsg(g->subsys, "", VERBOSITY_WARNING,
+		    "clear of unknown planes 0x%08x", w[4]);
+	for (y = y0; y <= y1; y++) {
+		int o = (YS - 1 - y) * XS;
+		for (x = x0; x <= x1; x++) {
+			uint32_t *q;
+			if (test && g->wid[o + x] != wid)
+				continue;
+			if (w[10] != 0 && !patbit(c, x, y))
+				continue;
+			switch (p) {
+			case PL_A:
+			case PL_B:
+				q = &g->pl[p == PL_B][o + x];
+				*q = (*q & ~m) | (v & m);
+				break;
+			case PL_Z:	/*  24 bits, signed  */
+				g->z[o + x] = (int32_t) (v << 8) >> 8;
+				break;
+			case PL_AUX:
+				g->aux[o + x] = (g->aux[o + x] & ~w[1]) |
+				    (v & w[1] & 0xf);
+				break;
+			case PL_WID:
+				g->wid[o + x] = v;
+				break;
+			case PL_WID2:
+				g->wid2[o + x] = v;
+				break;
+			default:
+				break;
+			}
+		}
+	}
+	if (p != PL_Z)
+		dirty(g, x0, y0, x1, y1);
+}
+
+/*  The character position, from object coordinates.  */
+static void cmov(struct vgx_gl *g, float x, float y, float z)
+{
+	struct vcx *c = g->c;
+	float p[4] = { x, y, z, 1 }, r[4];
+	struct vtx v;
+	int k;
+
+	m_update(c);
+	m_vec(c->ceye, p, c->mv[c->mvp]);
+	m_vec(r, p, c->total);
+	v.x = r[0]; v.y = r[1]; v.z = r[2]; v.w = r[3];
+	c->cvalid = 1;
+	for (k = 0; k < 6; k++)
+		if (cdist(&v, k) < -1e-5f * fabsf(v.w))
+			c->cvalid = 0;
+	if (v.w == 0)
+		v.w = 1;
+	c->cx = v.x / v.w * c->vhx + c->vcx;
+	c->cy = v.y / v.w * c->vhy + c->vcy;
+	c->cz = v.z / v.w * c->vzh + c->vzc;
+	if (c->rec && c->cvalid) {
+		c->hit = 1;
+		if (c->rec == R_FEEDBACK) {
+			rec_float(g, FB_CMOV);
+			rec_float(g, 3);
+			rec_float(g, c->cx);
+			rec_float(g, c->cy);
+			rec_float(g, c->cz);
+		}
+	}
+}
+
+/*  The next 16 bits of a character: rows from the bottom, ch_wpr halfwords
+    each.  */
+static void charbits(struct vgx_gl *g, unsigned bits)
+{
+	struct vcx *c = g->c;
+	int row, col, i, x, y, env;
+	float a[NATTR];
+
+	if (c->ch_wpr <= 0 || c->ch_n >= c->ch_h * c->ch_wpr)
+		return;
+	row = c->ch_n / c->ch_wpr;
+	col = c->ch_n % c->ch_wpr;
+	c->ch_n ++;
+	if (!c->cvalid || bits == 0 || c->rec)
+		return;
+	memset(a, 0, sizeof(a));
+	for (i = 0; i < 4; i++)
+		a[i] = c->col[i];
+	a[A_CI] = c->ci;
+	if (c->lit && c->litcol)	/*  lit too, says lmbind(3G)  */
+		light_side(c, c->ceye, c->n, &c->mat[0], a);
+	env = g->tx_env;
+	g->tx_env = TV_NONE;
+	x = to_int(floorf(c->ch_x + 0.502f)) + 16 * col;
+	y = to_int(floorf(c->ch_y + 0.502f)) + row;
+	for (i = 0; i < 16; i++)
+		if (bits & (0x8000 >> i))
+			plot(g, x + i, y, c->cz, a);
+	g->tx_env = env;
+}
+
+/*  libgl has two IMP programs for reading (at register 0x2a): one for the
+    colour banks and z, and this one for the other planes.  */
+static int rd_other(struct vcx *c)
+{
+	uint32_t e = 0x80 + c->imp[0x2a] + 1;
+
+	return e < NIMP && c->impcode[e][1] == 0x003f9580;
+}
+
+/*  A pixel of the planes that a read takes the pixels from, by a bank
+    register's value cfg.  */
+static uint32_t rd_pixel(struct vgx_gl *g, uint32_t cfg, int x, int y)
+{
+	int o;
+
+	if (x < 0 || y < 0 || x >= XS || y >= YS)
+		return 0;
+	o = (YS - 1 - y) * XS + x;
+	if (rd_other(g->c))
+		switch ((cfg >> 25) & 3) {
+		case 0:		return g->wid2[o];
+		case 1:		return g->aux[o];
+		case 2:		return g->wid[o];
+		default:	return 0;
+		}
+	switch ((cfg >> 21) & 3) {
+	case 0:		return g->pl[0][o];
+	case 1:		return g->pl[1][o];
+	case 2:		return g->z[o] & 0xffffff;
+	}
+	return 0;
+}
+
+static void put_pixel(struct vgx_gl *g, int x, int y, uint32_t v)
+{
+	struct vcx *c = g->c;
+
+	if (x < c->mx0 || x > c->mx1 || y < c->my0 || y > c->my1 || c->rec)
+		return;
+	pixel_v(g, x, y, (int32_t) (v << 8) >> 8, v);
+}
+
+/*  Pixel i of row j of a rectangle from x0, y0, zoomed.  */
+static void put_zoomed(struct vgx_gl *g, float x0, float y0, int i, int j,
+	uint32_t v)
+{
+	struct vcx *c = g->c;
+	float zx = c->pc[6], zy = c->pc[7];
+	int xa, xb, ya, yb, x, y;
+
+	xa = clampi(to_int(floorf(x0 + i * zx + 0.5f)), c->mx0, XS);
+	xb = clampi(to_int(floorf(x0 + (i + 1) * zx + 0.5f)), 0, c->mx1 + 1);
+	ya = clampi(to_int(floorf(y0 + j * zy + 0.5f)), c->my0, YS);
+	yb = clampi(to_int(floorf(y0 + (j + 1) * zy + 0.5f)), 0, c->my1 + 1);
+	for (y = ya; y < yb; y++)
+		for (x = xa; x < xb; x++)
+			put_pixel(g, x, y, v);
+}
+
+static int px_w(struct vcx *c)
+{
+	return to_int(floorf(c->pc[2] - c->pc[0] + 0.5f));
+}
+
+static int px_h(struct vcx *c)
+{
+	return to_int(floorf(c->pc[3] - c->pc[1] + 0.5f));
+}
+
+static void px_dirty(struct vgx_gl *g, float x, float y, int w, int h)
+{
+	struct vcx *c = g->c;
+	float zx = c->pc[6] < 1? 1 : ceilf(c->pc[6]);
+	float zy = c->pc[7] < 1? 1 : ceilf(c->pc[7]);
+
+	dirty(g, to_int(x) - 1, to_int(y) - 1, to_int(x + w * zx) + 1,
+	    to_int(y + h * zy) + 1);
+}
+
+/*  A word of the pixels of lrectwrite(), rectwrite() or writepixels().  */
+static void px_word(struct vgx_gl *g, uint32_t v)
+{
+	struct vcx *c = g->c;
+	int w = px_w(c), h = px_h(c), size = c->pm[5], b = 0;
+
+	if (!c->px_on || w <= 0 || size <= 0 || size > 32)
+		return;
+	raster_state(g);
+	while (b < 32 && c->px_y < h) {
+		uint32_t p;
+		int i, j;
+		if (c->px_skip > 0) {
+			b += c->px_skip;
+			c->px_skip = 0;
+			continue;
+		}
+		if (b + size > 32)
+			break;
+		p = v << b;
+		if (size < 32)
+			p >>= 32 - size;
+		b += size;
+		p >>= c->pm[0] & 31;
+		if (c->pm[1])			/*  expand 1 bit  */
+			p = p & 1? cur_value(c) : 0;
+		i = c->pm[9]? w - 1 - c->px_x : c->px_x;
+		j = c->pm[8]? h - 1 - c->px_y : c->px_y;
+		/*  writepixels() and writeRGB() give one more, to be left out:
+		    libgl makes it 0xbad0beef.  */
+		if (!c->px_cpos || c->px_x < w - 1)
+			put_zoomed(g, c->pc[0] + 0.5f, c->pc[1] + 0.5f, i, j,
+			    p + c->pm[4]);
+		if (++c->px_x >= w) {
+			c->px_x = 0;
+			c->px_y ++;
+			if (c->pm[7] != 1) {	/*  a row starts a new word  */
+				c->px_skip = c->pm[6];
+				break;
+			}
+		}
+	}
+	if (c->px_y >= h) {
+		c->px_on = 0;
+		px_dirty(g, c->pc[0], c->pc[1], w, h);
+		if (c->px_cpos)
+			c->cx += w - 1;
+	}
+}
+
+/*  rectcopy()  */
+static void px_copy(struct vgx_gl *g, uint32_t cfg)
+{
+	struct vcx *c = g->c;
+	int w = px_w(c), h = px_h(c), x, y;
+	int sx = to_int(floorf(c->pc[0] + 1)), sy = to_int(floorf(c->pc[1] + 1));
+	uint32_t *buf;
+
+	if (w <= 0 || h <= 0 || w > XS || h > YS)
+		return;
+	raster_state(g);
+	CHECK_ALLOCATION(buf = (uint32_t *) malloc(w * h * 4));
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+			buf[y * w + x] = rd_pixel(g, cfg, sx + x, sy + y);
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+			put_zoomed(g, c->pc[4] + 0.5f, c->pc[5] + 0.5f,
+			    c->pm[9] != c->pm[11]? w - 1 - x : x,
+			    c->pm[8] != c->pm[10]? h - 1 - y : y,
+			    buf[y * w + x]);
+	free(buf);
+	px_dirty(g, c->pc[4], c->pc[5], w, h);
+}
+
+/*  To the host's memory, in the pages of the list that the kernel sent
+    before (bn_loadmap()).  */
+static void host_write(struct vgx_gl *g, uint32_t ofs, uint8_t *b, int n)
+{
+	uint32_t a = (g->pages[0] & 0xfff) + ofs;
+
+	while (n > 0 && a / 4096 < (uint32_t) g->npages) {
+		int k = 4096 - (a & 0xfff);	/*  to the page's end  */
+		if (k > n)
+			k = n;
+		g->mem(g->extra, (g->pages[a / 4096] & ~0xfff) + (a & 0xfff),
+		    b, k, 1);
+		a += k; b += k; n -= k;
+	}
+}
+
+/*  rectread() and lrectread()  */
+static void px_read(struct vgx_gl *g, uint32_t len)
+{
+	struct vcx *c = g->c;
+	int w = px_w(c), h = px_h(c), size = c->pm[5], x, y, i, nb;
+	int sx = to_int(floorf(c->pc[0] + 1)), sy = to_int(floorf(c->pc[1] + 1));
+	uint32_t ofs = 0, cfg = c->imp[0x23];
+
+	if (size != 8 && size != 16)
+		size = 32;
+	nb = size / 8;
+	if (len > (uint32_t) g->npages * 4096)
+		len = g->npages * 4096;
+	for (y = 0; y < h && w > 0 && ofs + nb <= len; y++) {
+		for (x = 0; x < w && ofs + nb <= len; x++, ofs += nb) {
+			uint8_t b[4];
+			uint32_t v = rd_pixel(g, cfg,
+			    sx + (c->pm[9]? w - 1 - x : x),
+			    sy + (c->pm[8]? h - 1 - y : y)) >> (c->pm[0] & 31);
+			for (i = 0; i < nb; i++)
+				b[i] = v >> (8 * (nb - 1 - i));
+			host_write(g, ofs, b, nb);
+		}
+		if (c->pm[7] != 1)
+			ofs = (ofs + 3) & ~3;
+	}
+	debugmsg(g->subsys, "", VERBOSITY_DEBUG,
+	    "read %ix%i, %i bits, from %i,%i, planes 0x%x", w, h, size, sx,
+	    sy, cfg);
+}
+
+
+/*****************************************************************************/
+/*  Commands  */
+
+
+static float fl(uint32_t w)
+{
+	float f;
+
+	memcpy(&f, &w, 4);
+	return f;
+}
+
+static double db(const uint32_t *w)
+{
+	uint64_t u = ((uint64_t) w[0] << 32) | w[1];
+	double d;
+
+	memcpy(&d, &u, 8);
+	return d;
+}
+
+/*  A reply in the context's readback buffer: the length, the data and the
+    word that the program waits for.  */
+static void readback(struct vgx_gl *g, const uint32_t *w, int n)
+{
+	uint8_t b[8 + 32 * 4], a[4];
+	uint32_t p;
+	int i;
+
+	g->mem(g->extra, GMSTAT_FEEDP + 4 * g->cx, a, 4, 0);
+	p = ((uint32_t) a[0] << 24) | (a[1] << 16) | (a[2] << 8) | a[3];
+	if (p == 0)
+		return;
+	memset(b, 0, 8);
+	b[3] = 1;
+	b[7] = 4 * n;
+	for (i = 0; i < n; i++) {
+		b[8 + 4 * i] = w[i] >> 24; b[9 + 4 * i] = w[i] >> 16;
+		b[10 + 4 * i] = w[i] >> 8; b[11 + 4 * i] = w[i];
+	}
+	g->mem(g->extra, p + 4, b + 4, 4 + 4 * n, 1);
+	g->mem(g->extra, p, b, 4, 1);
+}
+
+/*  Floats go back in the GM's own format: the exponent 2 more and the
+    halfwords exchanged (libgl changes them back).  */
+static void readback_f(struct vgx_gl *g, const float *f, int n)
+{
+	uint32_t w[16];
+	int i;
+
+	for (i = 0; i < n; i++) {
+		memcpy(&w[i], &f[i], 4);
+		if (w[i] & 0x7f800000)
+			w[i] += 2 << 23;
+		w[i] = (w[i] << 16) | (w[i] >> 16);
+	}
+	readback(g, w, n);
+}
+
+/*  After viewport(), scrmask() or a move of the window.  */
+static void set_view(struct vcx *c)
+{
+	c->vcx = (c->vp[0] + c->vp[1]) / 2 + c->ox;
+	c->vcy = (c->vp[2] + c->vp[3]) / 2 + c->oy;
+	c->vhx = (c->vp[1] - c->vp[0] + 1) / 2;
+	c->vhy = (c->vp[3] - c->vp[2] + 1) / 2;
+	c->mx0 = clampi(c->mask[0] + c->ox, 0, XS);
+	c->my0 = clampi(c->mask[1] + c->oy, 0, YS);
+	c->mx1 = clampi(c->mask[2] + c->ox, -1, XS - 1);
+	c->my1 = clampi(c->mask[3] + c->oy, -1, YS - 1);
+}
+
+static void cx_reset(struct vcx *c)
+{
+	int i, wid = c->wid, ox = c->ox, oy = c->oy;
+	uint32_t mode = c->dispmode;
+
+	memset(c, 0, sizeof(*c));
+	c->wid = wid;
+	c->ox = ox;
+	c->oy = oy;
+	c->dispmode = mode;
+	m_ident(c->mv[0]);
+	m_ident(c->proj);
+	m_ident(c->tex);
+	c->vp[1] = c->mask[2] = XS - 1;
+	c->vp[3] = c->mask[3] = YS - 1;
+	c->vzh = ZMAX + 0.5;
+	set_view(c);
+	c->ls = 0xffff;
+	c->lsrep = 1;
+	c->lw = c->ptsize = 1;
+	c->pc[6] = c->pc[7] = 1;
+	c->pm[5] = 32;
+	c->n[2] = 1;
+	c->att[0] = 1;
+	c->first = -1;
+	c->polymode = 1;
+	memset(c->pat, 0xff, sizeof(c->pat));
+	c->imp[0x19] = 0xffffffff;
+	c->imp[0x1f] = 0xf;
+	c->imp[0x1c] = 0xffffff;
+	c->imp[0x26] = 3;
+	for (i = 0; i < 2; i++)
+		c->mat[i].diffuse[3] = 1;
+	for (i = 0; i < 32; i++) {
+		c->light[i].next = -1;
+		c->light[i].pos[2] = 1;
+		c->light[i].dir[2] = -1;
+	}
+}
+
+/*  The mode of a window: which buffer is seen, and how.  */
+static void set_dispmode(struct vgx_gl *g, uint32_t mode)
+{
+	g->c->dispmode = mode;
+	if (g->widmode[g->c->wid] != mode) {
+		g->widmode[g->c->wid] = mode;
+		dirty_all(g);
+	}
+	g->shown = 1;
+}
+
+static void load_cursor(struct vgx_gl *g)
+{
+	int x, y;
+
+	for (y = 0; y < CURSOR; y++)
+		for (x = 0; x < CURSOR; x++) {
+			int i = 2 * y + x / 32;
+			uint32_t b = 0x80000000U >> (x % 32);
+			g->cur[y][x] = (i < g->ngmbuf && (g->gmbuf[i] & b)?
+			    1 : 0) | (128 + i < g->ngmbuf &&
+			    (g->gmbuf[128 + i] & b)? 2 : 0);
+		}
+	g->cur_moved = 1;
+}
+
+static void setmap(uint8_t *p, uint32_t abgr)
+{
+	p[0] = abgr; p[1] = abgr >> 8; p[2] = abgr >> 16;
+}
+
+/*  The number of words of each command, with the first one, if not 1.  */
+static const struct { uint16_t op; uint8_t n; } counts[] = {
+	{ 0x068, 1 }, { 0x080, 2 }, { 0x0e8, 2 }, { 0x0f0, 4 }, { 0x0f8, 2 }, { 0x108, 2 },
+	{ 0x110, 3 }, { 0x118, 6 }, { 0x120, 3 }, { 0x128, 2 }, { 0x130, 2 },
+	{ 0x138, 4 }, { 0x140, 8 }, { 0x148, 4 }, { 0x150, 2 }, { 0x158, 3 },
+	{ 0x160, 2 }, { 0x168, 2 }, { 0x170, 3 }, { 0x178, 3 }, { 0x180, 7 },
+	{ 0x188, 7 }, { 0x190, 3 },
+	{ 0x198, 3 }, { 0x1a0, 3 }, { 0x1a8, 2 }, { 0x1b0, 4 }, { 0x1b8, 4 },
+	{ 0x1c0, 2 }, { 0x1f8, 16 }, { 0x200, 16 }, { 0x220, 3 },
+	{ 0x228, 3 }, { 0x240, 7 }, { 0x248, 4 }, { 0x250, 2 }, { 0x258, 5 },
+	{ 0x260, 16 }, { 0x268, 3 }, { 0x270, 3 }, { 0x278, 4 }, { 0x280, 3 },
+	{ 0x288, 3 }, { 0x290, 3 }, { 0x298, 4 }, { 0x2a0, 3 }, { 0x2a8, 3 },
+	{ 0x2b0, 3 }, { 0x2b8, 4 }, { 0x2c0, 3 }, { 0x2c8, 2 }, { 0x2e0, 5 },
+	{ 0x2f0, 14 }, { 0x2f8, 6 }, { 0x300, 2 }, { 0x308, 3 },
+	{ 0x310, 3 }, { 0x318, 3 }, { 0x320, 3 }, { 0x328, 3 }, { 0x330, 3 },
+	{ 0x338, 3 }, { 0x340, 3 }, { 0x358, 2 }, { 0x3a0, 8 }, { 0x3b0, 2 },
+	{ 0x3e0, 3 }, { 0x3f0, 6 }, { 0x400, 5 }, { 0x408, 2 }, { 0x410, 2 },
+	{ 0x418, 3 }, { 0x420, 4 }, { 0x428, 5 }, { 0x430, 2 }, { 0x438, 4 },
+	{ 0x440, 2 }, { 0x450, 2 }, { 0x478, 6 }, { 0x480, 7 },
+	{ 0x488, 2 }, { 0x490, 6 }, { 0x4d0, 4 }, { 0x4d8, 3 }, { 0x4e0, 8 },
+	{ 0x4e8, 6 }, { 0x500, 16 }, { 0x510, 2 }, { 0x518, 3 },
+	{ 0x520, 5 }, { 0x528, 9 }, { 0x538, 2 }, { 0x548, 3 }, { 0x550, 16 },
+	{ 0x578, 32 }, { 0x580, 4 }, { 0x598, 2 }, { 0x5b0, 2 }, { 0x5b8, 2 },
+	{ 0x5c8, 2 }, { 0x5d0, 2 }, { 0x5d8, 3 }, { 0x5e0, 5 }, { 0x5e8, 9 },
+	{ 0x5f0, 17 }, { 0x5f8, 2 }, { 0x600, 3 }, { 0x608, 2 }, { 0x610, 2 },
+	{ 0x618, 3 }, { 0x628, 2 }, { 0x630, 2 },
+	{ 0x648, 3 }, { 0x688, 2 }, { 0x690, 2 }, { 0x6a0, 2 }, { 0x6b0, 2 },
+};
+
+/*  mapcolor(), and the maps of the other planes from 0x1000.  */
+static void mapcolor(struct vgx_gl *g, unsigned i, uint32_t v)
+{
+	if (i < CMAPSIZE)
+		setmap(g->cmap[i], v);
+	else if (i < CMAPSIZE + 256) {
+		setmap(g->ovmap[i & 255], v);
+		if (i < CMAPSIZE + 16)
+			setmap(g->auxmap[i & 15], v);
+	}
+	g->cmap_dirty = 1;
+}
+
+/*  The GM's own commands (510 to 528): a code and arguments.  */
+static void gm_command(struct vgx_gl *g, const uint32_t *w, int n)
+{
+	switch (w[0]) {
+	case 0x03:			/*  the cursor, 0: none  */
+		g->cur_on = w[1] != 0;
+		g->cur_moved = 1;
+		break;
+	case 0x07:
+		setmap(g->curmap[w[1] & 3], w[2]);
+		g->cur_moved = 1;
+		break;
+	case 0x08:
+		setmap(g->auxmap[w[1] & 15], w[2]);
+		g->cmap_dirty = 1;
+		break;
+	case 0x0b:
+		set_dispmode(g, w[1]);
+		break;
+	case 0x28:			/*  context, window ID  */
+		if (n > 2 && w[1] < NCX) {
+			g->cxs[w[1]].wid = w[2] & 0xff;
+			g->widmode[w[2] & 0xff] = g->cxs[w[1]].dispmode;
+			g->rs_ok = 0;
+			dirty_all(g);
+		}
+		break;
+	case 0x2a:			/*  context, window: x, y, size  */
+		if (n > 3 && w[1] < NCX) {
+			g->cxs[w[1]].ox = (int32_t) w[2];
+			g->cxs[w[1]].oy = (int32_t) w[3];
+			set_view(&g->cxs[w[1]]);
+		}
+		break;
+	default:
+		debugmsg(g->subsys, "", VERBOSITY_DEBUG,
+		    "GM command 0x%x (0x%x) not done", (int) w[0],
+		    n > 1? (int) w[1] : 0);
+	}
+}
+
+/*  Command 2c8: one of the lighting parameters.  */
+static void light_param(struct vcx *c, int what, float v)
+{
+	struct light *l = &c->light[c->ltgt & 31];
+
+	switch (what) {
+	case 0x02: c->mat[0].diffuse[3] = v; break;
+	case 0x03: c->mat[0].shine = v + 8; break;
+	case 0x04: c->first = (int) v; break;
+	case 0x05: c->ltgt = (int) v; break;
+	case 0x06: l->next = (int) v; break;
+	case 0x0a: c->nlights = clampi(to_int(v), 0, MAXLIGHTS); break;
+	case 0x0b: c->lit = v != 0; break;
+	case 0x0d: c->localviewer = v != 0; break;
+	case 0x0e: c->twoside = v != 0; break;
+	case 0x0f: c->backmat = v != 0; break;
+	case 0x12: case 0x13: case 0x14:
+		c->mat[0].ci[what - 0x12] = v; break;
+	case 0x15: case 0x16: case 0x17:
+		c->mat[1].ci[what - 0x15] = v; break;
+	case 0x18: c->mat[1].diffuse[3] = v; break;
+	case 0x19: c->mat[1].shine = v + 8; break;
+	case 0x1d: l->exp = v; break;
+	case 0x1e: l->spread = v; break;
+	case 0x1f: l->spot = v != 0; break;
+	}
+}
+
+static void vec(float *d, const uint32_t *w, int n)
+{
+	while (n-- > 0)
+		*d++ = fl(*w++);
+}
+
+/*  With lmcolor(), a colour command sets a part of the material: LMC_COLOR
+    (0) the lit colour itself, 1 emission, 2 ambient and diffuse, 3 ambient,
+    4 diffuse, 5 specular.  (Inferred: GL's LMC_ constants.)  */
+static void set_color(struct vcx *c, const float *f)
+{
+	struct mat *m = &c->mat[0];
+	int i;
+
+	memcpy(c->col, f, sizeof(c->col));
+	c->ci_last = 0;
+	c->litcol = c->lmcolor != 0;
+	for (i = 0; i < 3; i++) {
+		float v = f[i] / 255;
+		if (c->lmcolor == 1)
+			m->emission[i] = v;
+		if (c->lmcolor == 2 || c->lmcolor == 3)
+			m->ambient[i] = v;
+		if (c->lmcolor == 2 || c->lmcolor == 4)
+			m->diffuse[i] = v;
+		if (c->lmcolor == 5)
+			m->specular[i] = v;
+	}
+	if (c->lmcolor == 2 || c->lmcolor == 4)
+		m->diffuse[3] = f[3] / 255;
+}
+
+#define	S16HI(w)	((float) (int16_t) ((w) >> 16))
+#define	S16LO(w)	((float) (int16_t) (w))
+#define	I32(w)		((float) (int32_t) (w))
+
+/*  The commands that draw or set colours; returns 0 if op isn't one.  */
+static int exec_draw(struct vgx_gl *g, int op, const uint32_t *w, int n)
+{
+	struct vcx *c = g->c;
+	const float *r = c->rpos, *p = c->gpos;
+	float f[4];
+	int i;
+
+	switch (op) {
+	case 0x098: begin(g, P_POINT); break;
+	case 0x0a0: begin(g, P_LINE); break;
+	case 0x0a8: begin(g, P_CLOSED); break;
+	case 0x0b0: begin(g, P_POLY); break;
+	case 0x0b8: begin(g, P_TMESH); break;
+	case 0x0c0: begin(g, P_QSTRIP); break;
+	case 0x0d0: begin(g, P_OLDPOLY); break;
+	case 0x0c8:
+	case 0x0d8: end(g); break;
+	case 0x0e0: c->tmp ^= 1; break;		/*  swaptmesh()  */
+
+	case 0x0e8: vertex(g, fl(w[0]), fl(w[1]), 0, 1); break;
+	case 0x0f0: vertex(g, db(w), db(w + 2), 0, 1); break;
+	case 0x0f8: vertex(g, I32(w[0]), I32(w[1]), 0, 1); break;
+	case 0x100: vertex(g, S16HI(w[0]), S16LO(w[0]), 0, 1); break;
+	case 0x108: vertex(g, S16LO(w[0]), S16HI(w[1]), 0, 1); break;
+	case 0x110: vertex(g, fl(w[0]), fl(w[1]), fl(w[2]), 1); break;
+	case 0x118: vertex(g, db(w), db(w + 2), db(w + 4), 1); break;
+	case 0x120: vertex(g, I32(w[0]), I32(w[1]), I32(w[2]), 1); break;
+	case 0x128: vertex(g, S16HI(w[0]), S16LO(w[0]), S16HI(w[1]), 1);
+		break;
+	case 0x130: vertex(g, S16LO(w[0]), S16HI(w[1]), S16LO(w[1]), 1);
+		break;
+	case 0x138: vertex(g, fl(w[0]), fl(w[1]), fl(w[2]), fl(w[3])); break;
+	case 0x140: vertex(g, db(w), db(w + 2), db(w + 4), db(w + 6)); break;
+	case 0x148: vertex(g, I32(w[0]), I32(w[1]), I32(w[2]), I32(w[3]));
+		break;
+	case 0x150: vertex(g, S16HI(w[0]), S16LO(w[0]), S16HI(w[1]),
+		    S16LO(w[1])); break;
+	case 0x158: vertex(g, S16LO(w[0]), S16HI(w[1]), S16LO(w[1]),
+		    S16HI(w[2])); break;
+	case 0x160: vertex(g, r[0] + fl(w[0]), r[1] + fl(w[1]), r[2], 1);
+		break;
+	case 0x168: vertex(g, r[0] + I32(w[0]), r[1] + I32(w[1]), r[2], 1);
+		break;
+	case 0x170: vertex(g, r[0] + fl(w[0]), r[1] + fl(w[1]),
+		    r[2] + fl(w[2]), 1); break;
+	case 0x178: vertex(g, r[0] + I32(w[0]), r[1] + I32(w[1]),
+		    r[2] + I32(w[2]), 1); break;
+	case 0x180:	/*  In an object: n3f(), a word to skip, and v3f().  */
+	case 0x190:
+		vec(f, w, 3);
+		normal(c, f);
+		c->litcol = 1;
+		if (op == 0x180)
+			vertex(g, fl(w[4]), fl(w[5]), fl(w[6]), 1);
+		break;
+	case 0x188:	/*  The same with c3f().  */
+		f[3] = 255;
+		for (i = 0; i < 3; i++)
+			f[i] = fl(w[i]) * 255;
+		set_color(c, f);
+		vertex(g, fl(w[4]), fl(w[5]), fl(w[6]), 1);
+		break;
+
+	case 0x198: case 0x1b0:
+		f[3] = 255;
+		for (i = 0; i < n; i++)
+			f[i] = fl(w[i]) * 255;
+		set_color(c, f);
+		break;
+	case 0x1a0: case 0x1b8:
+		f[3] = 255;
+		for (i = 0; i < n; i++)
+			f[i] = I32(w[i]);
+		set_color(c, f);
+		break;
+	case 0x1a8: case 0x1c0:
+		f[0] = S16HI(w[0]); f[1] = S16LO(w[0]);
+		f[2] = S16HI(w[1]);
+		f[3] = op == 0x1c0? S16LO(w[1]) : 255;
+		set_color(c, f);
+		break;
+	case 0x1c8:
+		for (i = 0; i < 4; i++)
+			f[i] = (w[0] >> (8 * i)) & 0xff;
+		set_color(c, f);
+		break;
+	case 0x1d0: c->ci = I32(w[0]); c->ci_last = 1; break;
+	case 0x1d8: c->ci = fl(w[0]); c->ci_last = 1; break;
+
+	case 0x308: draw_to(g, fl(w[0]), fl(w[1]), fl(w[2])); break;
+	case 0x310: draw_to(g, I32(w[0]), I32(w[1]), I32(w[2])); break;
+	case 0x318: move_to(c, fl(w[0]), fl(w[1]), fl(w[2])); break;
+	case 0x320: move_to(c, I32(w[0]), I32(w[1]), I32(w[2])); break;
+	case 0x328: draw_to(g, p[0] + fl(w[0]), p[1] + fl(w[1]),
+		    p[2] + fl(w[2])); break;
+	case 0x330: draw_to(g, p[0] + I32(w[0]), p[1] + I32(w[1]),
+		    p[2] + I32(w[2])); break;
+	case 0x338: move_to(c, p[0] + fl(w[0]), p[1] + fl(w[1]),
+		    p[2] + fl(w[2])); break;
+	case 0x340: move_to(c, p[0] + I32(w[0]), p[1] + I32(w[1]),
+		    p[2] + I32(w[2])); break;
+
+	case 0x430: c->st[0] = fl(w[0]); c->st[1] = fl(w[1]); break;
+	case 0x438: c->st[0] = db(w); c->st[1] = db(w + 2); break;
+	case 0x440: c->st[0] = I32(w[0]); c->st[1] = I32(w[1]); break;
+	case 0x448: c->st[0] = S16HI(w[0]); c->st[1] = S16LO(w[0]); break;
+	case 0x450: c->st[0] = S16LO(w[0]); c->st[1] = S16HI(w[1]); break;
+
+	default:
+		return 0;
+	}
+	return 1;
+}
+
+/*  A rectangle in screen coordinates.  */
+static void scrrect(struct vgx_gl *g, const uint32_t *w)
+{
+	struct vcx *c = g->c;
+	float a[NATTR];
+	int i, y, y0 = w[1], y1 = w[3];
+
+	memset(a, 0, sizeof(a));
+	for (i = 0; i < 4; i++)
+		a[i] = c->col[i];
+	a[A_CI] = c->ci;
+	if (c->rec)
+		return;
+	raster_state(g);
+	if (y0 < c->my0) y0 = c->my0;
+	if (y1 > c->my1) y1 = c->my1;
+	for (y = y0; y <= y1; y++)
+		hline(g, w[0], w[2], y, 0, a);
+}
+
+static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
+{
+	struct vcx *c = g->c;
+	float m[16];
+	uint32_t v[4];
+	int i;
+
+	if (exec_draw(g, op, w, n))
+		return;
+
+	switch (op) {
+
+	/*  The kernel's context switches:  */
+	case 0x000: case 0x008: case 0x010: case 0x018: case 0x030:
+	case 0x048:
+		break;
+	case 0x020:			/*  a new context  */
+	case 0x028:			/*  another context  */
+		g->cx = w[0] % NCX;
+		g->c = &g->cxs[g->cx];
+		if (op == 0x020)
+			cx_reset(g->c);
+		g->rs_ok = 0;
+		g->shown = 1;
+		break;
+
+	case 0x1e0: case 0x350: break;
+	case 0x1e8:
+		/*  Out of MSINGLE, libgl takes the stack as new (one matrix,
+		    gl_init_matrixstack()), and sends only the matrices that
+		    the program then loads: the others are the identity
+		    (inferred).  */
+		if (c->mm == 0 && (w[0] & 3) != 0) {
+			c->mvp = 0;
+			m_ident(c->mv[0]);
+			m_ident(c->proj);
+			m_ident(c->tex);
+		}
+		c->mm = w[0] & 3;
+		c->total_ok = 0;
+		break;
+	case 0x1f0: c->nmode = w[0]; break;
+	case 0x1f8:
+		vec(cur_matrix(c), w, 16);
+		c->total_ok = 0;
+		break;
+	case 0x200:
+		vec(m, w, 16);
+		pre_mult(c, m);
+		break;
+	case 0x208: case 0x210: case 0x218:
+		m_rot(c, (op - 0x208) / 8, fl(w[0]));
+		break;
+	case 0x220:
+		m_ident(m);
+		vec(m + 12, w, 3);
+		pre_mult(c, m);
+		break;
+	case 0x228:
+		m_ident(m);
+		for (i = 0; i < 3; i++)
+			m[5 * i] = fl(w[i]);
+		pre_mult(c, m);
+		break;
+	case 0x230:
+		if (c->mvp < NSTACK - 1) {
+			memcpy(c->mv[c->mvp + 1], c->mv[c->mvp],
+			    sizeof(c->mv[0]));
+			c->mvp ++;
+		}
+		break;
+	case 0x238:
+		if (c->mvp > 0)
+			c->mvp --;
+		c->total_ok = 0;
+		break;
+	case 0x240:
+		vec(c->vp, w + 1, 4);
+		set_view(c);
+		c->vzh = fl(w[5]);
+		c->vzc = fl(w[6]);
+		break;
+	case 0x248:
+		for (i = 0; i < 4; i++)
+			c->mask[i] = clampi(w[i], -0x8000, 0x7fff);
+		set_view(c);
+		break;
+	case 0x250:
+		if (w[1] < 6)
+			c->clip_on = fl(w[0]) != 0?
+			    c->clip_on | (1 << w[1]) :
+			    c->clip_on & ~(1 << w[1]);
+		break;
+	case 0x258:
+		if (w[0] < 6)
+		{
+			vec(m, w + 1, 4);
+			eye_plane(c, c->clip[w[0]], m);
+		}
+		break;
+
+	/*  Lighting:  */
+	case 0x260: break;		/*  a table for the specular power  */
+	case 0x268: vec(c->mat[0].emission, w, 3); break;
+	case 0x270: vec(c->mat[0].ambient, w, 3); break;
+	case 0x278: vec(c->mat[0].diffuse, w, 4); break;
+	case 0x280: vec(c->mat[0].specular, w, 3); break;
+	case 0x288: vec(c->mat[1].emission, w, 3); break;
+	case 0x290: vec(c->mat[1].ambient, w, 3); break;
+	case 0x298: vec(c->mat[1].diffuse, w, 4); break;
+	case 0x2a0: vec(c->mat[1].specular, w, 3); break;
+	case 0x2a8: vec(c->ambsum, w, 3); break;
+	case 0x2b0: vec(c->light[c->ltgt & 31].col, w, 3); break;
+	case 0x2b8: vec(c->light[c->ltgt & 31].pos, w, 4); break;
+	case 0x2c0: vec(c->light[c->ltgt & 31].dir, w, 3); break;
+	case 0x2c8: light_param(c, w[0], fl(w[1])); break;
+	case 0x2d0: c->lmcolor = w[0]; break;
+	case 0x2d8: break;
+
+	case 0x2e0: scrrect(g, w); break;
+	case 0x2f0: clear(g, w); break;
+	case 0x300: mapcolor(g, w[0], w[1]); break;
+	case 0x358:
+		c->backface = fl(w[0]) != 0;
+		c->frontface = fl(w[1]) != 0;
+		break;
+	case 0x360: c->concave = w[0]; break;
+	case 0x368: c->subpixel = w[0]; break;
+	case 0x370: c->flat = fl(w[0]) != 0; break;
+	case 0x378: c->polymode = w[0]; break;
+	case 0x380:			/*  pick(), gselect()  */
+		if (fl(w[0]) != 0)
+			record_start(g, R_SELECT);
+		else
+			record_end(g);
+		break;
+	case 0x650:
+		if (fl(w[0]) != 0)
+			record_start(g, fl(w[0]) < 0? R_BBOX : R_FEEDBACK);
+		else
+			record_end(g);
+		break;
+	case 0x658:
+		if (c->rec == R_FEEDBACK) {
+			rec_float(g, FB_PASSTHROUGH);
+			rec_float(g, 1);
+			rec_float(g, I32(w[0]));
+		}
+		break;
+	case 0x660:			/*  initnames()  */
+		record_names(g);
+		c->nnames = 0;
+		break;
+	case 0x668:
+		record_names(g);
+		if (c->nnames > 0)
+			c->nnames --;
+		c->names[c->nnames++] = w[0];
+		break;
+	case 0x670:
+		record_names(g);
+		if (c->nnames < MAXNAMES)
+			c->names[c->nnames++] = w[0];
+		break;
+	case 0x678:
+		record_names(g);
+		if (c->nnames > 0)
+			c->nnames --;
+		break;
+	case 0x388: break;	/*  resetls(); see line()  */
+	case 0x390: c->zbuffer = fl(w[0]) != 0; break;
+	case 0x3a8: c->fog = fl(w[0]) != 0; break;
+	case 0x3b0:
+		c->fogd = fl(w[0]);
+		for (i = 0; i < 3; i++)
+			c->fogc[i] = (w[1] >> (8 * i)) & 0xff;
+		break;
+	case 0x348: curve(g, (int32_t) w[0]); break;
+	case 0x398: c->cue = fl(w[0]) != 0; break;
+	case 0x3a0: vec(c->cr, w, 8); break;
+	case 0x3b8: c->lw = fl(w[0]); break;
+	case 0x3c0: c->ptsize = fl(w[0]); break;
+	case 0x3c8: c->lnsmooth = w[0] != 0; break;
+	case 0x3d0: c->ptsmooth = w[0] != 0; break;
+
+	/*  Reading back:  */
+	case 0x498:
+		v[0] = c->ci;
+		readback(g, v, 1);
+		break;
+	case 0x4a0:
+		m_update(c);
+		m_vec(m, c->gpos, c->total);
+		readback_f(g, m, 4);
+		break;
+	case 0x4a8:
+		v[0] = (int32_t) floorf(c->cx + 0.5f);
+		v[1] = (int32_t) floorf(c->cy + 0.5f);
+		readback(g, v, 2);
+		break;
+	case 0x4b0: readback_f(g, cur_matrix(c), 16); break;
+	case 0x4b8: readback_f(g, c->mv[c->mvp], 16); break;
+	case 0x4c0: readback_f(g, c->proj, 16); break;
+	case 0x4c8: readback_f(g, c->tex, 16); break;
+	case 0x6a8:
+		v[0] = c->mask[0]; v[1] = c->mask[2];
+		v[2] = c->mask[1]; v[3] = c->mask[3];
+		readback(g, v, 4);
+		break;
+	case 0x508:			/*  "finish"  */
+	case 0x680:
+		readback(g, w, 1);
+		break;
+
+	/*  Characters:  */
+	case 0x4d0: cmov(g, fl(w[0]), fl(w[1]), fl(w[2])); break;
+	case 0x4d8:
+		c->cx = I32(w[0]); c->cy = I32(w[1]); c->cz = I32(w[2]);
+		c->cvalid = 1;
+		break;
+	case 0x4e0:
+		for (i = 0; i < 16; i++)
+			charbits(g, (w[i / 2] >> (i & 1? 0 : 16)) & 0xffff);
+		break;
+	case 0x4e8:
+		raster_state(g);
+		c->ch_h = w[0]; c->ch_wpr = w[1]; c->ch_n = 0;
+		c->ch_x = c->cx + fl(w[2]);
+		c->ch_y = c->cy + fl(w[3]);
+		c->cx += fl(w[4]);
+		c->cy += fl(w[5]);
+		break;
+	case 0x4f0:
+	case 0x4f8:
+	case 0x560: c->rmode = w[0]; break;
+
+	/*  The GM's:  */
+	case 0x500:
+		for (i = 0; i < 16 && g->ngmbuf < GMBUF; i++)
+			g->gmbuf[g->ngmbuf++] = w[i];
+		break;
+	case 0x530:
+		if (w[0] == 4)
+			load_cursor(g);
+		g->ngmbuf = 0;
+		break;
+	case 0x538:			/*  a part of the kernel's page list  */
+		for (i = 0; i < g->ngmbuf && g->npages < GMBUF; i++)
+			g->pages[g->npages++] = g->gmbuf[i];
+		g->ngmbuf = 0;
+		break;
+	case 0x510: case 0x518: case 0x520: case 0x528:
+		gm_command(g, w, n);
+		break;
+	case 0x558:			/*  swapbuffers()  */
+		set_dispmode(g, w[0]);
+		g->swap_wait |= 1 << g->cx;
+		break;
+
+	/*  Raster state:  */
+	case 0x568: c->ls = w[0] & 0xffff; break;
+	case 0x570: c->lsrep = (int32_t) w[0] >= 0? w[0] + 1 : 1; break;
+	case 0x578: memcpy(c->pat, w, sizeof(c->pat)); break;
+	case 0x580:			/*  span processors  */
+		c->tx_wrap = w[0];
+		break;
+	case 0x588: break;
+	case 0x5b0:
+		if (w[0] < 64)
+			c->imp[w[0]] = w[1];
+		g->rs_ok = 0;
+		break;
+	/*  Textures:  */
+	case 0x058: case 0x068: case 0x070: case 0x078: break;
+	case 0x080:			/*  the bank  */
+		g->texptr = ((w[1] >> 29) * 2 + ((w[1] >> 21) & 1)) * TEXBANK;
+		break;
+	case 0x060:
+		g->texptr = (g->texptr & ~(TEXBANK - 1)) |
+		    (w[0] & (TEXBANK - 1));
+		c->tx_base = g->texptr;
+		break;
+	case 0x470:
+		c->tx_on = (int) fl(w[0]);
+		g->rs_ok = 0;
+		break;
+	case 0x478:
+		c->tx_w = clampi(w[1], 1, 1024);
+		c->tx_h = clampi(w[2], 1, 1024);
+		c->tx_max = clampi(w[4], 0, 10);
+		break;
+	case 0x480: case 0x6b0: break;
+	case 0x488:
+		c->tg_on[w[0] & 1] = fl(w[1]) != 0;
+		break;
+	case 0x490:			/*  TG_CONTOUR is 2, TG_LINEAR 3  */
+		vec(m, w + 2, 4);
+		c->tg_eye[w[0] & 1] = w[1] == 2;
+		if (w[1] == 2)
+			eye_plane(c, c->tg_plane[w[0] & 1], m);
+		else
+			memcpy(c->tg_plane[w[0] & 1], m, 4 * sizeof(float));
+		break;
+	case 0x5d0:			/*  the same for minified textures  */
+		c->tx_entmin = 0x80 + w[0] % 0x80;
+		g->rs_ok = 0;
+		break;
+
+	case 0x5c8: case 0x6a0:		/*  the IMP program for drawing  */
+		c->entry = 0x80 + w[0] % (NIMP - 0x80);
+		g->rs_ok = 0;
+		break;
+	case 0x5d8: case 0x5e0: case 0x5e8: case 0x5f0:
+		for (i = 0; 2 * i + 2 < n; i++)
+			if (w[0] / 2 + i < NIMP) {
+				g->c->impcode[w[0] / 2 + i][0] = w[2 * i + 1];
+				g->c->impcode[w[0] / 2 + i][1] = w[2 * i + 2];
+			}
+		g->rs_ok = 0;
+		break;
+	case 0x5f8: break;
+
+	/*  Pixels:  */
+	case 0x608:
+		if (w[0] < 16)
+			c->pm[w[0]] = w[1];
+		break;
+	case 0x610:
+		if (w[0] < 16)
+			c->pc[w[0]] = fl(w[1]);
+		c->px_cpos = 0;
+		break;
+	case 0x628:
+		if (w[0] < 16)
+			c->pc[w[0]] = c->cx + fl(w[1]);
+		c->px_cpos = 1;
+		break;
+	case 0x630:
+		if (w[0] < 16)
+			c->pc[w[0]] = c->cy + fl(w[1]);
+		c->px_cpos = 1;
+		break;
+	case 0x618:
+		switch (w[0]) {
+		case 0:
+			px_read(g, w[2]);
+			g->npages = 0;
+			g->msg(g->extra, GMMSG_COPYDONE, NULL, 0);
+			break;
+		case 1:
+			c->px_on = 1;
+			c->px_x = c->px_y = 0;
+			c->px_skip = c->pm[6];
+			break;
+		case 2:
+		case 4:
+			px_copy(g, w[2]);
+			break;
+		}
+		break;
+
+	default:
+		if (!g->opwarned[op / 8]) {
+			g->opwarned[op / 8] = 1;
+			debugmsg(g->subsys, "", VERBOSITY_WARNING,
+			    "pipe command 0x%03x (0x%08x, %i words) not done",
+			    op, w[0], n);
+		}
+	}
+}
+
+/*
+ *  dev_sgi_vgxgl_write():
+ *
+ *  A word to the pipe, at offset ofs from its start.
+ */
+void dev_sgi_vgxgl_write(struct vgx_gl *g, uint32_t ofs, uint32_t v)
+{
+	ofs &= 0x1ff8;
+	if (g->trace != NULL)
+		fprintf(g->trace, "%s%03x %08x", ofs == 0x800? " " : "\n",
+		    ofs, v);
+	if (ofs == 0x800) {
+		if (g->op == 0x620)
+			px_word(g, v);
+		if (g->op == 0x068) {
+			*tex_at(g, g->texptr, 0) = v;
+			g->texptr = (g->texptr & ~(TEXBANK - 1)) |
+			    ((g->texptr + 1) & (TEXBANK - 1));
+		}
+		if (g->n >= g->want)
+			return;
+		g->w[g->n++] = v;
+	} else if (ofs < 0x800) {
+		g->op = ofs;
+		g->n = g->want = 0;
+		if (g->op == 0x620) {
+			px_word(g, v);
+			return;
+		}
+		g->n = 1;
+		g->want = g->count[ofs / 8];
+		g->w[0] = v;
+	} else				/*  0x1008: before a context switch  */
+		return;
+	if (g->n == g->want) {
+		g->n = g->want = 0;
+		execute(g, g->op, g->w, g->count[g->op / 8]);
+		if (g->trace != NULL)
+			fflush(g->trace);
+	}
+}
+
+
+/*****************************************************************************/
+/*  Vertex DMA  */
+
+
+static int vread32(struct cpu *cpu, uint32_t a, uint32_t *v)
+{
+	unsigned char b[4];
+
+	if (!cpu->memory_rw(cpu, cpu->mem, (int64_t) (int32_t) a, b, 4,
+	    MEM_READ, CACHE_DATA | NO_EXCEPTIONS))
+		return 0;
+	*v = ((uint32_t) b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+	return 1;
+}
+
+#define	DMA_ARM		0xac005000	/*  sw zero,0x5000(zero)  */
+#define	DMA_JR_RA	0x03e00008
+#define	DMA_MAXWORDS	0x20000
+#define	DMA_MAXMARKS	0x4000
+#define	DMA_MINSTEPS	64
+
+/*  A branch at pc, from the registers r: 1 and the next pc after the delay
+    slot, 2 for "jr ra", 0 if it is none (of the kinds known here).  */
+static int dma_branch(uint32_t iw, uint32_t pc, const uint32_t *r,
+	uint32_t *t)
+{
+	int32_t a = r[(iw >> 21) & 31], b = r[(iw >> 16) & 31];
+	int rt = (iw >> 16) & 31, taken;
+
+	if (iw == DMA_JR_RA) {
+		*t = r[31];
+		return 2;
+	}
+	switch (iw >> 26) {
+	case 1:
+		if (rt > 1)
+			return 0;
+		taken = rt? a >= 0 : a < 0;
+		break;
+	case 4:	taken = a == b; break;
+	case 5: taken = a != b; break;
+	case 6: taken = a <= 0; break;
+	case 7: taken = a > 0; break;
+	default: return 0;
+	}
+	*t = taken? pc + 4 + 4 * (int16_t) iw : pc + 8;
+	return 1;
+}
+
+struct dma_mark { uint16_t op, n; };
+
+static void dma_send(struct vgx_gl *g, const struct dma_mark *m, int nm,
+	const uint32_t *w)
+{
+	int k;
+
+	for (; nm > 0; w += m->n, m++, nm--) {
+		dev_sgi_vgxgl_write(g, m->op, w[0]);
+		for (k = 1; k < m->n; k++)
+			dev_sgi_vgxgl_write(g, 0x800, w[k]);
+	}
+}
+
+/*
+ *  dev_sgi_vgxgl_dma():
+ *
+ *  A store to the pipe page's 0x5000 arms the DMA: the board then takes the
+ *  halfword stores that follow, which are to the data of v3f() and the like,
+ *  as "read this for me": (op / 8) << 8 | (words - 1), or with 0x80 for the
+ *  other cache lines of the same data.  They must not reach memory, so the
+ *  code after the arm, to its "jr ra" or to something that is not known
+ *  here, is done by this function.  Only libgl_s has such code.
+ *
+ *  A TLB miss must be taken by the guest, which then runs an arm again: the
+ *  last one, or if there was only the first, that, and it goes on from where
+ *  it was stopped.  It is the same when the CPU's turn is over: each step
+ *  counts as an instruction, so that a program that arms the DMA and then
+ *  loops doesn't stop the machine's time.
+ */
+void dev_sgi_vgxgl_dma(struct vgx_gl *g, struct cpu *cpu)
+{
+	static uint32_t words[DMA_MAXWORDS];
+	static struct dma_mark marks[DMA_MAXMARKS];
+	struct vcx *c = g->c;
+	uint32_t r[32], armr[32], armpc, pc = cpu->pc, iw, v, t = 0;
+	uint32_t first = pc, miss = 0;
+	int maxsteps = cpu->dyntrans_chunk - cpu->n_translated_instrs;
+	uint64_t paddr;
+	int i, k, nw = 0, nm = 0, armnm = 0, steps, ds = cpu->delay_slot, b = 0;
+
+	for (i = 0; i < 32; i++)
+		r[i] = cpu->cd.mips.gpr[i];
+	if (!vread32(cpu, pc, &iw) || iw != DMA_ARM || (ds &&
+	    (!vread32(cpu, pc - 4, &iw) ||
+	    (b = dma_branch(iw, pc - 4, r, &t)) == 0))) {
+		debugmsg_cpu(cpu, g->subsys, "", VERBOSITY_WARNING,
+		    "vertex DMA from an unknown place, pc 0x%08x", pc);
+		return;
+	}
+	armpc = 0;
+	pc = ds? t : pc + 4;
+	if (maxsteps < DMA_MINSTEPS)
+		maxsteps = DMA_MINSTEPS;
+
+	/*  A signal's handler may have drawn since the stop: a state that isn't
+	    this arm's is kept.  (k0 and k1 are the kernel's.)  */
+	for (i = 1; i < 32; i++)
+		if (r[i] != c->dma_gpr[i] && i != 26 && i != 27)
+			break;
+	if (c->dma_pc == first && i == 32) {
+		for (i = 1; i < 32; i++)
+			if (i != 26 && i != 27)
+				r[i] = c->dma_r[i];
+		pc = c->dma_at;
+		b = 0;
+		c->dma_pc = 0;
+	}
+
+	for (steps = 0; b != 2; steps++) {
+		int op, rs, rt, rd, f, sa;
+		int32_t imm;
+
+		if (steps >= maxsteps)
+			goto stop;
+		if (!vread32(cpu, miss = pc, &iw))
+			goto stop;
+		/*  A branch and its delay slot are done together:  */
+		b = dma_branch(iw, pc, r, &t);
+		if (b && !vread32(cpu, miss = pc + 4, &iw))
+			goto stop;
+		op = iw >> 26; rs = (iw >> 21) & 31; rt = (iw >> 16) & 31;
+		rd = (iw >> 11) & 31; sa = (iw >> 6) & 31; f = iw & 0x3f;
+		imm = (int16_t) iw;
+		if (iw == DMA_ARM && !b) {
+			armpc = pc;
+			armnm = nm;
+			memcpy(armr, r, sizeof(r));
+		} else if (iw == 0 || iw == DMA_ARM)
+			;
+		else if (op == 0x09)
+			r[rt] = r[rs] + imm;
+		else if (op == 0x0a)
+			r[rt] = (int32_t) r[rs] < imm;
+		else if (op == 0x0b)
+			r[rt] = r[rs] < (uint32_t) imm;
+		else if (op == 0x0c)
+			r[rt] = r[rs] & (uint16_t) imm;
+		else if (op == 0x0d)
+			r[rt] = r[rs] | (uint16_t) imm;
+		else if (op == 0x0f)
+			r[rt] = (uint32_t) imm << 16;
+		else if (op == 0 && f == 0x21)
+			r[rd] = r[rs] + r[rt];
+		else if (op == 0 && f == 0x23)
+			r[rd] = r[rs] - r[rt];
+		else if (op == 0 && f == 0x24)
+			r[rd] = r[rs] & r[rt];
+		else if (op == 0 && f == 0x25)
+			r[rd] = r[rs] | r[rt];
+		else if (op == 0 && f == 0x00)
+			r[rd] = r[rt] << sa;
+		else if (op == 0 && f == 0x02)
+			r[rd] = r[rt] >> sa;
+		else if (op == 0 && f == 0x03)
+			r[rd] = (int32_t) r[rt] >> sa;
+		else if (op == 0x23) {			/*  lw  */
+			if (!vread32(cpu, miss = r[rs] + imm, &v))
+				goto stop;
+			r[rt] = v;
+		} else if (op == 0x29) {		/*  sh  */
+			uint32_t code = r[rt] & 0xffff;
+			uint32_t a = (r[rs] + imm) & ~3;
+			int cnt = (code & 0x1f) + 1;
+			if (code & 0x80)
+				cnt = 0;
+			else if (nm >= DMA_MAXMARKS ||
+			    nw + cnt > DMA_MAXWORDS) {
+				/*  Full.  The arms until now are done:  */
+				dma_send(g, marks, nm, words);
+				nm = nw = 0;
+				armpc = 0;
+			}
+			for (k = 0; k < cnt; k++)
+				if (!vread32(cpu, miss = a + 4 * k,
+				    &words[nw + k]))
+					goto stop;
+			if (cnt > 0) {
+				marks[nm].op = (code >> 8) << 3;
+				marks[nm++].n = cnt;
+				nw += cnt;
+			}
+		} else {
+			if (b)
+				b = 0;
+			break;
+		}
+		r[0] = 0;
+		pc = b? t : pc + 4;
+		miss = 0;
+	}
+	dma_send(g, marks, nm, words);
+	goto done;
+
+stop:
+	if (armpc != 0) {
+		/*  The guest runs the last arm, and has a miss there.  */
+		dma_send(g, marks, armnm, words);
+		pc = armpc;
+		memcpy(r, armr, sizeof(r));
+		goto done;
+	}
+	dma_send(g, marks, nm, words);
+	c->dma_pc = first;
+	c->dma_at = pc;
+	memcpy(c->dma_r, r, sizeof(r));
+	for (i = 0; i < 32; i++)
+		c->dma_gpr[i] = cpu->cd.mips.gpr[i];
+	if (steps < maxsteps) {
+		if (!cpu->translate_v2p(cpu, (int64_t) (int32_t) miss,
+		    &paddr, 0)) {
+			cpu->n_translated_instrs += steps;
+			return;
+		}
+		c->dma_pc = 0;		/*  no miss: the guest shall see  */
+	} else {
+		pc = ds? first - 4 : first;
+		memcpy(r, c->dma_gpr, sizeof(r));
+	}
+done:
+	for (i = 1; i < 32; i++)
+		if (r[i] != (uint32_t) cpu->cd.mips.gpr[i])
+			cpu->cd.mips.gpr[i] = (int64_t) (int32_t) r[i];
+	/*  As in dev_sgi_gm.c's gm_dma_skip().  */
+	cpu->delay_slot = NOT_DELAYED;
+	cpu->pc = (int64_t) (int32_t) pc;
+	if (cpu->is_32bit)
+		mips32_pc_to_pointers(cpu);
+	else
+		mips_pc_to_pointers(cpu);
+	if (ds)
+		cpu->delay_slot = EXCEPTION_IN_DELAY_SLOT;
+	cpu->n_translated_instrs += steps;
+	if (cpu->n_translated_instrs >= cpu->dyntrans_chunk)
+		mips_cpu_stop_after_instr(cpu);		/*  (at pc)  */
+}
+
+
+/*****************************************************************************/
+/*  The screen  */
+
+
+static void show(struct vgx_gl *g, int x0, int y0, int x1, int y1)
+{
+	struct vfb_data *fb = g->fb;
+	int x, y;
+
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 >= XS) x1 = XS - 1;
+	if (y1 >= YS) y1 = YS - 1;
+	if (x0 > x1 || y0 > y1)
+		return;
+	for (y = y0; y <= y1; y++) {
+		int o = y * XS + x0;
+		unsigned char *p = fb->framebuffer + o * 3;
+		for (x = x0; x <= x1; x++, o++, p += 3) {
+			uint32_t mode = g->widmode[g->wid[o]];
+			uint32_t v = g->pl[(mode >> 2) & 1][o];
+			int aux = g->aux[o], a = 0, ci = mode & 3;
+			uint8_t rgb[3], *q = rgb;
+
+			if (mode & 0x60)		/*  popup  */
+				a = aux & 0xc;
+			if (mode & 0x18)		/*  overlay  */
+				a |= aux & 3;
+			if (ci)
+				v &= ci == 3? 0xff : 0xfff;
+			if (a)
+				q = g->auxmap[a];
+			else if (!ci && (mode & 0x4000) && (v >> 24))
+				q = g->ovmap[v >> 24];
+			else if ((v & 0xffffff) == 0 && (mode & 0x80) &&
+			    (aux & 3))			/*  underlay  */
+				q = g->auxmap[aux & 3];
+			else if (ci)
+				q = g->cmap[v];
+			else
+				setmap(rgb, v);
+			memcpy(p, q, 3);
+		}
+	}
+	if (fb->update_x1 == -1 || fb->update_x1 > x0)
+		fb->update_x1 = x0;
+	if (fb->update_x2 == -1 || fb->update_x2 < x1)
+		fb->update_x2 = x1;
+	if (fb->update_y1 == -1 || fb->update_y1 > y0)
+		fb->update_y1 = y0;
+	if (fb->update_y2 == -1 || fb->update_y2 < y1)
+		fb->update_y2 = y1;
+}
+
+/*
+ *  dev_sgi_vgxgl_flush():
+ *
+ *  Brings the framebuffer up to date, with the cursor at cx, cy (from the
+ *  top).  Returns 0 if graphics hasn't started.
+ */
+int dev_sgi_vgxgl_flush(struct vgx_gl *g, int cx, int cy)
+{
+	int x, y;
+
+	record_poll(g);
+	if (!g->shown)
+		return 0;
+	if (g->cmap_dirty)
+		dirty_all(g);
+	g->cmap_dirty = 0;
+	if (cx != g->cur_x || cy != g->cur_y)
+		g->cur_moved = 1;
+	if (g->dx0 > g->dx1 && !g->cur_moved)
+		return 1;
+	if (g->cur_drawn)
+		show(g, g->cur_x - CURSOR / 2, g->cur_y - CURSOR / 2,
+		    g->cur_x + CURSOR / 2, g->cur_y + CURSOR / 2);
+	show(g, g->dx0, g->dy0, g->dx1, g->dy1);
+	g->dx0 = XS; g->dy0 = YS;
+	g->dx1 = g->dy1 = -1;
+	g->cur_x = cx; g->cur_y = cy;
+	g->cur_moved = 0;
+	g->cur_drawn = g->cur_on;
+	if (!g->cur_on)
+		return 1;
+	cx -= CURSOR / 2; cy -= CURSOR / 2;
+	show(g, cx, cy, cx + CURSOR - 1, cy + CURSOR - 1);
+	for (y = 0; y < CURSOR; y++)
+		for (x = 0; x < CURSOR; x++)
+			if (g->cur[y][x] && cx + x >= 0 && cx + x < XS &&
+			    cy + y >= 0 && cy + y < YS)
+				memcpy(g->fb->framebuffer + ((cy + y) * XS +
+				    cx + x) * 3, g->curmap[g->cur[y][x]], 3);
+	return 1;
+}
+
+/*
+ *  dev_sgi_vgxgl_retrace():
+ *
+ *  The contexts that wait for a swapbuffers() since the last retrace, bit n
+ *  for context n.
+ */
+uint32_t dev_sgi_vgxgl_retrace(struct vgx_gl *g)
+{
+	uint32_t w = g->swap_wait;
+
+	g->swap_wait = 0;
+	return w;
+}
+
+/*
+ *  dev_sgi_vgxgl_reset():
+ *
+ *  The GM was reset, or shows its textport.
+ */
+void dev_sgi_vgxgl_reset(struct vgx_gl *g)
+{
+	int i;
+
+	g->shown = 0;
+	g->cur_on = 0;
+	g->swap_wait = 0;
+	g->n = g->want = g->ngmbuf = g->npages = 0;
+	for (i = 0; i < NCX; i++)
+		cx_reset(&g->cxs[i]);
+	g->c = &g->cxs[g->cx = 0];
+	g->rs_ok = 0;
+}
+
+/*
+ *  dev_sgi_vgxgl_init():
+ *
+ *  mem() reads or writes main memory for the GM; msg() sends the host a
+ *  message.
+ */
+struct vgx_gl *dev_sgi_vgxgl_init(struct vfb_data *fb, int subsys,
+	void *extra, void (*mem)(void *, uint32_t, void *, size_t, int),
+	void (*msg)(void *, uint32_t, const void *, uint32_t))
+{
+	struct vgx_gl *g;
+	const char *s = getenv("GXEMUL_VGX_TRACE");
+	size_t i;
+
+	CHECK_ALLOCATION(g = (struct vgx_gl *) malloc(sizeof(*g)));
+	memset(g, 0, sizeof(*g));
+	g->fb = fb;
+	g->subsys = subsys;
+	g->extra = extra;
+	g->mem = mem;
+	g->msg = msg;
+	for (i = 0; i < 2; i++)
+		CHECK_ALLOCATION(g->pl[i] = (uint32_t *) calloc(XS * YS, 4));
+	CHECK_ALLOCATION(g->z = (int32_t *) calloc(XS * YS, 4));
+	CHECK_ALLOCATION(g->stamp = (uint32_t *) calloc(XS * YS, 4));
+	CHECK_ALLOCATION(g->texram = (uint32_t *) calloc(16 * TEXBANK, 4));
+	CHECK_ALLOCATION(g->aux = (uint8_t *) calloc(XS * YS, 1));
+	CHECK_ALLOCATION(g->wid = (uint8_t *) calloc(XS * YS, 1));
+	CHECK_ALLOCATION(g->wid2 = (uint8_t *) calloc(XS * YS, 1));
+	memset(g->count, 1, sizeof(g->count));
+	for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
+		g->count[counts[i].op / 8] = counts[i].n;
+	if (s != NULL)
+		g->trace = fopen(s, "w");
+	dirty_all(g);
+	dev_sgi_vgxgl_reset(g);
+	return g;
+}
