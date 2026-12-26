@@ -631,8 +631,19 @@ static double pit_instr_time(struct cpu *cpu)
 	    PIT_PROM_INSTR_TIME : PIT_INSTR_TIME;
 }
 
-/*  The longest time between two ticks that the guest sees (seconds):  */
-#define	PIT_MAX_CATCH_UP	0.2
+/*
+ *  The longest time between two ticks that the guest sees (seconds).  The
+ *  emulator itself can stop for a while: on Windows, at least with the screen
+ *  locked, SDL_RenderPresent() often waits about half a second when the window
+ *  is redrawn rarely.  The guest's clock must not lose that time (with 0.2
+ *  seconds here it ran up to 10% slow), so only a longer time counts as one
+ *  in which the emulator did not run (the debugger, or a host that slept).
+ */
+#define	PIT_MAX_CATCH_UP	2.0
+
+/*  Interrupts of a timer that wait for delivery, at most: more than those of
+    PIT_MAX_CATCH_UP at IRIX's 100 Hz.  */
+#define	PIT_MAX_PENDING		400
 
 static double pit_host_time(struct ip15_board *d)
 {
@@ -910,9 +921,9 @@ static void pit_catch_up(struct ip15_board *d)
 		if (n > c->periods_seen) {
 			c->pending += n - c->periods_seen;
 			c->periods_seen = n;
-			/*  Don't fall behind by more than a second or so:  */
-			if (c->pending > 100)
-				c->pending = 100;
+			/*  Don't fall behind by more than a few seconds:  */
+			if (c->pending > PIT_MAX_PENDING)
+				c->pending = PIT_MAX_PENDING;
 		}
 	}
 }
