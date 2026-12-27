@@ -327,6 +327,9 @@ struct sgi_gt {
 	    gave them.  auxmode: what each WID shows, from GM function
 	    0x26 (gl_auxresolve): the planes << 3, 0x80 for underlay.  */
 	uint8_t		auxmode[256];
+	uint8_t		smallmap[256];	/*  5.3: 0x10 + the colour map, if the
+					    ID is in multimap() mode  */
+	int		blank;		/*  the screen is black (5.3)  */
 	uint8_t		ovl[GT_YSIZE][GT_XSIZE];
 	uint8_t		auxmap[16][3];
 	int		dx0, dy0, dx1, dy1;	/*  dirty, fb coordinates  */
@@ -3774,12 +3777,20 @@ void dev_sgi_gt_copycx(struct sgi_gt *g, int cx, void *buf, int load)
 void dev_sgi_gt_mapcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr)
 {
 	uint8_t *e = g->cmap[index % GT_CMAPSIZE];
+	int i;
 
 	if (e[0] == (abgr & 0xff) && e[1] == ((abgr >> 8) & 0xff) &&
 	    e[2] == ((abgr >> 16) & 0xff))
 		return;
 	e[0] = abgr; e[1] = abgr >> 8; e[2] = abgr >> 16;
 	index %= GT_CMAPSIZE;
+	/*  In multimap() mode pixels don't hold the whole index.  */
+	for (i = 0; i < 256; i++)
+		if (g->smallmap[i] == (0x10 | index >> 8)) {
+			g->dx0 = g->dy0 = 0;
+			g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+			break;
+		}
 	/*  No pixel holds it: nothing to repaint.  */
 	if (g->ci_count[index] == 0)
 		return;
@@ -3831,6 +3842,20 @@ static void gt_fb_update(struct vfb_data *fb, int x0, int y0, int x1, int y1)
 		fb->update_y2 = y1;
 }
 
+/*  A pixel in multimap() mode: the lower 8 bits of its index, in one of 16
+    maps of 256 colours.  */
+static void gt_multimap(struct sgi_gt *g, int x, int y, unsigned char *p)
+{
+	int id = g->wid[y][x];
+	unsigned ci = g->disp[id]? g->cib[y][x] : g->cia[y][x];
+
+	if (ci == GT_NOCI)
+		memcpy(p, g->disp[id]? g->imgb[y][x] : g->img[y][x], 3);
+	else
+		memcpy(p, g->cmap[(g->smallmap[id] & 0xf) << 8 | (ci & 0xff)],
+		    3);
+}
+
 /*  Copies the image to the framebuffer, x0..x1, y0..y1 (from the top).  */
 static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 {
@@ -3845,6 +3870,10 @@ static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 	for (y = y0; y <= y1; y++) {
 		unsigned char *p = g->fb->framebuffer + (y * GT_XSIZE + x0) * 3;
 		int x;
+		if (g->blank) {
+			memset(p, 0, (x1 - x0 + 1) * 3);
+			continue;
+		}
 		for (x = x0; x <= x1; x++, p += 3) {
 			int m = g->auxmode[g->wid[y][x]];
 			int o = g->ovl[y][x] & ((m >> 3) & 0xf);
@@ -3859,6 +3888,8 @@ static void gt_copy(struct sgi_gt *g, int x0, int y0, int x1, int y1)
 			}
 			if (o != 0)
 				memcpy(p, g->auxmap[o], 3);
+			else if (g->smallmap[g->wid[y][x]])
+				gt_multimap(g, x, y, p);
 			else if (g->disp[g->wid[y][x]])
 				memcpy(p, g->imgb[y][x], 3);
 			else
@@ -3878,6 +3909,8 @@ static void gt_draw_cursor(struct sgi_gt *g)
 	int x0 = g->cur_x - GT_CURSOR / 2, y0 = g->cur_y - GT_CURSOR / 2;
 	int x, y;
 
+	if (g->blank)
+		return;
 	for (y = 0; y < GT_CURSOR; y++) {
 		int fy = y0 + y;
 		if (fy < 0 || fy >= GT_YSIZE)
@@ -4016,6 +4049,7 @@ void dev_sgi_gt_rel53(struct sgi_gt *g, int on)
 	int i;
 
 	g->rel53 = on;
+	memset(g->smallmap, 0, sizeof(g->smallmap));
 	for (i = 0; i < 256; i++)
 		g->gamma[0][i] = g->gamma[1][i] = g->gamma[2][i] = i;
 	g->dx0 = g->dy0 = 0;
@@ -4023,16 +4057,42 @@ void dev_sgi_gt_rel53(struct sgi_gt *g, int on)
 }
 
 /*  _doxmapmode() in gm2_7.u: bits 0 and 1, how the colour planes are shown
-    (1 indices, 0 RGB: here each pixel knows itself); 2, bank B; 3 to 6, the
-    aux planes; 7, the lower two of these are an underlay.  */
+    (1 indices, 0 RGB: here each pixel knows itself; 3 indices with multimap());
+    2, bank B; 3 to 6, the aux planes; 7, the lower two of these are an
+    underlay; 8 to 11, setmap()'s map.  */
 void dev_sgi_gt_displaymode(struct sgi_gt *g, unsigned id, uint32_t mode)
 {
 	int bank = (mode & 4) != 0;
+	int map = (mode & 3) == 3? 0x10 | ((mode >> 8) & 0xf) : 0;
 
-	if (id > 255 || (g->auxmode[id] == (mode & 0xf8) && g->disp[id] == bank))
+	if (id > 255 || (g->auxmode[id] == (mode & 0xf8) &&
+	    g->disp[id] == bank && g->smallmap[id] == map))
 		return;
+	g->smallmap[id] = map;
 	g->auxmode[id] = mode & 0xf8;
 	g->disp[id] = bank;
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+}
+
+/*  _setsmallmap() in gm2_7.u, for cyclemap(): another map for a window ID.
+    (Without multimap() mode it isn't seen.)  */
+void dev_sgi_gt_smallmap(struct sgi_gt *g, unsigned id, int map)
+{
+	if (id > 255 || g->smallmap[id] == 0 ||
+	    g->smallmap[id] == (0x10 | (map & 0xf)))
+		return;
+	g->smallmap[id] = 0x10 | (map & 0xf);
+	g->dx0 = g->dy0 = 0;
+	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
+}
+
+/*  Blanks the screen, or shows it again.  What is drawn is kept.  */
+void dev_sgi_gt_blank(struct sgi_gt *g, int on)
+{
+	if (g->blank == on)
+		return;
+	g->blank = on;
 	g->dx0 = g->dy0 = 0;
 	g->dx1 = GT_XSIZE - 1; g->dy1 = GT_YSIZE - 1;
 }

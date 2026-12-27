@@ -156,6 +156,7 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMSTAT_STORESIZE	156	/*  its size (16384)  */
 #define	GMSTAT_CURX		4	/*  the cursor's position (the kernel)  */
 #define	GMSTAT_CURY		8
+#define	GMSTAT_BLANK		80	/*  5.3: the kernel blanks the screen  */
 #define	GMSTAT_CURSOR		256	/*  5.3's kernel: a byte unused, the
 					    glyph's slot, the mode (0: no
 					    cursor), another, and its colours
@@ -206,6 +207,17 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GMFN_PAGETABLE		0x3d	/*  0, bytes (2), then the pages' physical
 					    addresses (2 each)  */
 #define	GMFN_LOADCX		0x3e	/*  context, bytes, 0: from there  */
+#define	GMFN_INITCX		0x06	/*  5.3: _init_context()  */
+#define	GMFN_INITCX2		0x07
+#define	GMFN_BLANK		0x15	/*  5.3, blankscreen(): 0 blanks  */
+#define	GMFN_BLINK		0x16	/*  5.3, blink(): retraces, index, its
+					    other colour (2), its own (2)  */
+#define	GMFN_CYCLEMAP		0x1b	/*  5.3, cyclemap(): retraces, map, the
+					    next map  */
+#define	GMFN_SETMON		0x29	/*  5.3, setvideo(): the video registers
+					    0x18, 0x1a, 0x19, the cursor's
+					    offsets  */
+#define	GMFN_GETMON		0x48	/*  5.3, getvideo(): the same  */
 #define	GMFN_GAMMA		0x1d	/*  256 values for r, for g, for b  */
 #define	GMFN_GETMAP		0x09	/*  1: the aux planes', index, count  */
 #define	GMFN_INPUTCX		0x46	/*  gl_gminputcontext: cx; no answer  */
@@ -310,6 +322,8 @@ extern unsigned char font8x16[];
 #define	GM_RQMAX		64
 #define	GM_NSAVED		256	/*  contexts that programs wait for  */
 #define	GM_CXBUF_SAVED		0x208	/*  as gm2_7.u saves of the buffer  */
+#define	GM_NBLINK		20	/*  blinking colours, in gm2_7.u  */
+#define	GM_NMAPS		16	/*  colour maps of multimap()  */
 #define	GM_GLYPHS		16	/*  _cursorcache in gm2_7.u  */
 
 struct sgi_gm_data {
@@ -387,9 +401,25 @@ struct sgi_gm_data {
 	uint16_t	glyphs[GM_GLYPHS][512];	/*  fn 0x27's cursors  */
 	uint8_t		cursor[16];	/*  GMSTAT_CURSOR's bytes, as shown  */
 	uint32_t	pages;		/*  fn 0x3d: the first page  */
+	uint16_t	mon[5];		/*  fn 0x29, see gm_setmon()  */
+	int		gl_blank;	/*  fn 0x15 blanked the screen  */
+	uint32_t	kernel_blank;	/*  GMSTAT_BLANK, as last seen  */
+	struct gm_blink {
+		uint16_t	cx, rate, index, left;
+		uint32_t	rgb[2];	/*  its own colour, the other one  */
+		int		other;	/*  which one is shown  */
+	} blink[GM_NBLINK];
+	int		n_blink;
+	struct gm_cycle {		/*  cyclemap(), per context  */
+		uint16_t	len[GM_NMAPS], next[GM_NMAPS];
+		uint16_t	map, left;
+	} cycle[GM_NCX];
+	int		cyclewid[GM_NCX];	/*  fn 0x49: its window ID  */
 	struct gm_savedcx {		/*  see gm_storecx53()  */
 		uint32_t	gen;	/*  0: free  */
 		struct gm_pipestate pipe;
+		struct gm_cycle	cycle;
+		int		cyclewid;
 		uint8_t		cxbuf[GM_CXBUF_SAVED];
 		void		*gt;	/*  dev_sgi_gt.c's state  */
 	} *saved[GM_NSAVED];
@@ -1318,6 +1348,8 @@ static void gm_storecx53(struct sgi_gm_data *d, uint32_t cx)
 		d->savedgen = 1;
 	s->gen = d->savedgen;
 	s->pipe = d->pipe[cx];
+	s->cycle = d->cycle[cx];
+	s->cyclewid = d->cyclewid[cx];
 	dev_sgi_gt_copycx(d->gt, cx, s->gt, 0);
 	memset(s->cxbuf, 0, sizeof(s->cxbuf));
 	gm_cxbuf_copy(d, cx, s->cxbuf, sizeof(s->cxbuf), 0);
@@ -1342,6 +1374,8 @@ static void gm_loadcx53(struct sgi_gm_data *d, uint32_t cx, uint32_t bytes)
 	}
 	if (cx < GM_NCX && gen != 0 && s != NULL && s->gen == gen) {
 		d->pipe[cx] = s->pipe;
+		d->cycle[cx] = s->cycle;
+		d->cyclewid[cx] = s->cyclewid;
 		dev_sgi_gt_copycx(d->gt, cx, s->gt, 1);
 		gm_cxbuf_copy(d, cx, s->cxbuf, sizeof(s->cxbuf), 1);
 		s->gen = 0;
@@ -1351,6 +1385,113 @@ static void gm_loadcx53(struct sgi_gm_data *d, uint32_t cx, uint32_t bytes)
 		debugmsg(d->subsys, "", VERBOSITY_WARNING, "context %i: the "
 		    "state to load (%u) is not known", (int) cx, (unsigned) gen);
 	gm_cxmoved(d, bytes);
+}
+
+/*
+ *  The video registers (_setmon() and _getmon() in gm2_7.u): the timing and
+ *  the sync (0x18), the clock (0x1a), and at 0x19 stereo and more, of which
+ *  bit 0 shows the picture; then the cursor's offsets.  They are kept for
+ *  getvideo() and getmonitor(), but only that bit does something here: a
+ *  window on the host has no video timing.
+ */
+static void gm_setmon(struct sgi_gm_data *d, const uint16_t *a)
+{
+	d->mon[0] = a[0] & 0xff;
+	d->mon[1] = a[1] & 0x9f;	/*  5 and 6 only strobe the clock  */
+	d->mon[2] = a[2] & 0xff;
+	if (a[3] != 0 || a[4] != 0) {
+		d->mon[3] = a[3];
+		d->mon[4] = a[4];
+	}
+	dev_sgi_gt_blank(d->gt, !(d->mon[2] & 1));
+}
+
+/*  _do_blank_screen() in gm2_7.u.  */
+static void gm_blank53(struct sgi_gm_data *d)
+{
+	d->mon[2] &= ~1;
+	if (!d->gl_blank && d->kernel_blank == 0)
+		d->mon[2] |= 1;
+	dev_sgi_gt_blank(d->gt, !(d->mon[2] & 1));
+}
+
+/*
+ *  blink() (_blink() in gm2_7.u): a colour that changes to another and back
+ *  every so many retraces.  0 retraces: no longer, and its own colour is
+ *  back; 0xffff: the same for all of the context's.  One that blinks already
+ *  gets the new rate and other colour, but keeps its own.
+ */
+static void gm_blink53(struct sgi_gm_data *d, uint16_t cx, const uint16_t *a)
+{
+	uint32_t other = (uint32_t) a[2] << 16 | a[3];
+	struct gm_blink *b;
+	int i, k = 0, found = 0;
+
+	for (i = 0; i < d->n_blink; i++) {
+		b = &d->blink[i];
+		if (a[0] == 0xffff? b->cx == cx : b->index == a[1]) {
+			found = 1;
+			if (a[0] == 0 || a[0] == 0xffff) {
+				dev_sgi_gt_mapcolor(d->gt, b->index, b->rgb[0]);
+				continue;
+			}
+			b->rate = a[0];
+			b->rgb[1] = other;
+		}
+		d->blink[k++] = *b;
+	}
+	d->n_blink = k;
+	if (found || a[0] == 0 || a[0] == 0xffff || k >= GM_NBLINK)
+		return;
+	b = &d->blink[d->n_blink++];
+	b->cx = cx;
+	b->rate = b->left = a[0];
+	b->index = a[1];
+	b->rgb[0] = (uint32_t) a[4] << 16 | a[5];
+	b->rgb[1] = other;
+	b->other = 0;
+}
+
+/*  Colours that blink and maps that cycle, at the retrace (_do_cycle()).  */
+static void gm_cycle53(struct sgi_gm_data *d)
+{
+	int i;
+
+	for (i = 0; i < GM_NCX; i++) {
+		struct gm_cycle *c = &d->cycle[i];
+		if (c->left == 0 || --c->left != 0)
+			continue;
+		c->map = c->next[c->map] % GM_NMAPS;
+		c->left = c->len[c->map];
+		dev_sgi_gt_smallmap(d->gt, d->cyclewid[i], c->map);
+	}
+	for (i = 0; i < d->n_blink; i++) {
+		struct gm_blink *b = &d->blink[i];
+		if (--b->left != 0)
+			continue;
+		b->left = b->rate;
+		b->other = !b->other;
+		dev_sgi_gt_mapcolor(d->gt, b->index, b->rgb[b->other]);
+	}
+}
+
+/*  5.3's microcode starts: what lasts from one command to the next.  */
+static void gm_reset53(struct sgi_gm_data *d)
+{
+	d->gl_blank = d->kernel_blank = 0;
+	d->n_blink = 0;
+	memset(d->cycle, 0, sizeof(d->cycle));
+	memset(d->cyclewid, 0, sizeof(d->cyclewid));
+	/*  The 60 Hz monitor's, as setmonitor(HZ60) in 5.3's libgl.so sends
+	    them.  (_gm_init() blanks the screen until X asks for it.  Here
+	    the text console stays until X draws.)  */
+	d->mon[0] = 0xf0;
+	d->mon[1] = 0;
+	d->mon[2] = 1;
+	d->mon[3] = 0x12a;
+	d->mon[4] = 0x405;
+	if (d->gt != NULL)
+		dev_sgi_gt_blank(d->gt, 0);
 }
 
 /*
@@ -1365,7 +1506,7 @@ static void gm_loadcx53(struct sgi_gm_data *d, uint32_t cx, uint32_t bytes)
  *	    display ID, not to a context.
  *	o)  Functions 0x14, 0x15, 0x1d, 0x2b, 0x33 and 0x34 are done at the
  *	    next vertical retrace, in order (_retrace_functions).  (Here
- *	    0x14, 0x1d and 0x33 are done at once.)
+ *	    0x14, 0x15, 0x1d and 0x33 are done at once.)
  *
  *  Returns 0 if the command is as in gm.u, 1 if it is done, 2 if its arguments
  *  are gone already.
@@ -1449,6 +1590,51 @@ static int gm_command53(struct sgi_gm_data *d, uint32_t code)
 			    sizeof(d->glyphs[0]));
 		gm_readback(d, GMFN_LOADCURSOR);
 		return 1;
+	case GMFN_BLANK:
+		if (n >= 2) {
+			d->gl_blank = a[1] == 0;
+			gm_blank53(d);
+		}
+		return 1;
+	case GMFN_BLINK:
+		if (n >= 7)
+			gm_blink53(d, dram_rd32(d, GMDRAM_CX), a + 1);
+		return 1;
+	case GMFN_CYCLEMAP:
+		if (n >= 4 && dram_rd32(d, GMDRAM_CX) < GM_NCX) {
+			struct gm_cycle *c = &d->cycle[dram_rd32(d, GMDRAM_CX)];
+			c->map = a[2] % GM_NMAPS;
+			c->len[c->map] = c->left = a[1];
+			c->next[c->map] = a[3];
+		}
+		return 1;
+	case GMFN_LOADWID:
+		if (n >= 2 && dram_rd32(d, GMDRAM_CX) < GM_NCX)
+			d->cyclewid[dram_rd32(d, GMDRAM_CX)] = a[1];
+		return 1;	/*  only the WID, and no answer; 3.3.2's is
+				    another function (cx, WID)  */
+	case GMFN_INITCX: case GMFN_INITCX2:
+		if (n >= 2 && a[1] < GM_NCX)
+			memset(&d->cycle[a[1]], 0, sizeof(d->cycle[0]));
+		return 1;
+	case GMFN_SETMON:
+		if (n >= 6)
+			gm_setmon(d, a + 1);
+		return 1;
+	case GMFN_GETMON:
+		{
+			uint32_t buf = gm_cxbuf(d);
+			gm_readback(d, GMFN_GETMON);
+			if (buf != 0) {
+				gm_wr32(d, buf + 8, (uint32_t) d->mon[0] << 16 |
+				    d->mon[1]);
+				gm_wr32(d, buf + 12, (uint32_t) d->mon[2] << 16 |
+				    d->mon[3]);
+				gm_wr32(d, buf + 16, (uint32_t) d->mon[4] << 16);
+				gm_wr32(d, buf + 4, 10);
+			}
+		}
+		return 1;
 	case GMFN_GETMAP:
 		if (n >= 4) {
 			uint32_t buf = gm_cxbuf(d);
@@ -1467,11 +1653,10 @@ static int gm_command53(struct sgi_gm_data *d, uint32_t code)
 	case GT_FN_INITNAMES: case GT_FN_LOADNAME: case GT_FN_PUSHNAME:
 	case GT_FN_POPNAME: case GT_FN_FEEDBACK: case GT_FN_PASSTHROUGH:
 	case GT_FN_ENDPICK: case GT_FN_BOX: case GT_FN_ENDBOX:
-	case 0x1e: case 0x1f: case 0x42: case 0x48:	/*  answered  */
+	case 0x1e: case 0x1f: case 0x42:	/*  answered  */
 		return 0;
 	}
-	/*  Not answered, or nothing we do: blanking the screen (0x15), the
-	    monitor type (0x29) ...  */
+	/*  Not answered, or nothing we do.  */
 	debugmsg(d->subsys, "", VERBOSITY_INFO, "function 0x%x (IRIX 5.3): "
 	    "nothing done", a[0]);
 	return 1;
@@ -1482,9 +1667,19 @@ static void gm_retrace53(struct sgi_gm_data *d)
 {
 	uint32_t swapped = 0, comm = GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURSOR;
 	uint8_t c[16], m[8];
+	uint32_t blank;
 	int i, k = 0;
 
 	d->retraces ++;
+	gm_cycle53(d);
+	blank = gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_BLANK);
+	if (blank != d->kernel_blank) {
+		/*  What the kernel turns on again is on, whatever X said.  */
+		if (blank == 0)
+			d->gl_blank = 0;
+		d->kernel_blank = blank;
+		gm_blank53(d);
+	}
 	for (i = 0; i < d->rq_n; i++) {
 		uint16_t *a = d->rq[i].a;
 		if (d->msgq_n >= GM_MSGQ - 1 || (a[0] == GMFN_SWAP53 &&
@@ -1543,6 +1738,7 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 		    "microcode");
 		d->rel53 = 1;
 		memset(d->cursor, 0, sizeof(d->cursor));
+		gm_reset53(d);
 		if (d->gt != NULL)
 			dev_sgi_gt_rel53(d->gt, 1);
 	}
@@ -1890,6 +2086,7 @@ static void gm_pipe(struct sgi_gm_data *d, uint32_t ofs, uint32_t v)
 			d->pipe[v].tok_n = d->pipe[v].tok_int = 0;
 			d->pipe[v].tok_half = 0;
 			d->pipe[v].gmarg_n = 0;
+			memset(&d->cycle[v], 0, sizeof(d->cycle[v]));
 		}
 		if (d->gt != NULL)
 			dev_sgi_gt_token(d->gt, op, fmt, w, 1, 1);
@@ -2785,6 +2982,7 @@ uint32_t dev_sgi_gm_access(struct cpu *cpu, struct sgi_gm_data *d,
 					d->p = &d->pipe[0];
 				}
 				d->rel53 = d->rq_n = 0;
+				gm_reset53(d);
 				for (i = 0; i < GM_NSAVED; i++)
 					if (d->saved[i] != NULL)
 						d->saved[i]->gen = 0;

@@ -684,6 +684,8 @@ void dev_sgi_gt_origin(struct sgi_gt *g, int *x, int *y);
 void dev_sgi_gt_rel53(struct sgi_gt *g, int on);
 void dev_sgi_gt_displaymode(struct sgi_gt *g, unsigned id, uint32_t mode);
 void dev_sgi_gt_gamma(struct sgi_gt *g, const uint16_t *ramp);
+void dev_sgi_gt_smallmap(struct sgi_gt *g, unsigned id, int map);
+void dev_sgi_gt_blank(struct sgi_gt *g, int on);
 void dev_sgi_gt_pattern_on(struct sgi_gt *g, int on);
 uint32_t dev_sgi_gt_getmap(struct sgi_gt *g, unsigned index, int aux);
 void dev_sgi_gt_auxcolor(struct sgi_gt *g, uint32_t index, uint32_t abgr);
