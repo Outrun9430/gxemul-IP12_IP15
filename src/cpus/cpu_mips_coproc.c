@@ -2032,11 +2032,10 @@ void coproc_tlbwri(struct cpu *cpu, int randomflag)
 		paddr = cp->reg[COP0_ENTRYLO0] & R2K3K_ENTRYLO_PFN_MASK;
 
 		/*  Invalidate any code translation, if we are writing
-		    a Dirty page to the TLB:  */
-		if (wf) {
-			cpu->invalidate_code_translation(cpu, paddr,
-			    INVALIDATE_PADDR);
-		}
+		    a Dirty page to the TLB.  (On all CPUs: the stores
+		    through this mapping go straight to host memory.)  */
+		if (wf)
+			cpu_invalidate_code_all_cpus(cpu, paddr);
 
 		/*  Set new last_written_tlb_index hint:  */
 		cpu->cd.mips.last_written_tlb_index = index;
@@ -2134,18 +2133,18 @@ void coproc_tlbwri(struct cpu *cpu, int randomflag)
 
 		/*
 		 *  Invalidate any code translations, if we are writing Dirty
-		 *  pages to the TLB:
+		 *  pages to the TLB (on all CPUs, see above):
 		 */
 
 		if (wf0) {
 			for (ptmp = 0; ptmp < psize; ptmp += 0x1000)
-				cpu->invalidate_code_translation(cpu,
-				    paddr0 + ptmp, INVALIDATE_PADDR);
+				cpu_invalidate_code_all_cpus(cpu,
+				    paddr0 + ptmp);
 		}
 		if (wf1) {
 			for (ptmp = 0; ptmp < psize; ptmp += 0x1000)
-				cpu->invalidate_code_translation(cpu,
-				    paddr1 + ptmp, INVALIDATE_PADDR);
+				cpu_invalidate_code_all_cpus(cpu,
+				    paddr1 + ptmp);
 		}
 
 		/*
