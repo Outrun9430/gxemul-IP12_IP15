@@ -1610,7 +1610,17 @@ static void eeprom_lines(struct ip12_data *d, int cs, int clk)
 /*  The time of an instruction of the 4D/35's 36 MHz R3000A:  */
 #define	PIT_INSTR_TIME		(1.0 / 36000000.0)
 
-#define	PIT_MAX_CATCH_UP	0.2
+/*
+ *  The longest time between two ticks that the guest sees (seconds).  As in
+ *  dev_sgi_ip15.c: the emulator itself can stop for about half a second (on
+ *  Windows, at least with the screen locked, in SDL_RenderPresent()), and
+ *  the guest's clock must not lose that time.
+ */
+#define	PIT_MAX_CATCH_UP	2.0
+
+/*  Interrupts of a timer that wait for delivery, at most: more than those of
+    PIT_MAX_CATCH_UP at IRIX's 100 Hz.  */
+#define	PIT_MAX_PENDING		400
 
 static double pit_host_time(struct ip12_data *d)
 {
@@ -1831,8 +1841,8 @@ static void pit_catch_up(struct ip12_data *d)
 		if (n > c->periods_seen) {
 			c->pending += n - c->periods_seen;
 			c->periods_seen = n;
-			if (c->pending > 100)
-				c->pending = 100;
+			if (c->pending > PIT_MAX_PENDING)
+				c->pending = PIT_MAX_PENDING;
 		}
 	}
 }
@@ -2195,10 +2205,10 @@ DEVICE_TICK(sgi_ip12)
 		if (d->pit_hold == 0) {
 			/*  The host's time from now on goes on from here:  */
 			struct timeval now_tv;
-			long usec;
+			int64_t usec;
 
 			gettimeofday(&now_tv, NULL);
-			usec = (long) (d->pit_now * 1000000.0);
+			usec = (int64_t) (d->pit_now * 1000000.0);
 			d->pit_epoch.tv_sec = now_tv.tv_sec - usec / 1000000;
 			d->pit_epoch.tv_usec = now_tv.tv_usec - usec % 1000000;
 			if (d->pit_epoch.tv_usec < 0) {
@@ -2208,7 +2218,7 @@ DEVICE_TICK(sgi_ip12)
 		}
 	} else if (host_time > d->pit_now + PIT_MAX_CATCH_UP) {
 		double skip = host_time - d->pit_now - PIT_MAX_CATCH_UP;
-		long usec = (long) (skip * 1000000.0);
+		int64_t usec = (int64_t) (skip * 1000000.0);
 
 		d->pit_epoch.tv_sec += usec / 1000000;
 		d->pit_epoch.tv_usec += usec % 1000000;
