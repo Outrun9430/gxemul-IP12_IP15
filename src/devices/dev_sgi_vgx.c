@@ -140,7 +140,8 @@
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	VGX_START_TICKS		2
-#define	VGX_RETRACE_TICKS	41	/*  60 Hz, see dev_sgi_gm.c  */
+#define	VGX_RETRACE_TICKS	41	/*  60 Hz at 40 million instructions a
+					    second: ticks are 2^14 of them  */
 
 /*  The textport:  */
 #define	TX_COLS			80

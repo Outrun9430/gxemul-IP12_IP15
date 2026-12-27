@@ -100,6 +100,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "cpu.h"
 #include "device.h"
@@ -301,9 +302,7 @@ void mips32_pc_to_pointers(struct cpu *);
 #define	GM_DIAGMEM		16384
 
 #define	GM_MSGQ			16
-#define	GM_RETRACE_TICKS	41	/*  60 Hz: ticks are 2^14 instructions
-					    (dev_sgi_ip15.c), at 40 million a
-					    second of guest time  */
+#define	GM_RETRACE_HZ		60	/*  of the host's time  */
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	GM_START_TICKS		2
@@ -386,9 +385,10 @@ struct sgi_gm_data {
 	int		msgq_head, msgq_n;
 
 	/*  Contexts whose swapbuffers() waits for the next vertical
-	    retrace (bit n: context n), and the ticks until it.  */
+	    retrace (bit n: context n), and the 1/60 second of the host's
+	    time that the last one was in.  */
 	uint32_t	swap_wait;
-	int		retrace_ticks;
+	int64_t		last_frame;
 
 	/*  IRIX 5.3's microcode runs (gm2_7.u), not 3.3.2's (gm.u): see
 	    gm_command53().  */
@@ -2895,6 +2895,25 @@ void dev_sgi_gm_doorbell(struct sgi_gm_data *d, int status)
 }
 
 /*
+ *  Is there a vertical retrace at this tick?  They follow the host's time, as
+ *  the guest's clock does.  At most one comes at a tick: when the emulator
+ *  stops for longer than one or runs too slowly, the others are left out.
+ */
+static int gm_retrace_due(struct sgi_gm_data *d)
+{
+	struct timeval tv;
+	int64_t frame;
+
+	gettimeofday(&tv, NULL);
+	frame = (int64_t) tv.tv_sec * GM_RETRACE_HZ +
+	    (int64_t) tv.tv_usec * GM_RETRACE_HZ / 1000000;
+	if (frame == d->last_frame)
+		return 0;
+	d->last_frame = frame;
+	return 1;
+}
+
+/*
  *  dev_sgi_gm_tick():
  *
  *  Called by the machine's tick function.
@@ -2913,8 +2932,7 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		d->wake_hold = 0;
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
 	}
-	if (d->running && --d->retrace_ticks <= 0) {
-		d->retrace_ticks = GM_RETRACE_TICKS;
+	if (d->running && gm_retrace_due(d)) {
 		if (d->rel53 && d->gt != NULL)
 			gm_retrace53(d);
 		/*  A swapper sleeps holding the gfx locks, so its wake
