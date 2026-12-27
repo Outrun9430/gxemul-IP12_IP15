@@ -343,7 +343,7 @@ printf "checking for Windows... "
 printf "#ifndef _WIN32\n#error not Windows\n#endif\nint x;\n" > _testwin.c
 if $CC $CFLAGS -c _testwin.c -o _testwin.o 2> /dev/null; then
 	WINDOWS=YES
-	OTHERLIBS="$OTHERLIBS -lws2_32 -liphlpapi -lcomdlg32 -lole32 -lshell32"
+	OTHERLIBS="$OTHERLIBS -lws2_32 -liphlpapi -lcomdlg32 -lole32 -lshell32 -lwtsapi32"
 	printf "yes\n"
 
 	#  The executable's icon is a resource, compiled by windres:

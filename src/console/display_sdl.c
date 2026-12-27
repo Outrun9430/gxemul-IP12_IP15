@@ -55,6 +55,13 @@
 #define	SDL_MAIN_HANDLED
 #include <SDL.h>
 
+#ifdef _WIN32
+#define	NOCOLOR		/*  its COLOR_* are not ours  */
+#include <windows.h>
+#include <versionhelpers.h>
+#include <wtsapi32.h>
+#endif
+
 #include "display_font.h"
 #include "display_icon.h"
 
@@ -70,6 +77,13 @@
 
 /*  Windows are redrawn at most this often:  */
 #define	MIN_PRESENT_INTERVAL_MS		10
+
+/*  How often to look whether the host's screen is locked:  */
+#define	LOCK_CHECK_INTERVAL_MS		50
+
+/*  After an unlock, the whole window is redrawn this often, for this long:  */
+#define	UNLOCK_REDRAW_INTERVAL_MS	250
+#define	UNLOCK_REDRAW_TIME_MS		2000
 
 /*  The menus' colors:  */
 #define	COLOR_BAR		0xe4e4e4
@@ -100,6 +114,14 @@ struct sdl_window {
 	/*  The texture has changed since the window was redrawn:  */
 	bool		present_pending;
 	Uint32		last_present;
+
+	/*  Not redrawn, as the host's screen was locked:  */
+	bool		skipped;
+
+	/*  Unlocked a moment ago, and when; the last redraw of it all:  */
+	bool		unlocking;
+	Uint32		unlocked_at;
+	Uint32		last_full;
 
 	/*  The font, and the sizes of things, in output pixels:  */
 	int		scale;		/*  output pixels per window point  */
@@ -972,11 +994,97 @@ static void screen_rect(struct fb_window *win, SDL_Rect *r)
 }
 
 
-/*  Redraws a window, from its texture and the menus.  */
+/*
+ *  Is the host's screen locked?  On Windows, SDL_RenderPresent() then often
+ *  waits for about half a second, and the emulator with it.  (The desktop that
+ *  gets the input doesn't tell: it stays the same one while Windows shows its
+ *  lock screen.  Before Windows 8, the session's flag is unreliable.)
+ */
+static bool screen_locked(void)
+{
+#ifdef _WIN32
+	static bool locked = false, checked = false;
+	static Uint32 last_check;
+	Uint32 now = SDL_GetTicks();
+	WTSINFOEXW *info = NULL;
+	DWORD len = 0;
+
+	if (checked && now - last_check < LOCK_CHECK_INTERVAL_MS)
+		return locked;
+	checked = true;
+	last_check = now;
+
+	locked = false;
+	if (IsWindows8OrGreater() &&
+	    WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,
+	    WTS_CURRENT_SESSION, WTSSessionInfoEx, (LPWSTR *) &info, &len)) {
+		locked = len >= sizeof(*info) && info->Level == 1 &&
+		    info->Data.WTSInfoExLevel1.SessionFlags ==
+		    WTS_SESSIONSTATE_LOCK;
+		WTSFreeMemory(info);
+	}
+	return locked;
+#else
+	return false;
+#endif
+}
+
+
+/*  Copies the part of the screen image that has changed to the texture.  */
+static void update_texture(struct fb_window *win)
+{
+	struct sdl_window *sw = SWIN(win);
+	SDL_Rect r = { sw->dirty_x1, sw->dirty_y1,
+	    sw->dirty_x2 - sw->dirty_x1, sw->dirty_y2 - sw->dirty_y1 };
+
+	SDL_UpdateTexture(sw->texture, &r,
+	    &win->screen[r.y * win->xsize + r.x],
+	    win->xsize * sizeof(uint32_t));
+	sw->dirty = false;
+}
+
+
+/*  Is it time for another redraw of the whole window, after an unlock?  */
+static bool unlock_redraw_due(struct sdl_window *sw)
+{
+	return sw->unlocking &&
+	    SDL_GetTicks() - sw->last_full >= UNLOCK_REDRAW_INTERVAL_MS;
+}
+
+
+/*
+ *  Redraws a window, from its texture and the menus.  While the host's screen
+ *  is locked, that waits: display_backend_check_events() tries again, until
+ *  the screen is unlocked.  Then it redraws the whole window, and again for a
+ *  while: a redraw may be lost while Windows leaves its lock screen, and SDL
+ *  doesn't tell.
+ */
 static void present(struct fb_window *win)
 {
 	struct sdl_window *sw = SWIN(win);
+	Uint32 now = SDL_GetTicks();
+	bool full;
 	SDL_Rect r;
+
+	if (screen_locked()) {
+		sw->present_pending = true;
+		sw->skipped = true;
+		return;
+	}
+	if (sw->skipped) {
+		sw->skipped = false;
+		sw->unlocking = true;
+		sw->unlocked_at = now;
+		sw->last_full = now - UNLOCK_REDRAW_INTERVAL_MS;
+	}
+	full = unlock_redraw_due(sw);
+	if (full) {
+		/*  All of it, in case the texture was lost, too:  */
+		display_backend_update(win, 0, 0, win->xsize, win->ysize);
+		update_texture(win);
+		if (now - sw->unlocked_at >= UNLOCK_REDRAW_TIME_MS)
+			sw->unlocking = false;
+	}
 
 	font_init(win);
 	screen_rect(win, &r);
@@ -989,6 +1097,8 @@ static void present(struct fb_window *win)
 
 	sw->present_pending = false;
 	sw->last_present = SDL_GetTicks();
+	if (full)
+		sw->last_full = sw->last_present;
 }
 
 
@@ -1241,13 +1351,7 @@ void display_backend_flush(struct fb_window *win)
 	struct sdl_window *sw = SWIN(win);
 
 	if (sw->dirty) {
-		SDL_Rect r = { sw->dirty_x1, sw->dirty_y1,
-		    sw->dirty_x2 - sw->dirty_x1, sw->dirty_y2 - sw->dirty_y1 };
-
-		SDL_UpdateTexture(sw->texture, &r,
-		    &win->screen[r.y * win->xsize + r.x],
-		    win->xsize * sizeof(uint32_t));
-		sw->dirty = false;
+		update_texture(win);
 		sw->present_pending = true;
 	}
 
@@ -1565,7 +1669,8 @@ void display_backend_check_events(struct machine *m)
 		struct sdl_window *sw = SWIN(win);
 		if (sw == NULL)
 			continue;
-		if (sw->present_pending || sw->menus_drawn != menus->generation
+		if (sw->present_pending || unlock_redraw_due(sw)
+		    || sw->menus_drawn != menus->generation
 		    || sw->status_drawn != menus->status_generation)
 			present(win);
 	}
