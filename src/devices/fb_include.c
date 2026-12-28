@@ -94,6 +94,28 @@ void REDRAW(struct vfb_data *d, int addr, int len)
 			macro_put_pixel;
 			x++;
 		}
+	} else if (d->bit_depth == 24) {
+		/*
+		 *  A row of r,g,b bytes.  This is most of the work when a
+		 *  whole screen is redrawn, so it is done without looking at
+		 *  the format and the window's edges for each pixel:  four
+		 *  bytes at a time, which compilers make one load of.  The
+		 *  last pixel has no byte after it.
+		 */
+		if (y < d->win_ysize && x < d->win_xsize) {
+			const unsigned char *p = d->framebuffer +
+			    (size_t) y * d->bytes_per_line + x * 3;
+			uint32_t *out = d->fb_window->pixels +
+			    (size_t) y * d->fb_window->xsize + x;
+
+			if (npixels > d->win_xsize - x)
+				npixels = d->win_xsize - x;
+			for (pixel=0; pixel<npixels-1; pixel++, p+=3)
+				out[pixel] = (((uint32_t) p[0] << 24) |
+				    ((uint32_t) p[1] << 16) |
+				    ((uint32_t) p[2] << 8) | p[3]) >> 8;
+			out[pixel] = (p[0] << 16) | (p[1] << 8) | p[2];
+		}
 	} else {	/*  d->bit_depth > 8  */
 		for (pixel=0; pixel<npixels; pixel++) {
 			int r, g, b;
