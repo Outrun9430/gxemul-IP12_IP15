@@ -173,6 +173,12 @@ static void disconnect(struct vnc_client *c, const char *why)
 	TRACE(c, "disconnected%s%s", why != NULL ? ": " : "",
 	    why != NULL ? why : "");
 
+	/*  The guest shouldn't see its buttons pressed forever:  */
+	for (int b = 0; b < 3; b++)
+		if (c->buttons & (1 << b))
+			console_mouse_button(b + 1, 0);
+	c->buttons = 0;
+
 	socket_close(c->fd);
 	c->fd = -1;
 	free(c->in);

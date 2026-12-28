@@ -67,6 +67,7 @@ struct mvme393_data {
 
 	int                 vram_dirty;
 	int                 mouse_buttons;	/*  last passed to the guest  */
+	int                 mouse_unsent;	/*  presses not yet passed  */
 };
 
 static struct mvme393_data *s_mvme393 = NULL;
@@ -776,9 +777,13 @@ static void dev_mvme393_tick(struct cpu *cpu, void *extra)
 		 *  A change of the buttons waits until the guest has taken
 		 *  the event before it (event_pending is in[12..15]), so that
 		 *  a quick press and release are both seen. A release must be
-		 *  passed on even when the mouse doesn't move.
+		 *  passed on even when the mouse doesn't move. A press that
+		 *  waits is kept, as console_getmouse() tells of a short
+		 *  click only once.
 		 */
 		console_getmouse(&dx, &dy, &buttons, &fb_nr);
+		d->mouse_unsent |= buttons & ~d->mouse_buttons;
+		buttons |= d->mouse_unsent;
 		if (buttons != d->mouse_buttons && in[15] != 0 &&
 		    (uint32_t)(((uint32_t)in[8] << 24) | (in[9] << 16) |
 		    (in[10] << 8) | in[11]) != (uint32_t)buttons)
@@ -793,6 +798,7 @@ static void dev_mvme393_tick(struct cpu *cpu, void *extra)
 			in[8] = (buttons >> 24) & 0xff; in[9] = (buttons >> 16) & 0xff; in[10] = (buttons >> 8) & 0xff; in[11] = buttons & 0xff;
 			in[12] = 0; in[13] = 0; in[14] = 0; in[15] = 1;
 			d->mouse_buttons = buttons;
+			d->mouse_unsent &= ~buttons;
 		}
 
 		/* Deliver queued keyboard events if previous event was consumed */

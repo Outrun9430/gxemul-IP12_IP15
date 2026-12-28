@@ -1220,10 +1220,14 @@ void console_mouse_coordinate_update(int dx, int dy, int fb_nr)
  *  X11 event handler.  button is 1 (left), 2 (middle), or 3 (right), and
  *  pressed = 1 for pressed, 0 for not pressed.  A button that is released
  *  before the guest has read that it was pressed stays pressed until then, so
- *  that a short click isn't lost.
+ *  that a short click isn't lost.  Other buttons (a mouse may have more) are
+ *  ignored.
  */
 void console_mouse_button(int button, int pressed)
 {
+	if (button < 1 || button > 3)
+		return;
+
 	int mask = 1 << (3-button);
 
 	if (pressed) {

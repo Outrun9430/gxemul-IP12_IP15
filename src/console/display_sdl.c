@@ -158,6 +158,14 @@ static struct machine *held_machine = NULL;
 static SDL_Scancode last_keydown_scancode = SDL_SCANCODE_UNKNOWN;
 static bool last_keydown_repeat = false;
 
+/*
+ *  The mouse buttons (1 << button) that the guest was told are pressed, and
+ *  those released for it by release_held_buttons(), but still held by the
+ *  user.
+ */
+static unsigned int held_buttons = 0;
+static unsigned int dropped_buttons = 0;
+
 
 static void release_held_key(void)
 {
@@ -165,6 +173,35 @@ static void release_held_key(void)
 		console_key_up(held_machine->main_console_handle);
 	held_scancode = SDL_SCANCODE_UNKNOWN;
 	held_machine = NULL;
+}
+
+
+/*  button = 1,2,3 = left,middle,right; others are not for the guest.  */
+static void button_down(int button)
+{
+	if (button < 1 || button > 3)
+		return;
+	held_buttons |= 1 << button;
+	console_mouse_button(button, 1);
+}
+
+
+static void button_up(int button)
+{
+	if (button < 1 || button > 3)
+		return;
+	held_buttons &= ~(1 << button);
+	console_mouse_button(button, 0);
+}
+
+
+/*  For when the mouse no longer is the guest's: it wouldn't be told.  */
+static void release_held_buttons(void)
+{
+	dropped_buttons |= held_buttons;
+	for (int button = 1; button <= 3; button++)
+		if (held_buttons & (1 << button))
+			button_up(button);
 }
 
 
@@ -1122,6 +1159,8 @@ static void grab(struct fb_window *win)
 
 static void ungrab(void)
 {
+	release_held_buttons();
+
 	if (grabbed == NULL)
 		return;
 
@@ -1531,6 +1570,7 @@ static void key_down(struct fb_window *win, const SDL_KeyboardEvent *kev)
 static void handle_event(const SDL_Event *ev)
 {
 	struct fb_window *win;
+	unsigned int bit;
 
 	switch (ev->type) {
 
@@ -1623,21 +1663,27 @@ static void handle_event(const SDL_Event *ev)
 		win = fb_window_of(ev->button.windowID);
 		if (win == NULL)
 			break;
+		if (ev->button.button <= 3)
+			dropped_buttons &= ~(1 << ev->button.button);
 		if (grabbed == win) {
-			console_mouse_button(ev->button.button, 1);
+			button_down(ev->button.button);
 		} else if (!menu_mouse_event(win, ev)) {
 			grab(win);
-			console_mouse_button(ev->button.button, 1);
+			button_down(ev->button.button);
 		}
 		break;
 
-	/*  A click in the screen grabs the mouse:  */
+	/*  A click in the screen grabs the mouse (but not the end of one
+	    during which the mouse was released):  */
 	case SDL_MOUSEBUTTONUP:
 		win = fb_window_of(ev->button.windowID);
 		if (win == NULL)
 			break;
-		if (grabbed == win)
-			console_mouse_button(ev->button.button, 0);
+		bit = ev->button.button <= 3 ? 1 << ev->button.button : 0;
+		if (dropped_buttons & bit)
+			dropped_buttons &= ~bit;
+		else if (grabbed == win || (held_buttons & bit))
+			button_up(ev->button.button);
 		else if (!menu_mouse_event(win, ev))
 			grab(win);
 		break;
