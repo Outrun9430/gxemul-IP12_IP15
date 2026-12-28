@@ -929,10 +929,20 @@ static void pit_catch_up(struct ip15_board *d)
 	}
 }
 
+/*
+ *  The next interrupt that waits comes at once, not at the next tick: while a
+ *  program draws a lot, there can be fewer ticks a second than IRIX's 100
+ *  interrupts, and its clock lost time.
+ */
 static void pit_ack(struct ip15_board *d, int nr)
 {
 	d->timer_asserted[nr] = 0;
 	board_lines(d);
+	if (d->pit[nr].pending > 0) {
+		d->pit[nr].pending --;
+		d->timer_asserted[nr] = 1;
+		board_lines(d);
+	}
 }
 
 

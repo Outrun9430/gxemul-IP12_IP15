@@ -303,6 +303,7 @@ void mips32_pc_to_pointers(struct cpu *);
 
 #define	GM_MSGQ			16
 #define	GM_RETRACE_HZ		60	/*  of the host's time  */
+#define	GM_SHOW_TICKS		8	/*  at least, between redraws at it  */
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	GM_START_TICKS		2
@@ -389,6 +390,7 @@ struct sgi_gm_data {
 	    time that the last one was in.  */
 	uint32_t	swap_wait;
 	int64_t		last_frame;
+	int		show_ticks;	/*  since the last redraw then  */
 
 	/*  IRIX 5.3's microcode runs (gm2_7.u), not 3.3.2's (gm.u): see
 	    gm_command53().  */
@@ -2925,6 +2927,8 @@ int dev_sgi_gm_retrace_due(int64_t *last_frame)
  */
 void dev_sgi_gm_tick(struct sgi_gm_data *d)
 {
+	int retrace = 0;
+
 	if (d->running && d->start_ticks > 0 && --d->start_ticks == 0) {
 		gm_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_ALIVE_MAGIC);
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "running (0x%x)",
@@ -2938,6 +2942,7 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
 	}
 	if (d->running && dev_sgi_gm_retrace_due(&d->last_frame)) {
+		retrace = 1;
 		if (d->rel53 && d->gt != NULL)
 			gm_retrace53(d);
 		/*  A swapper sleeps holding the gfx locks, so its wake
@@ -2962,6 +2967,18 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		    (int32_t) gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURX),
 		    GM_YSIZE - 1 + d->rel53 - (int32_t) gm_rd32(d, GMCOMM_ADDR +
 		    GMCOMM_ALIVE + GMSTAT_CURY));
+
+	/*  The window's own tick counts instructions, and few are done while
+	    a program draws a lot: show the changes at the retrace, too.  A
+	    redraw takes the time of some ticks, so without a minimum of them
+	    in between little would be left for the guest.  */
+	if (d->show_ticks < GM_SHOW_TICKS)
+		d->show_ticks ++;
+	if (retrace && d->show_ticks >= GM_SHOW_TICKS && d->fb != NULL &&
+	    d->fb->update_x2 != -1) {
+		d->show_ticks = 0;
+		dev_fb_tick(d->machine->cpus[0], d->fb);
+	}
 }
 
 /*
