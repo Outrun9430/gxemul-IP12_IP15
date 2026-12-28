@@ -546,10 +546,12 @@ static void tx_refresh(struct sgi_gm_data *d)
 	if (!d->tx_on || d->fb == NULL || d->gfx_on)
 		return;
 
-	if (d->cursor_drawn_y >= 0 && (d->cursor_drawn_x != d->cx ||
-	    d->cursor_drawn_y != d->cy))
-		tx_dirty(d, d->cursor_drawn_y);
-	tx_dirty(d, d->cy);
+	/*  (The cursor doesn't blink.)  */
+	if (d->cursor_drawn_x != d->cx || d->cursor_drawn_y != d->cy) {
+		if (d->cursor_drawn_y >= 0)
+			tx_dirty(d, d->cursor_drawn_y);
+		tx_dirty(d, d->cy);
+	}
 
 	if (d->dirty_y0 > d->dirty_y1)
 		return;
