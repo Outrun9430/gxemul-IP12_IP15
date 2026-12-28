@@ -20,8 +20,10 @@
 #  and checks hinv's graphics line through telnet.
 #
 #  It prints one PASS/FAIL/SKIP line per check and a summary, and exits with 1
-#  if any check failed.  Every wait has a timeout.  It only stops the emulator
-#  processes that it started itself (by their process handle).
+#  if any check failed.  With one CPU, a telnet login that lost its prompt to a
+#  race in IRIX is tried once more: a RETRY line, and again in the summary.
+#  Every wait has a timeout.  It only stops the emulator processes that it
+#  started itself (by their process handle).
 #
 #  After a run where every check passed it deletes what it made in the
 #  scratch folder (the disk copies, logs, the PNG), and the folder itself if
@@ -53,6 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FONT_C = os.path.join(HERE, "..", "src", "devices", "fonts", "font8x16.c")
 
 results = []		# (name, ok, detail); ok None = skipped
+retries = []		# the runs whose telnet login needed a second try
 logf = None
 
 #  The machines.  "console": the serial console's name in the control
@@ -103,6 +106,10 @@ def check(name, ok, detail=""):
 
 class Fail(Exception):
 	pass
+
+
+class LostPrompt(Fail):
+	"""telnet: the greeting came, but login's prompt did not."""
 
 
 # ---------------------------------------------------------------------------
@@ -340,12 +347,28 @@ def login_serial(emu):
 # ---------------------------------------------------------------------------
 #  Telnet from the host
 
+#  IRIX's telnetd and login race: telnetd starts login on a pty, and only then
+#  sets the pty to packet mode (TIOCPKT).  If login gets the CPU first and has
+#  written "login: " by then, telnetd takes the "l" for packet mode's control
+#  byte: "ogin: " arrives, or nothing.  Which of them runs first depends on the
+#  clock ticks that telnetd was charged with before.  Mostly these are too few
+#  on the emulator, but not if the host is busy; with only 12.5 million
+#  instructions a second (a 4D/20's clock rate), most logins lose the prompt.
+#  If nothing arrives, login gives up after 60 seconds.  A connection that is
+#  closed much sooner has another reason, and is a failure.
+#  So with one CPU a login that failed in just this way is tried once more,
+#  and that is reported.  Not with more CPUs: there it was the emulator's
+#  fault once (too long turns of the CPUs), and should show.
+
+LOGIN_GIVES_UP = 45	# seconds; 60, less some for a slow guest clock
+
 def telnet_run(port, cmd, tmo=120):
 	"""Logs in as root through the NAT forward, runs cmd, returns its
 	output (or raises)."""
 	s = socket.create_connection(("127.0.0.1", port), timeout=30)
 	buf = bytearray()
-	end = time.time() + tmo
+	start = time.time()
+	end = start + tmo
 
 	def recv_until(pats):
 		while time.time() < end:
@@ -355,6 +378,10 @@ def telnet_run(port, cmd, tmo=120):
 			except socket.timeout:
 				continue
 			if not b:
+				if pats == ["login:"] and b"IRIX" in buf and \
+				    time.time() - start >= LOGIN_GIVES_UP:
+					raise LostPrompt("telnet connection "
+					    "closed, no login prompt")
 				raise Fail("telnet connection closed")
 			i = 0
 			while i < len(b):
@@ -372,6 +399,9 @@ def telnet_run(port, cmd, tmo=120):
 			for p in pats:
 				if p in t:
 					return p
+			if pats == ["login:"] and "ogin: " in t:
+				raise LostPrompt("telnet login prompt "
+				    "without its first byte")
 		raise Fail("telnet timed out waiting for %s" % pats)
 	try:
 		recv_until(["login:"])
@@ -388,6 +418,24 @@ def telnet_run(port, cmd, tmo=120):
 		return t
 	finally:
 		s.close()
+
+
+def telnet_check(emu, tag, cpus, port, cmd):
+	"""telnet_run() while the guest runs; with one CPU, a second try
+	after a lost prompt (see above)."""
+	def run():
+		return emu.run_while(lambda: telnet_run(port, cmd), 180)
+	try:
+		return run()
+	except LostPrompt as ex:
+		if cpus != 1:
+			raise
+		retries.append(tag)
+		line = "RETRY %s telnet login (%s; the guest's telnetd/" \
+		    "login race)" % (tag, ex)
+		print(line, flush=True)
+		log(line)
+	return run()
 
 
 # ---------------------------------------------------------------------------
@@ -642,8 +690,8 @@ def run_serial(a, cpus, port, fwd):
 		    " ".join(out.split())[-60:])
 
 		try:
-			out = emu.run_while(lambda: telnet_run(fwd,
-			    "echo tel''net-ok-`hostname`"), 180)
+			out = telnet_check(emu, tag, cpus, fwd,
+			    "echo tel''net-ok-`hostname`")
 			m = re.search(r"telnet-ok-\w+", out or "")
 			check("%s telnet login" % tag, m is not None,
 			    m.group(0) if m else "timed out")
@@ -709,8 +757,7 @@ def run_display(a, cpus, port, fwd):
 		if P["display"] == "4sight":
 			cmd = "hinv; ps -e | grep pandora"
 		try:
-			out = emu.run_while(lambda: telnet_run(fwd, cmd), 180) \
-			    or ""
+			out = telnet_check(emu, tag, cpus, fwd, cmd) or ""
 			g = re.search(r"^.*(%s).*$" % P["graphics"], out, re.M)
 			check("%s hinv graphics (telnet)" % tag, g is not None,
 			    g.group(0).strip()[:60] if g else "no line")
@@ -931,6 +978,8 @@ def main(argv=None):
 	    ", interrupted" if interrupted else ""))
 	for r in bad:
 		print("    FAILED: %s" % r[0])
+	for t in retries:
+		print("    telnet login tried twice: %s" % t)
 	failed = bool(bad or not results or interrupted)
 
 	logf.close()
