@@ -113,6 +113,8 @@ static int console_mouse_dy;		/*  relative since last call  */
 static int console_mouse_fb_nr;		/*  framebuffer number of
 					    host movement, 0-based  */
 static int console_mouse_buttons;	/*  left=4, middle=2, right=1  */
+static int console_mouse_unread;	/*  pressed since the last read  */
+static int console_mouse_released;	/*  and already released again  */
 
 static int allow_slaves = 0;
 static int telnet_port = DEFAULT_TELNET_PORT;	/*  the next port to try  */
@@ -1216,14 +1218,21 @@ void console_mouse_coordinate_update(int dx, int dy, int fb_nr)
  *
  *  Sets a mouse button to be pressed or released. Called by for example an
  *  X11 event handler.  button is 1 (left), 2 (middle), or 3 (right), and
- *  pressed = 1 for pressed, 0 for not pressed.
+ *  pressed = 1 for pressed, 0 for not pressed.  A button that is released
+ *  before the guest has read that it was pressed stays pressed until then, so
+ *  that a short click isn't lost.
  */
 void console_mouse_button(int button, int pressed)
 {
 	int mask = 1 << (3-button);
 
-	if (pressed)
+	if (pressed) {
+		if (!(console_mouse_buttons & mask))
+			console_mouse_unread |= mask;
 		console_mouse_buttons |= mask;
+		console_mouse_released &= ~mask;
+	} else if (console_mouse_unread & mask)
+		console_mouse_released |= mask;
 	else
 		console_mouse_buttons &= ~mask;
 }
@@ -1244,6 +1253,8 @@ void console_getmouse(int *dx, int *dy, int *buttons, int *fb_nr)
 
 	console_mouse_dx = 0;
 	console_mouse_dy = 0;
+	console_mouse_buttons &= ~console_mouse_released;
+	console_mouse_unread = console_mouse_released = 0;
 	console_mouse_n_reads ++;
 }
 
@@ -1569,6 +1580,8 @@ void console_init_main(struct emul *emul)
 	console_mouse_dx = 0;
 	console_mouse_dy = 0;
 	console_mouse_buttons = 0;
+	console_mouse_unread = 0;
+	console_mouse_released = 0;
 
 	telnet_show_ports(emul);
 

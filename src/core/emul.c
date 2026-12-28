@@ -57,6 +57,10 @@
 #include "display.h"
 
 
+/*  At least this often, the display and the mouse are checked (host time):  */
+#define	FLUSH_INTERVAL_MS	8
+
+
 extern int extra_argc;
 extern char **extra_argv;
 
@@ -957,6 +961,8 @@ void emul_run(struct emul *emul)
 	/*  Start emulated clocks:  */
 	timer_start();
 
+	uint32_t last_flush_ms = display_ticks();
+
 
 	/*
 	 *  MAIN LOOP:
@@ -1004,11 +1010,18 @@ void emul_run(struct emul *emul)
 			}
 		}
 
-		/*  Flush display and serial console output every now and then:  */
-		if (bootcpu->ninstrs > bootcpu->ninstrs_flush + (1<<19)) {
+		/*
+		 *  Flush display and serial console output every now and then.
+		 *  Also by the host's time: while the guest draws a lot, few
+		 *  instructions are run, and the mouse would be read only some
+		 *  times a second.
+		 */
+		if (bootcpu->ninstrs > bootcpu->ninstrs_flush + (1<<19) ||
+		    display_ticks() - last_flush_ms >= FLUSH_INTERVAL_MS) {
 			display_check_event(emul);
 			console_flush();
 			bootcpu->ninstrs_flush = bootcpu->ninstrs;
+			last_flush_ms = display_ticks();
 		}
 
 		if (bootcpu->ninstrs > bootcpu->ninstrs_show + (1<<25)) {
