@@ -630,6 +630,7 @@ struct sgi_gm_data *dev_sgi_gm_init(struct machine *machine,
 	struct memory *mem, void (*intr)(void *, int), void *intr_extra);
 void dev_sgi_gm_doorbell(struct sgi_gm_data *d, int status);
 void dev_sgi_gm_tick(struct sgi_gm_data *d);
+int dev_sgi_gm_retrace_due(int64_t *last_frame);
 int dev_sgi_gm_dram(struct sgi_gm_data *d, uint32_t offset, uint8_t *data,
 	size_t len, int writeflag);
 struct sgi_gt;

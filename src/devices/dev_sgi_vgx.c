@@ -140,8 +140,12 @@
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	VGX_START_TICKS		2
-#define	VGX_RETRACE_TICKS	41	/*  60 Hz at 40 million instructions a
-					    second: ticks are 2^14 of them  */
+
+/*  At least this many ticks between two retraces.  A frame can take longer
+    to draw and to show than 1/60 s; each tick would be a retrace then, and
+    only one tick a frame left for the guest, too few for its clock.  */
+#define	VGX_RETRACE_TICKS	16
+
 
 /*  The textport:  */
 #define	TX_COLS			80
@@ -160,7 +164,8 @@ struct sgi_vgx {
 	int		subsys;
 	struct vfb_data	*fb;
 	struct vgx_gl	*gl;
-	int		retrace_ticks;
+	int64_t		last_frame;	/*  of dev_sgi_gm_retrace_due()  */
+	int		retrace_ticks;	/*  since the last retrace  */
 
 	int		running;	/*  the reset register's 1  */
 	int		start_ticks;	/*  to 0xbaad  */
@@ -799,7 +804,7 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 {
 	uint8_t b[4];
 	uint32_t w;
-	int i;
+	int i, retrace = 0;
 
 	if (d->running && d->start_ticks > 0 && --d->start_ticks == 0) {
 		vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_ALIVE_MAGIC);
@@ -814,8 +819,12 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 		vgx_msg(d, GMMSG_UCODEUP, NULL, 0);
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
 	}
-	if (d->running && --d->retrace_ticks <= 0) {
-		d->retrace_ticks = VGX_RETRACE_TICKS;
+	if (d->retrace_ticks < VGX_RETRACE_TICKS)
+		d->retrace_ticks ++;
+	if (d->running && d->retrace_ticks >= VGX_RETRACE_TICKS &&
+	    dev_sgi_gm_retrace_due(&d->last_frame)) {
+		retrace = 1;
+		d->retrace_ticks = 0;
 		if (d->msgq_n < GM_MSGQ - GM_MSGQ_KEEP &&
 		    (w = dev_sgi_vgxgl_retrace(d->gl)) != 0) {
 			for (i = 0; i < 4; i++)
@@ -830,6 +839,11 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 	    VGX_YSIZE - 1 - (int32_t) vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
 	    GMSTAT_CURY)))
 		tx_refresh(d);
+
+	/*  The window's own tick counts instructions, and few are done while
+	    a program draws a lot: show the changes at the retrace, too.  */
+	if (retrace && d->fb != NULL && d->fb->update_x2 != -1)
+		dev_fb_tick(d->machine->cpus[0], d->fb);
 }
 
 /*

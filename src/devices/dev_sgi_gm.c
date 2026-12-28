@@ -2895,11 +2895,14 @@ void dev_sgi_gm_doorbell(struct sgi_gm_data *d, int status)
 }
 
 /*
- *  Is there a vertical retrace at this tick?  They follow the host's time, as
- *  the guest's clock does.  At most one comes at a tick: when the emulator
- *  stops for longer than one or runs too slowly, the others are left out.
+ *  dev_sgi_gm_retrace_due():
+ *
+ *  Is there a vertical retrace at this tick (of the GT or the VGX)?  They
+ *  follow the host's time, as the guest's clock does.  At most one comes at a
+ *  tick: when the emulator stops for longer than one or runs too slowly, the
+ *  others are left out.  *last_frame is the 1/60 second of the last one.
  */
-static int gm_retrace_due(struct sgi_gm_data *d)
+int dev_sgi_gm_retrace_due(int64_t *last_frame)
 {
 	struct timeval tv;
 	int64_t frame;
@@ -2907,9 +2910,9 @@ static int gm_retrace_due(struct sgi_gm_data *d)
 	gettimeofday(&tv, NULL);
 	frame = (int64_t) tv.tv_sec * GM_RETRACE_HZ +
 	    (int64_t) tv.tv_usec * GM_RETRACE_HZ / 1000000;
-	if (frame == d->last_frame)
+	if (frame == *last_frame)
 		return 0;
-	d->last_frame = frame;
+	*last_frame = frame;
 	return 1;
 }
 
@@ -2932,7 +2935,7 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		d->wake_hold = 0;
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
 	}
-	if (d->running && gm_retrace_due(d)) {
+	if (d->running && dev_sgi_gm_retrace_due(&d->last_frame)) {
 		if (d->rel53 && d->gt != NULL)
 			gm_retrace53(d);
 		/*  A swapper sleeps holding the gfx locks, so its wake
