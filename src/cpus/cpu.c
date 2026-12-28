@@ -348,15 +348,35 @@ void cpu_create_or_reset_tc(struct cpu *cpu)
 
 
 /*
+ *  mirror_to_real():
+ *
+ *  RAM can be at more than one physical address (mirrors; see dev_ram.c).
+ *  Code translations, and the right to store straight to a page, are found
+ *  by the physical address that was used, but are about the RAM behind it.
+ *  So the two functions below take care of all addresses of a page.
+ */
+static uint64_t mirror_to_real(struct memory *mem, uint64_t paddr)
+{
+	for (int i = 0; i < mem->n_mirrors; i++) {
+		struct memory_mirror *m = &mem->mirrors[i];
+		if (paddr - m->base < m->length)
+			return paddr - m->base + m->real;
+	}
+
+	return paddr;
+}
+
+
+/*
  *  cpu_invalidate_code_all_cpus():
  *
  *  A write to the physical page paddr (or a mapping of it for writing):
  *  the code translations of every CPU of the machine on that page are
  *  invalid.  (Each CPU has its own translations: on a machine with more
  *  than one CPU, code written by one CPU, or by a device, may have been
- *  translated by another.)
+ *  translated by another.)  Also those made at another address of the page.
  */
-void cpu_invalidate_code_all_cpus(struct cpu *cpu, uint64_t paddr)
+static void invalidate_code_all_cpus(struct cpu *cpu, uint64_t paddr)
 {
 	struct machine *m = cpu->machine;
 
@@ -374,15 +394,39 @@ void cpu_invalidate_code_all_cpus(struct cpu *cpu, uint64_t paddr)
 			    paddr, INVALIDATE_PADDR);
 }
 
+void cpu_invalidate_code_all_cpus(struct cpu *cpu, uint64_t paddr)
+{
+	struct memory *mem = cpu->mem;
+
+	/*  (Mostly no code ran there at a mirror's address, and this is called
+	    for each writable TLB entry that a MIPS guest writes.)  */
+	if (paddr < mem->mirrors_from && (paddr < mem->mirror_code_low ||
+	    paddr >= mem->mirror_code_high)) {
+		invalidate_code_all_cpus(cpu, paddr);
+		return;
+	}
+
+	paddr = mirror_to_real(mem, paddr);
+	invalidate_code_all_cpus(cpu, paddr);
+
+	for (int i = 0; i < mem->n_mirrors; i++) {
+		struct memory_mirror *m = &mem->mirrors[i];
+		if (paddr - m->real < m->length)
+			invalidate_code_all_cpus(cpu,
+			    paddr - m->real + m->base);
+	}
+}
+
 
 /*
  *  cpu_mark_nonwritable_all_cpus():
  *
  *  The first code translation on the physical page paddr: no CPU may write
  *  to that page through its fast store path anymore, so that each write
- *  goes through memory_rw() and invalidates the translations.
+ *  goes through memory_rw() and invalidates the translations.  Not through
+ *  another address of the page either.
  */
-void cpu_mark_nonwritable_all_cpus(struct cpu *cpu, uint64_t paddr)
+static void mark_nonwritable_all_cpus(struct cpu *cpu, uint64_t paddr)
 {
 	struct machine *m = cpu->machine;
 
@@ -398,6 +442,29 @@ void cpu_mark_nonwritable_all_cpus(struct cpu *cpu, uint64_t paddr)
 			m->cpus[i]->invalidate_translation_caches(m->cpus[i],
 			    paddr, JUST_MARK_AS_NON_WRITABLE |
 			    INVALIDATE_PADDR);
+}
+
+void cpu_mark_nonwritable_all_cpus(struct cpu *cpu, uint64_t paddr)
+{
+	struct memory *mem = cpu->mem;
+	uint64_t real = mirror_to_real(mem, paddr);
+
+	if (real != paddr) {
+		uint64_t mask = cpu->machine->arch_pagesize - 1;
+		if ((real & ~mask) < mem->mirror_code_low)
+			mem->mirror_code_low = real & ~mask;
+		if ((real | mask) >= mem->mirror_code_high)
+			mem->mirror_code_high = (real | mask) + 1;
+	}
+
+	mark_nonwritable_all_cpus(cpu, real);
+
+	for (int i = 0; i < mem->n_mirrors; i++) {
+		struct memory_mirror *m = &mem->mirrors[i];
+		if (real - m->real < m->length)
+			mark_nonwritable_all_cpus(cpu,
+			    real - m->real + m->base);
+	}
 }
 
 

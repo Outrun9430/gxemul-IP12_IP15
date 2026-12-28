@@ -164,6 +164,8 @@ struct memory *memory_new(uint64_t physical_max)
 	}
 
 	mem->physical_max = physical_max;
+	mem->mirrors_from = (uint64_t) -1;
+	mem->mirror_code_low = (uint64_t) -1;
 	mem->dev_dyntrans_alignment = 4095;
 
 	s = entries_per_pagetable * sizeof(void *);
@@ -444,6 +446,20 @@ void memory_device_register(struct memory *mem, const char *device_name,
 	mem->devices[newi].dyntrans_write_high = 0;
 	mem->devices[newi].f = f;
 	mem->devices[newi].extra = extra;
+
+	if (flags & DM_EMULATED_RAM) {
+		struct memory_mirror *m;
+		CHECK_ALLOCATION(mem->mirrors = (struct memory_mirror *)
+		    realloc(mem->mirrors, sizeof(struct memory_mirror) *
+		    (mem->n_mirrors + 1)));
+		m = &mem->mirrors[mem->n_mirrors ++];
+		m->base = baseaddr;
+		/*  (dyntrans_data points to the offset; see dev_ram.c.)  */
+		m->real = baseaddr - *(uint64_t *)(void *)dyntrans_data;
+		m->length = len;
+		if (baseaddr < mem->mirrors_from)
+			mem->mirrors_from = baseaddr;
+	}
 
 	if (baseaddr < mem->mmap_dev_minaddr)
 		mem->mmap_dev_minaddr = baseaddr & ~mem->dev_dyntrans_alignment;

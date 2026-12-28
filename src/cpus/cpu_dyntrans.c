@@ -1876,6 +1876,10 @@ void DYNTRANS_UPDATE_TRANSLATION_TABLE(struct cpu *cpu, uint64_t vaddr_page,
 			cpu->cd.DYNTRANS_ARCH.host_store[index] =
 			    writeflag? host_page : NULL;
 			cpu->cd.DYNTRANS_ARCH.phys_addr[index] = paddr_page;
+			cpu->cd.DYNTRANS_ARCH.vph_tlb_entry[r].host_page =
+			    host_page;
+			cpu->cd.DYNTRANS_ARCH.vph_tlb_entry[r].paddr_page =
+			    paddr_page;
 		}
 #else	/*  !MODE32  */
 		x1 = (vaddr_page >> (64-DYNTRANS_L1N)) & mask1;
@@ -1894,6 +1898,10 @@ void DYNTRANS_UPDATE_TRANSLATION_TABLE(struct cpu *cpu, uint64_t vaddr_page,
 			l3->host_load[x3] = host_page;
 			l3->host_store[x3] = writeflag? host_page : NULL;
 			l3->phys_addr[x3] = paddr_page;
+			cpu->cd.DYNTRANS_ARCH.vph_tlb_entry[r].host_page =
+			    host_page;
+			cpu->cd.DYNTRANS_ARCH.vph_tlb_entry[r].paddr_page =
+			    paddr_page;
 		}
 		
 		/*  HM!  /2013-11-17  */

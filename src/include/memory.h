@@ -87,6 +87,20 @@ struct memory {
 	uint64_t	mmap_dev_maxaddr;
 
 	struct memory_device *devices;
+
+	/*  RAM that is also at another physical address (a mirror, with
+	    DM_EMULATED_RAM; see dev_ram.c):  */
+	int		n_mirrors;
+	struct memory_mirror {
+		uint64_t	base;		/*  the mirror's address  */
+		uint64_t	real;		/*  the RAM's own address  */
+		uint64_t	length;
+	} *mirrors;
+	uint64_t	mirrors_from;	/*  the lowest mirror's address  */
+	/*  The RAM (real addresses) where code was translated at a mirror's
+	    address: from code_low up to, not including, code_high.  */
+	uint64_t	mirror_code_low;
+	uint64_t	mirror_code_high;
 };
 
 #define	BITS_PER_PAGETABLE	20

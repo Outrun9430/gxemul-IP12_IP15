@@ -105,17 +105,12 @@ DEVICE_ACCESS(ram)
 			    d->otheraddress + relative_addr, data, len,
 			    writeflag, PHYSICAL);
 			    
-			/*  Invalidate any code translations in both the MIRRORED
-			    and the MIRROR address ranges on a write:  */
-			if (writeflag == MEM_WRITE &&
-			    cpu->invalidate_code_translation != NULL) {
-				cpu->invalidate_code_translation(
-				    cpu, d->otheraddress + relative_addr,
-				    INVALIDATE_PADDR);
-				cpu->invalidate_code_translation(
-				    cpu, d->baseaddress + relative_addr,
-				    INVALIDATE_PADDR);
-			}
+			/*  Invalidate any code translations in the MIRROR
+			    address range on a write.  (memory_rw() did it for
+			    the MIRRORED one.)  */
+			if (writeflag == MEM_WRITE)
+				cpu_invalidate_code_all_cpus(cpu,
+				    d->baseaddress + relative_addr);
 
 			if (cpu->running && d->trace && writeflag == MEM_READ) {
 				ram_trace(d, "read", data, len, relative_addr);
@@ -129,11 +124,8 @@ DEVICE_ACCESS(ram)
 			memcpy(&d->data[relative_addr], data, len);
 
 			/*  Invalidate any code translations on a write:  */
-			if (cpu->invalidate_code_translation != NULL) {
-				cpu->invalidate_code_translation(
-				    cpu, d->baseaddress + relative_addr,
-				    INVALIDATE_PADDR);
-			}
+			cpu_invalidate_code_all_cpus(cpu,
+			    d->baseaddress + relative_addr);
 		} else {
 			memcpy(data, &d->data[relative_addr], len);
 
