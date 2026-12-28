@@ -86,10 +86,10 @@
  *  buffers (12 KB each) that the GM answers GL readbacks in.
  *
  *  The GL and the kernel send tokens through the pipe window at
- *  0x17300000 (see GM_DRAM_OFFSET below for its format); GM commands
- *  among them are answered with message 55 for the context that waits,
- *  pixel DMAs with message 63.  A context switch is a write of 8 to
- *  0x17200000, answered with message 54.
+ *  0x17300000 (see GM_DRAM_OFFSET below for its format).  At the vertical
+ *  retrace, message 55 tells the kernel which contexts' buffers were
+ *  swapped; pixel DMAs are answered with message 63.  A context switch is
+ *  a write of 8 to 0x17200000, answered with message 54.
  *
  *  Not done: drawing.  Tokens are decoded and the GM's commands are
  *  answered (readbacks with zeros, no RV video board), so IRIX's
@@ -303,7 +303,10 @@ void mips32_pc_to_pointers(struct cpu *);
 
 #define	GM_MSGQ			16
 #define	GM_RETRACE_HZ		60	/*  of the host's time  */
-#define	GM_SHOW_TICKS		8	/*  at least, between redraws at it  */
+/*  At least this many ticks between two retraces.  The window is redrawn at
+    them, which takes the time of some ticks: without a minimum, little would
+    be left for a guest that draws nonstop.  */
+#define	GM_RETRACE_TICKS	8
 
 /*  Ticks (of the IP15's tick function) from a reset to 0xbaad:  */
 #define	GM_START_TICKS		2
@@ -390,7 +393,7 @@ struct sgi_gm_data {
 	    time that the last one was in.  */
 	uint32_t	swap_wait;
 	int64_t		last_frame;
-	int		show_ticks;	/*  since the last redraw then  */
+	int		retrace_ticks;	/*  since then, at most the minimum  */
 
 	/*  IRIX 5.3's microcode runs (gm2_7.u), not 3.3.2's (gm.u): see
 	    gm_command53().  */
@@ -1503,9 +1506,8 @@ static void gm_reset53(struct sgi_gm_data *d)
  *  symbols) does otherwise than 3.3.2's gm.u.  Its kernel says that it is
  *  there with function 0x8d, which gm.u doesn't have.
  *
- *	o)  The GM doesn't wake a context after a command.  Who waits for an
- *	    answer polls the context's readback buffer.  Message 55 says
- *	    which display IDs were swapped, and the number of the retrace.
+ *	o)  Message 55 says which display IDs were swapped, not which
+ *	    contexts, and the number of the retrace.
  *	o)  The display mode (which bank, which aux planes) belongs to a
  *	    display ID, not to a context.
  *	o)  Functions 0x14, 0x15, 0x1d, 0x2b, 0x33 and 0x34 are done at the
@@ -1725,7 +1727,6 @@ static void gm_retrace53(struct sgi_gm_data *d)
 static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 {
 	uint32_t cx = dram_rd32(d, GMDRAM_CX);
-	uint8_t mask[4];
 	char args[120];
 	int i, n = 0;
 
@@ -1754,6 +1755,16 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 
 	switch (code) {
 	case GMCMD_READBACK:
+		/*  The kernel's swap with a program's arguments left in the
+		    pipe before it?  It isn't done, but the kernel is woken,
+		    or it would sleep forever.  (If it is something else, the
+		    kernel ignores that.)  */
+		n = d->p->gmarg_n - 4;
+		if (!d->rel53 && n > 0 && d->p->gmarg[n] == GMFN_SWAP) {
+			debugmsg(d->subsys, "", VERBOSITY_INFO,
+			    "maybe a swap after %i other arguments", n);
+			d->swap_wait |= cx < 16? 1 << cx : 0xffff;
+		}
 		/*  A GM function: the first argument says which.  */
 		if (d->p->gmarg_n >= 2 + 512 && d->p->gmarg[0] == GMFN_LOADCURSOR) {
 			if (d->gt != NULL)
@@ -1772,11 +1783,7 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 			    that swaps in a loop gets them back before the
 			    window manager can take them (insect froze
 			    4Sight).  */
-			if (cx < 16) {
-				d->swap_wait |= 1 << cx;
-				d->p->gmarg_n = 0;
-				return;
-			}
+			d->swap_wait |= cx < 16? 1 << cx : 0xffff;
 			break;
 		}
 		if (d->p->gmarg_n >= 2 && d->p->gmarg[0] == GMFN_INPUTCX)
@@ -1936,11 +1943,10 @@ static void gm_gmcommand(struct sgi_gm_data *d, uint32_t code)
 	if (d->rel53)
 		return;
 
-	/*  Done: wake the context that waits for it, if one does.  */
-	mask[0] = mask[1] = 0;
-	mask[2] = cx < 16? (1 << cx) >> 8 : 0xff;
-	mask[3] = cx < 16? (1 << cx) : 0xff;
-	gm_msg(d, GMMSG_CXWAKE, mask, 4);
+	/*  No message says that a command is done: gm.u sends 55 only in the
+	    vertical retrace, for the swaps (_vert_retrace()), and in the
+	    kernel only swapbuffers() asks for it.  One sent here would end
+	    the swap that the same program has just asked for too early.  */
 	gm_msg_deliver(d);
 }
 
@@ -2941,8 +2947,12 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 		d->wake_hold = 0;
 		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
 	}
-	if (d->running && dev_sgi_gm_retrace_due(&d->last_frame)) {
+	if (d->retrace_ticks < GM_RETRACE_TICKS)
+		d->retrace_ticks ++;
+	if (d->running && d->retrace_ticks >= GM_RETRACE_TICKS &&
+	    dev_sgi_gm_retrace_due(&d->last_frame)) {
 		retrace = 1;
+		d->retrace_ticks = 0;
 		if (d->rel53 && d->gt != NULL)
 			gm_retrace53(d);
 		/*  A swapper sleeps holding the gfx locks, so its wake
@@ -2962,23 +2972,20 @@ void dev_sgi_gm_tick(struct sgi_gm_data *d)
 	if (d->running)
 		gm_msg_deliver(d);
 	tx_refresh(d);
-	if (d->gt != NULL)
+	/*  (Only then, so that the window's own tick shows no frame between two
+	    retraces, which would make a program's movement uneven.)  */
+	if (d->gt != NULL && (retrace || !d->running || !d->gfx_on))
 		dev_sgi_gt_flush(d->gt, d->gfx_on,
 		    (int32_t) gm_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURX),
 		    GM_YSIZE - 1 + d->rel53 - (int32_t) gm_rd32(d, GMCOMM_ADDR +
 		    GMCOMM_ALIVE + GMSTAT_CURY));
 
 	/*  The window's own tick counts instructions, and few are done while
-	    a program draws a lot: show the changes at the retrace, too.  A
-	    redraw takes the time of some ticks, so without a minimum of them
-	    in between little would be left for the guest.  */
-	if (d->show_ticks < GM_SHOW_TICKS)
-		d->show_ticks ++;
-	if (retrace && d->show_ticks >= GM_SHOW_TICKS && d->fb != NULL &&
-	    d->fb->update_x2 != -1) {
-		d->show_ticks = 0;
+	    a program draws a lot: show the changes at the retrace, too.  At
+	    each one, as a program that swapped goes on then: a frame that is
+	    not shown now would never be.  */
+	if (retrace && d->fb != NULL && d->fb->update_x2 != -1)
 		dev_fb_tick(d->machine->cpus[0], d->fb);
-	}
 }
 
 /*
