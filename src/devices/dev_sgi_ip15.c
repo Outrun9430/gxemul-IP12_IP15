@@ -464,6 +464,7 @@ struct ip15_data {
 	const char	*nvram_file;
 	int		nvram_dirty;
 	int64_t		rtc_offset;	/*  seconds from the host's time  */
+	int		rtc_year;	/*  its year then, since 1900  */
 	int64_t		rtc_year_adj;	/*  the year register's, from the
 					    host's year (from 1970)  */
 	uint64_t	rtc_shift;	/*  the bits of the pattern, or clock  */
@@ -953,10 +954,41 @@ static void nvram_save(struct ip15_data *d)
 	fclose(f);
 }
 
+/*
+ *  A clock that was never set starts at the host's time, with 72 in its year
+ *  register, as IRIX 3.3.2 writes it.  With the years since 1970 there, the
+ *  PROM took the clock as not set, and set it to January 1.
+ */
+static void rtc_fresh(struct ip15_data *d)
+{
+	time_t t = time(NULL);
+
+	d->rtc_offset = 0;
+	d->rtc_year = gmtime(&t)->tm_year;
+	d->rtc_year_adj = 72 - (d->rtc_year - 70);
+}
+
+/*
+ *  The clock's year is now this one (since 1900).  A register with IRIX
+ *  3.3.2's 72 stays there in a new year: the kernel takes 73 as a year with
+ *  366 days before it, so its date would be a day ahead, and later years as a
+ *  clock that is not set.  (IRIX 5.3 has 73 to 79 only if its date was set to
+ *  1973 to 1979, and takes the year from the file system then.)
+ */
+static void rtc_new_year(struct ip15_data *d, int year)
+{
+	int64_t reg = year - 70 + d->rtc_year_adj;
+
+	if (reg > 72 && reg < 80)
+		d->rtc_year_adj = 72 - (year - 70);
+	d->rtc_year = year;
+}
+
 static void nvram_load(struct ip15_data *d)
 {
 	FILE *f;
 
+	rtc_fresh(d);
 	if (d->nvram_file == NULL || (f = fopen(d->nvram_file, "rb")) == NULL)
 		return;
 	if (fread(d->nvram, 1, NVRAM_SIZE, f) != NVRAM_SIZE ||
@@ -964,7 +996,14 @@ static void nvram_load(struct ip15_data *d)
 	    sizeof(d->rtc_offset) ||
 	    fread(&d->rtc_year_adj, 1, sizeof(d->rtc_year_adj), f) !=
 	    sizeof(d->rtc_year_adj))
-		d->rtc_offset = d->rtc_year_adj = 0;
+		rtc_fresh(d);
+	else {
+		time_t t = time(NULL) + d->rtc_offset;
+		struct tm *tm = gmtime(&t);
+
+		if (tm != NULL)
+			rtc_new_year(d, tm->tm_year);
+	}
 	fclose(f);
 }
 
@@ -980,8 +1019,8 @@ static int unbcd(int x)
 
 /*
  *  The clock's registers: hundredths, seconds, minutes, hours, day of the
- *  week, date, month, year.  The IRIX kernel keeps 72 or 73 in the year
- *  (whether the year is a leap year) and gets the year from the root file
+ *  week, date, month, year.  IRIX 3.3.2 always writes 72 as the year
+ *  (and accepts 73, too) and gets the year from the root file
  *  system: the clock runs from the host's time and an offset of less than
  *  a year, and its year register keeps what the guest wrote, from the
  *  host's year.
@@ -995,6 +1034,8 @@ static void rtc_latch(struct ip15_data *d)
 	gettimeofday(&tv, NULL);
 	t = tv.tv_sec + d->rtc_offset;
 	tm = gmtime(&t);
+	if (tm->tm_year > d->rtc_year)
+		rtc_new_year(d, tm->tm_year);
 	d->rtc_regs[0] = bcd(tv.tv_usec / 10000);
 	d->rtc_regs[1] = bcd(tm->tm_sec);
 	d->rtc_regs[2] = bcd(tm->tm_min);
@@ -1040,7 +1081,8 @@ static void rtc_set(struct ip15_data *d, uint64_t bits)
 	gettimeofday(&tv, NULL);
 	t = tv.tv_sec;
 	tm = *gmtime(&t);
-	d->rtc_year_adj = unbcd(d->rtc_regs[7]) - (tm.tm_year - 70);
+	d->rtc_year = tm.tm_year;
+	d->rtc_year_adj = unbcd(d->rtc_regs[7]) - (d->rtc_year - 70);
 
 	tm.tm_sec = unbcd(d->rtc_regs[1] & 0x7f);
 	tm.tm_min = unbcd(d->rtc_regs[2] & 0x7f);
