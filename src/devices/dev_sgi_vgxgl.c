@@ -3791,16 +3791,19 @@ static void show(struct vgx_gl *g, int x0, int y0, int x1, int y1)
 /*
  *  dev_sgi_vgxgl_flush():
  *
- *  Brings the framebuffer up to date, with the cursor at cx, cy (from the
- *  top).  Returns 0 if graphics hasn't started.
+ *  To be called at each tick.  If now is set, brings the framebuffer up to
+ *  date, with the cursor at cx, cy (from the top).  Returns 0 if graphics
+ *  hasn't started.
  */
-int dev_sgi_vgxgl_flush(struct vgx_gl *g, int cx, int cy)
+int dev_sgi_vgxgl_flush(struct vgx_gl *g, int now, int cx, int cy)
 {
 	int x, y;
 
 	record_poll(g);
 	if (!g->shown)
 		return 0;
+	if (!now)
+		return 1;
 	if (g->cmap_dirty)
 		dirty_all(g);
 	g->cmap_dirty = 0;

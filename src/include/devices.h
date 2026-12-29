@@ -718,7 +718,7 @@ struct vgx_gl *dev_sgi_vgxgl_init(struct vfb_data *fb, int subsys,
 void dev_sgi_vgxgl_reset(struct vgx_gl *g);
 void dev_sgi_vgxgl_write(struct vgx_gl *g, uint32_t ofs, uint32_t v);
 void dev_sgi_vgxgl_dma(struct vgx_gl *g, struct cpu *cpu);
-int dev_sgi_vgxgl_flush(struct vgx_gl *g, int cx, int cy);
+int dev_sgi_vgxgl_flush(struct vgx_gl *g, int now, int cx, int cy);
 uint32_t dev_sgi_vgxgl_retrace(struct vgx_gl *g);
 
 /*  dev_sgi_kbd.c:  */

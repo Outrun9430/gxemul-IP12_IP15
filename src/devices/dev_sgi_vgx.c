@@ -834,7 +834,10 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 	}
 	if (d->running)
 		vgx_msg_deliver(d);
-	if (!dev_sgi_vgxgl_flush(d->gl,
+	/*  The image goes to the framebuffer at the retrace only, so that the
+	    window's own tick shows no frame between two retraces: that would
+	    make a program's movement uneven.  */
+	if (!dev_sgi_vgxgl_flush(d->gl, retrace || !d->running,
 	    (int32_t) vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURX),
 	    VGX_YSIZE - 1 - (int32_t) vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
 	    GMSTAT_CURY)))
