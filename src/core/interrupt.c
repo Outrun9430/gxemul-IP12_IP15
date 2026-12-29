@@ -104,6 +104,9 @@ void interrupt_handler_register(struct interrupt *templ)
 	    (struct interrupt_handler *) realloc(interrupt_handlers,
 	    nr_of_interrupt_handlers * sizeof(struct interrupt_handler)));
 
+	/*  (realloc() doesn't clear what it adds: the counts of users too.)  */
+	memset(&interrupt_handlers[nr_of_interrupt_handlers-1], 0,
+	    sizeof(struct interrupt_handler));
 	interrupt_handlers[nr_of_interrupt_handlers-1].templ = *templ;
 	CHECK_ALLOCATION(interrupt_handlers[nr_of_interrupt_handlers-1].
 	    templ.name = strdup(templ->name));
