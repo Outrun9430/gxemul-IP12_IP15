@@ -60,6 +60,7 @@
 #include <windows.h>
 #include <versionhelpers.h>
 #include <wtsapi32.h>
+#include <SDL_syswm.h>
 #endif
 
 #include "display_font.h"
@@ -165,6 +166,205 @@ static bool last_keydown_repeat = false;
  */
 static unsigned int held_buttons = 0;
 static unsigned int dropped_buttons = 0;
+
+
+#ifdef _WIN32
+/*
+ *  While the user moves or sizes a window, or has its system menu open,
+ *  Windows runs a message loop of its own inside the window procedure, and
+ *  SDL_PumpEvents() doesn't return until that is over.  The emulator should
+ *  run on meanwhile, on the same thread, as the window belongs to it.
+ *
+ *  So SDL_PumpEvents() runs on a fiber (a stack) of its own.  When Windows'
+ *  loop waits for messages there, a message from the kick thread arrives after
+ *  a moment, and its handler, kick_proc(), switches back to the emulator's
+ *  fiber:  poll_events() returns, with the loop still open on the other
+ *  stack.  The next poll_events() lets the loop go on for another moment.  The
+ *  emulator is never entered from within itself.
+ *
+ *  The kick is a sent message, as those arrive in any wait for messages, also
+ *  in one for the mouse's only.  They come before the user's input, so it is
+ *  sent PUMP_SLICE_US late, for the loop to handle what there is.
+ */
+#define	PUMP_SLICE_US		1000
+#define	PUMP_STACK_SIZE		(2 * 1048576)
+
+#ifndef WM_POPUPSYSTEMMENU
+#define	WM_POPUPSYSTEMMENU	0x0313	/*  (not in the headers)  */
+#endif
+
+static void *emul_fiber = NULL;
+static void *pump_fiber = NULL;
+static HWND kick_window = NULL;
+static HANDLE kick_event = NULL;
+static volatile LONG kick_nr = 0;
+
+/*
+ *  The window with a message that may take long, or with an open loop of
+ *  Windows'; and whether the emulator runs during that:
+ */
+static struct fb_window *pump_in = NULL;
+static bool pump_loop = false;
+static bool pump_blocked = false;
+
+
+/*  Asks for a kick, a moment from now.  Older ones are ignored.  */
+static void kick_request(void)
+{
+	InterlockedIncrement(&kick_nr);
+	SetEvent(kick_event);
+}
+
+
+static DWORD WINAPI kick_thread(LPVOID arg)
+{
+	/*  (Before Windows 10 1803, a moment may be 16 ms.)  */
+	HANDLE timer = CreateWaitableTimerExW(NULL, NULL,
+	    0x00000002 /*  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION  */,
+	    TIMER_ALL_ACCESS);
+
+	for (;;) {
+		LARGE_INTEGER due;
+		due.QuadPart = -10 * PUMP_SLICE_US;
+
+		WaitForSingleObject(kick_event, INFINITE);
+		LONG nr = kick_nr;
+		if (timer != NULL && SetWaitableTimer(timer, &due, 0, NULL,
+		    NULL, FALSE))
+			WaitForSingleObject(timer, INFINITE);
+		else
+			Sleep(1);
+		SendNotifyMessageW(kick_window, WM_APP, (WPARAM) nr, 0);
+	}
+	return 0;
+}
+
+
+static LRESULT CALLBACK kick_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	if (msg != WM_APP)
+		return DefWindowProcW(hwnd, msg, wp, lp);
+
+	if (pump_in != NULL && GetCurrentFiber() == pump_fiber &&
+	    (LONG) wp == kick_nr) {
+		pump_blocked = true;
+		SwitchToFiber(emul_fiber);
+
+		/*  Back from the emulator:  */
+		kick_request();
+	}
+	return 0;
+}
+
+
+/*
+ *  The windows' procedure:  asks for kicks during messages that may take long,
+ *  and as long as a loop is open.
+ */
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	WNDPROC sdl_proc = (WNDPROC) GetPropW(hwnd, L"gxemul_sdl_proc");
+	bool outermost = false;
+	LRESULT res;
+
+	if (GetCurrentFiber() != pump_fiber)
+		return CallWindowProcW(sdl_proc, hwnd, msg, wp, lp);
+
+	switch (msg) {
+	case WM_ENTERSIZEMOVE:
+	case WM_ENTERMENULOOP:
+		pump_loop = true;
+		/*  FALLTHROUGH  */
+	case WM_NCLBUTTONDOWN:
+	case WM_NCRBUTTONDOWN:
+	case WM_NCRBUTTONUP:
+	case WM_CONTEXTMENU:
+	case WM_SYSCOMMAND:
+	case WM_POPUPSYSTEMMENU:
+		if (pump_in == NULL) {
+			outermost = true;
+			pump_in = (struct fb_window *)
+			    GetPropW(hwnd, L"gxemul_fb_window");
+			kick_request();
+		}
+		break;
+	case WM_EXITSIZEMOVE:
+	case WM_EXITMENULOOP:
+		pump_loop = false;
+		break;
+	}
+
+	res = CallWindowProcW(sdl_proc, hwnd, msg, wp, lp);
+
+	/*  (An open loop goes on after the message that tells of it.)  */
+	if (!pump_loop && (outermost || msg == WM_EXITSIZEMOVE ||
+	    msg == WM_EXITMENULOOP)) {
+		pump_in = NULL;
+		pump_blocked = false;
+	}
+	return res;
+}
+
+
+static void CALLBACK pump_main(void *arg)
+{
+	for (;;) {
+		SDL_PumpEvents();
+		SwitchToFiber(emul_fiber);
+	}
+}
+
+
+/*  Makes the fiber.  Without it, the emulator waits, as SDL does.  */
+static void pump_init(void)
+{
+	WNDCLASSW wc;
+	HANDLE thread;
+
+	memset(&wc, 0, sizeof(wc));
+	wc.lpfnWndProc = kick_proc;
+	wc.hInstance = GetModuleHandleW(NULL);
+	wc.lpszClassName = L"gxemul_kick";
+	RegisterClassW(&wc);
+	kick_window = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+	    HWND_MESSAGE, NULL, wc.hInstance, NULL);
+	kick_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (kick_window == NULL || kick_event == NULL)
+		return;
+
+	emul_fiber = IsThreadAFiber() ? GetCurrentFiber() :
+	    ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+	if (emul_fiber == NULL)
+		return;
+
+	thread = CreateThread(NULL, 0, kick_thread, NULL, 0, NULL);
+	if (thread == NULL)
+		return;
+	SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+	CloseHandle(thread);
+
+	pump_fiber = CreateFiberEx(65536, PUMP_STACK_SIZE,
+	    FIBER_FLAG_FLOAT_SWITCH, pump_main, NULL);
+}
+
+
+/*  Has window_proc() called for a window.  */
+static void pump_add_window(struct fb_window *win, SDL_Window *window)
+{
+	SDL_SysWMinfo info;
+
+	SDL_VERSION(&info.version);
+	if (pump_fiber == NULL || !SDL_GetWindowWMInfo(window, &info) ||
+	    info.subsystem != SDL_SYSWM_WINDOWS)
+		return;
+
+	HWND hwnd = info.info.win.window;
+	if (SetPropW(hwnd, L"gxemul_fb_window", (HANDLE) win) &&
+	    SetPropW(hwnd, L"gxemul_sdl_proc",
+	    (HANDLE) GetWindowLongPtrW(hwnd, GWLP_WNDPROC)))
+		SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR) window_proc);
+}
+#endif	/*  _WIN32  */
 
 
 static void release_held_key(void)
@@ -273,6 +473,9 @@ static bool init_sdl(void)
 	/*  SDL2 inhibits the screensaver by default; don't.  */
 	SDL_EnableScreenSaver();
 	SDL_StartTextInput();
+#ifdef _WIN32
+	pump_init();
+#endif
 	sdl_initialized = true;
 	return true;
 }
@@ -1275,6 +1478,10 @@ bool display_backend_open(struct fb_window *win)
 		    "couldn't create a renderer: %s", SDL_GetError());
 		return false;
 	}
+#ifdef _WIN32
+	/*  (After the renderer: for OpenGL, SDL makes the window again.)  */
+	pump_add_window(win, sw->window);
+#endif
 
 	if (!create_texture(win))
 		return false;
@@ -1567,6 +1774,18 @@ static void key_down(struct fb_window *win, const SDL_KeyboardEvent *kev)
 }
 
 
+/*  Tells the guest that no key is pressed: SDL won't tell when they are
+    released.  */
+static void release_keys(struct fb_window *win)
+{
+	release_held_key();
+	last_keydown_scancode = SDL_SCANCODE_UNKNOWN;
+	last_keydown_repeat = false;
+	if (win->machine != NULL && win->machine->display_key_event != NULL)
+		win->machine->display_key_event(win->machine, 0, -1);
+}
+
+
 static void handle_event(const SDL_Event *ev)
 {
 	struct fb_window *win;
@@ -1590,12 +1809,8 @@ static void handle_event(const SDL_Event *ev)
 			present(win);
 			break;
 		case SDL_WINDOWEVENT_FOCUS_LOST:
-			release_held_key();
-			last_keydown_scancode = SDL_SCANCODE_UNKNOWN;
-			last_keydown_repeat = false;
+			release_keys(win);
 			ungrab();
-			if (win->machine != NULL && win->machine->display_key_event != NULL)
-				win->machine->display_key_event(win->machine, 0, -1);
 			break;
 		}
 		break;
@@ -1691,6 +1906,30 @@ static void handle_event(const SDL_Event *ev)
 }
 
 
+/*  Handles the events there are.  */
+static void poll_events(void)
+{
+	SDL_Event ev;
+
+#ifdef _WIN32
+	/*  (Windows may be in a loop of its own afterwards; see above.)  */
+	if (pump_fiber != NULL) {
+		bool was_blocked = pump_blocked;
+		SwitchToFiber(pump_fiber);
+		while (SDL_PeepEvents(&ev, 1, SDL_GETEVENT, SDL_FIRSTEVENT,
+		    SDL_LASTEVENT) > 0)
+			handle_event(&ev);
+		if (pump_blocked && !was_blocked)
+			release_keys(pump_in);
+		return;
+	}
+#endif
+
+	while (SDL_PollEvent(&ev))
+		handle_event(&ev);
+}
+
+
 /*
  *  display_backend_check_events():
  *
@@ -1699,13 +1938,10 @@ static void handle_event(const SDL_Event *ev)
  */
 void display_backend_check_events(struct machine *m)
 {
-	SDL_Event ev;
-
 	if (!sdl_initialized)
 		return;
 
-	while (SDL_PollEvent(&ev))
-		handle_event(&ev);
+	poll_events();
 
 	/*  Redraw windows whose screen, menus or status line changed:  */
 	struct display_menus *menus = display_menus(m);
