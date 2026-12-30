@@ -114,53 +114,6 @@ void interrupt_handler_register(struct interrupt *templ)
 
 
 /*
- *  interrupt_handler_remove():
- *
- *  Remove an interrupt handler from the interrupt subsystem. If there are
- *  still connected users of this interrupt, then an error message is printed
- *  and the emulator aborts.
- */
-void interrupt_handler_remove(const char *name)
-{
-	int i;
-
-#ifdef INTERRUPT_DEBUG
-	printf("interrupt_handler_remove(\"%s\")\n", name);
-#endif
-
-	for (i=0; i<nr_of_interrupt_handlers; i++) {
-		if (strcmp(name, interrupt_handlers[i].templ.name) != 0)
-			continue;
-
-		/*
-		 *  Remove handler i, and return:
-		 */
-		if (interrupt_handlers[i].nr_of_exclusive_users > 0 ||
-		    interrupt_handlers[i].nr_of_nonexclusive_users > 0) {
-			fatal_error(SUBSYS_EMUL, "interrupt",
-			    "interrupt_handler_remove(): Attempt to "
-			    "remove interrupt handler '%s' which has %i "
-			    "exclusive and %i non-exclusive users. Aborting.",
-			    name, interrupt_handlers[i].nr_of_exclusive_users,
-			    interrupt_handlers[i].nr_of_nonexclusive_users);
-		}
-
-		if (i != nr_of_interrupt_handlers-1)
-			memcpy(&interrupt_handlers[i],
-			    &interrupt_handlers[i + 1],
-			    nr_of_interrupt_handlers - i - 1);
-
-		nr_of_interrupt_handlers --;
-
-		return;
-	}
-
-	fatal_error(SUBSYS_EMUL, "interrupt",
-	    "interrupt_handler_remove(): '%s' not found? Aborting.", name);
-}
-
-
-/*
  *  interrupt_handler_lookup():
  *
  *  Scans the list of registered interrupt handlers for a given name. If the
