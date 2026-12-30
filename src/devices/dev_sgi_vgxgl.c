@@ -292,6 +292,7 @@ struct vgx_gl {
 	int		nw;
 	enum plane	wr[3];
 	enum plane	zcol;		/*  zsource(ZSRC_COLOR), see below  */
+	enum plane	rdbank;		/*  what blending reads  */
 	int		widtest, wid_cmp, ztest, zfunc, blend, atest;
 
 	/*  To draw each pixel of a polygon and its outline once:  */
@@ -583,6 +584,9 @@ static void raster_state(struct vgx_gl *g)
 	g->zfunc = c->imp[0x26] & 7;
 	g->zcol = zcol? plane_of(c->imp[0x22]) : PL_NONE;
 	g->blend = rd[0] && !zcol;
+	g->rdbank = plane_of(c->imp[0x22]);
+	if (g->rdbank == PL_Z)
+		g->rdbank = PL_ZCOL;
 	g->tx_env = TV_NONE;
 	if (c->tx_on)
 		tex_state(g);
@@ -676,7 +680,7 @@ static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
 {
 	struct vcx *c = g->c;
 	int o = (YS - 1 - y) * XS + x, i;
-	uint32_t m, *p;
+	uint32_t m, *p, mix = v;
 
 	if (g->widtest && g->wid[o] != g->wid_cmp)
 		return;
@@ -688,16 +692,27 @@ static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
 	if (g->ztest && !(g->zcol != PL_NONE? zcol_pass(g, o, v) :
 	    z_pass(g->zfunc, z, g->z[o])))
 		return;
+	/*  "Only a single location can be read" (blendfunction(3G)), so with two
+	    banks both get the mix with the old value of register 0x22's:  */
+	if (g->blend && !(c->rmode & 8))
+		switch (g->rdbank) {
+		case PL_A:
+		case PL_B:
+			mix = blend(g, v, g->pl[g->rdbank == PL_B][o]);
+			break;
+		case PL_ZCOL:		/*  (no alpha there; inferred: 255)  */
+			mix = blend(g, v, (g->z[o] & 0xffffff) | 0xff000000);
+			break;
+		default:
+			break;
+		}
 	for (i = 0; i < g->nw; i++)
 		switch (g->wr[i]) {
 		case PL_A:
 		case PL_B:
 			p = &g->pl[g->wr[i] == PL_B][o];
 			m = c->imp[0x19];
-			if (g->blend && !(c->rmode & 8))
-				*p = (*p & ~m) | (blend(g, v, *p) & m);
-			else
-				*p = (*p & ~m) | (v & m);
+			*p = (*p & ~m) | (mix & m);
 			break;
 		case PL_OVA:
 		case PL_OVB:
@@ -711,7 +726,7 @@ static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
 			break;
 		case PL_ZCOL:
 			m = c->imp[0x19] & 0xffffff;
-			g->z[o] = (int32_t) (((g->z[o] & ~m) | (v & m)) << 8)
+			g->z[o] = (int32_t) (((g->z[o] & ~m) | (mix & m)) << 8)
 			    >> 8;
 			break;
 		case PL_AUX:
