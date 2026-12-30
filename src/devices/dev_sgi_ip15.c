@@ -1028,6 +1028,32 @@ static int unbcd(int x)
 }
 
 /*
+ *  What the year register shows.  IRIX 5.3 writes the years since 1900 there,
+ *  also 100 and more, which the PROM takes as a clock that is not set (it
+ *  then sets January 1).  So such a year is shown as 72 or 73, from which
+ *  5.3 takes the day and the time, and the year from the root file system:
+ *  72 in leap years, 73 in others.  But on December 31 5.3 would take 73 for
+ *  1973 itself.  So that day is shown as December 30 of 72, which has as many
+ *  days before it.  (IRIX 3.3.2 always writes 72, but if it reads a clock that
+ *  5.3 set, it takes 73 as a day more: the two need an NVRAM file each.)
+ */
+static void rtc_show_year(struct ip15_data *d, struct tm *tm)
+{
+	int64_t year = tm->tm_year - 70 + d->rtc_year_adj;
+
+	if (year < 100)
+		year = (year % 100 + 100) % 100;
+	else if (year % 4 == 0)
+		year = 72;
+	else if (tm->tm_mon == 11 && tm->tm_mday == 31) {
+		year = 72;
+		d->rtc_regs[5] = bcd(30);
+	} else
+		year = 73;
+	d->rtc_regs[7] = bcd((int) year);
+}
+
+/*
  *  The clock's registers: hundredths, seconds, minutes, hours, day of the
  *  week, date, month, year.  IRIX 3.3.2 always writes 72 as the year
  *  (and accepts 73, too) and gets the year from the root file
@@ -1053,8 +1079,7 @@ static void rtc_latch(struct ip15_data *d)
 	d->rtc_regs[4] = (tm->tm_wday + 1) | 0x10;	/*  RESET ignored  */
 	d->rtc_regs[5] = bcd(tm->tm_mday);
 	d->rtc_regs[6] = bcd(tm->tm_mon + 1);
-	d->rtc_regs[7] = bcd((int) (((tm->tm_year - 70 + d->rtc_year_adj) %
-	    100 + 100) % 100));
+	rtc_show_year(d, tm);
 }
 
 /*  timegm(), which not all hosts have:  */
