@@ -72,6 +72,7 @@ void mips_pc_to_pointers(struct cpu *cpu);
 #define	MAXPOLY		260
 #define	CURSOR		64
 #define	GMBUF		1024
+#define	NPAGES		4097	/*  the kernel copies less than 16 MB  */
 #define	GMSTAT_FEEDP	(0x1000 + 0x1400 + 0x58)  /*  readback buffers  */
 #define	GMSTAT_PICKREADY (0x1000 + 0x1400 + 0x10)
 #define	GMMSG_FEEDBACK	61
@@ -238,7 +239,7 @@ struct vcx {
 	/*  Data for the GM (cursors), and the host's pages for a copy.  A
 	    program's data come in several commands, and a context switch
 	    can come between them:  */
-	uint32_t gmbuf[GMBUF], pages[GMBUF];
+	uint32_t gmbuf[GMBUF], pages[NPAGES];
 	int	ngmbuf, npages;
 };
 
@@ -3422,7 +3423,7 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 		c->ngmbuf = 0;
 		break;
 	case 0x538:			/*  a part of the kernel's page list  */
-		for (i = 0; i < c->ngmbuf && c->npages < GMBUF; i++)
+		for (i = 0; i < c->ngmbuf && c->npages < NPAGES; i++)
 			c->pages[c->npages++] = c->gmbuf[i];
 		c->ngmbuf = 0;
 		break;
