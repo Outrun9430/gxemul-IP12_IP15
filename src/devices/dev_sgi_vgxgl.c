@@ -608,7 +608,9 @@ static int z_pass(int f, int32_t z, int32_t old)
  *  Inferred: that it holds for all that is drawn (libgl loads the programs
  *  whatever that is, and the page limits only the GT to smooth lines), and
  *  that register 0x21 says which bits of both values are compared (also in
- *  RGB mode, where libgl does the same though it isn't supported).
+ *  RGB mode, where libgl does the same though it isn't supported).  That fits
+ *  stensize(), which takes the stencil planes, the low bits of z, out of it.
+ *  stencil() isn't done, nor this mask for the z test.
  */
 static int zcol_pass(struct vgx_gl *g, int o, uint32_t v)
 {
