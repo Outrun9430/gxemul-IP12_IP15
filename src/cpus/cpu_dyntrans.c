@@ -1898,15 +1898,12 @@ void DYNTRANS_UPDATE_TRANSLATION_TABLE(struct cpu *cpu, uint64_t vaddr_page,
 			l3->host_load[x3] = host_page;
 			l3->host_store[x3] = writeflag? host_page : NULL;
 			l3->phys_addr[x3] = paddr_page;
+			l3->phys_page[x3] = NULL;
 			cpu->cd.DYNTRANS_ARCH.vph_tlb_entry[r].host_page =
 			    host_page;
 			cpu->cd.DYNTRANS_ARCH.vph_tlb_entry[r].paddr_page =
 			    paddr_page;
 		}
-		
-		/*  HM!  /2013-11-17  */
-		/*  Should this be here?  2014-08-02  */
-		//l3->phys_page[x3] = NULL;
 
 #ifdef BUGHUNT
 /*  Count how many pages are actually in use:  */
