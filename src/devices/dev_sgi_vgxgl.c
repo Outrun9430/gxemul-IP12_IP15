@@ -1533,6 +1533,18 @@ static void light_side(struct vcx *c, const float *pos, const float *n,
 		out[i] = out[i] <= 0? 0 : out[i] * 255;
 }
 
+/*  lmcolor():  libgl sends gl.h's number as it is.  While lighting is on, an
+    RGB colour sets a part of the material instead of the current colour, unless
+    the mode is LMC_COLOR (lmcolor(3G)).  */
+enum { LMC_COLOR, LMC_EMISSION, LMC_AMBIENT, LMC_DIFFUSE, LMC_SPECULAR, LMC_AD,
+	LMC_NULL };
+
+/*  Is a vertex lit?  With LMC_COLOR only if a normal came after the colour.  */
+static int is_lit(const struct vcx *c)
+{
+	return c->lit && (c->litcol || c->lmcolor != LMC_COLOR);
+}
+
 /*  A vertex in object coordinates, with the current attributes.  */
 static void make_vertex(struct vgx_gl *g, struct vtx *v, const float *p)
 {
@@ -1561,7 +1573,7 @@ static void make_vertex(struct vgx_gl *g, struct vtx *v, const float *p)
 		}
 	m_vec(r, r, c->tex);
 	v->a[A_S] = r[0]; v->a[A_T] = r[1]; v->a[A_Q] = r[3];
-	if (c->lit && c->litcol) {
+	if (is_lit(c)) {
 		float e[4], n[3];
 		m_vec(e, p, c->mv[c->mvp]);
 		light_side(c, e, c->n, &c->mat[0], v->a);
@@ -1967,7 +1979,7 @@ static void do_poly(struct vgx_gl *g, const struct vtx *pv, int n,
 		}
 		if ((c->backface && area <= 0) || (c->frontface && area >= 0))
 			return;
-		if (c->twoside && c->lit && c->litcol && area < 0)
+		if (c->twoside && is_lit(c) && area < 0)
 			for (i = 0; i < n; i++)
 				memcpy(b[cur][i].a, b[cur][i].back,
 				    sizeof(b[cur][i].back));
@@ -2305,7 +2317,7 @@ static void charbits(struct vgx_gl *g, unsigned bits)
 	for (i = 0; i < 4; i++)
 		a[i] = c->col[i];
 	a[A_CI] = c->ci;
-	if (c->lit && c->litcol)	/*  lit too, says lmbind(3G)  */
+	if (is_lit(c))		/*  lit too, says lmbind(3G)  */
 		light_side(c, c->ceye, c->n, &c->mat[0], a);
 	env = g->tx_env;
 	g->tx_env = TV_NONE;
@@ -2792,29 +2804,29 @@ static void vec(float *d, const uint32_t *w, int n)
 		*d++ = fl(*w++);
 }
 
-/*  With lmcolor(), a colour command sets a part of the material: LMC_COLOR
-    (0) the lit colour itself, 1 emission, 2 ambient and diffuse, 3 ambient,
-    4 diffuse, 5 specular.  (Inferred: GL's LMC_ constants.)  */
 static void set_color(struct vcx *c, const float *f)
 {
 	struct mat *m = &c->mat[0];
-	int i;
+	int i, mode = c->lit? c->lmcolor : LMC_COLOR;
 
-	memcpy(c->col, f, sizeof(c->col));
-	c->ci_last = 0;
-	c->litcol = c->lmcolor != 0;
+	if (mode == LMC_COLOR) {
+		memcpy(c->col, f, sizeof(c->col));
+		c->ci_last = 0;
+		c->litcol = 0;
+		return;
+	}
 	for (i = 0; i < 3; i++) {
 		float v = f[i] / 255;
-		if (c->lmcolor == 1)
+		if (mode == LMC_EMISSION)
 			m->emission[i] = v;
-		if (c->lmcolor == 2 || c->lmcolor == 3)
+		if (mode == LMC_AMBIENT || mode == LMC_AD)
 			m->ambient[i] = v;
-		if (c->lmcolor == 2 || c->lmcolor == 4)
+		if (mode == LMC_DIFFUSE || mode == LMC_AD)
 			m->diffuse[i] = v;
-		if (c->lmcolor == 5)
+		if (mode == LMC_SPECULAR)
 			m->specular[i] = v;
 	}
-	if (c->lmcolor == 2 || c->lmcolor == 4)
+	if (mode == LMC_DIFFUSE || mode == LMC_AD)
 		m->diffuse[3] = f[3] / 255;
 }
 
