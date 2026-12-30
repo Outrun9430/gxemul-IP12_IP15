@@ -2848,6 +2848,25 @@ static void vec(float *d, const uint32_t *w, int n)
 		*d++ = fl(*w++);
 }
 
+/*  A light's position or, with n = 3, direction: to eye coordinates.  lmbind()
+    sends them in object coordinates, not transformed (only a position is
+    divided by its w, or made a unit vector), and "the current ModelView
+    matrix" transforms them then (lmdef(3G)).  */
+static void light_vec(struct vcx *c, float *d, const uint32_t *w, int n)
+{
+	float v[4] = { 0, 0, 0, 0 }, r[4], l;
+	int i;
+
+	vec(v, w, n);
+	m_vec(r, v, c->mv[c->mvp]);
+	if (n == 3) {
+		l = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+		for (i = 0; i < 3 && l > 0; i++)
+			r[i] /= l;
+	}
+	memcpy(d, r, n * sizeof(d[0]));
+}
+
 static void set_color(struct vcx *c, const float *f)
 {
 	struct mat *m = &c->mat[0];
@@ -3356,8 +3375,8 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x2a0: vec(c->mat[1].specular, w, 3); break;
 	case 0x2a8: vec(c->ambsum, w, 3); break;
 	case 0x2b0: vec(c->light[c->ltgt & 31].col, w, 3); break;
-	case 0x2b8: vec(c->light[c->ltgt & 31].pos, w, 4); break;
-	case 0x2c0: vec(c->light[c->ltgt & 31].dir, w, 3); break;
+	case 0x2b8: light_vec(c, c->light[c->ltgt & 31].pos, w, 4); break;
+	case 0x2c0: light_vec(c, c->light[c->ltgt & 31].dir, w, 3); break;
 	case 0x2c8: light_param(c, w[0], fl(w[1])); break;
 	case 0x2d0: c->lmcolor = w[0]; break;
 	case 0x2d8: break;
