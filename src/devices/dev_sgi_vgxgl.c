@@ -1912,15 +1912,20 @@ static void do_line(struct vgx_gl *g, const struct vtx *pp,
 		if (!CLIPPED(c, k))
 			continue;
 		/*  A little more than the viewport: rounding must not lose
-		    the lines on its edge.  */
-		float dp = cdist(&p, k) + 1e-5f * fabsf(p.w);
-		float dq = cdist(&q, k) + 1e-5f * fabsf(q.w);
-		if (dp < 0 && dq < 0)
+		    the lines on its edge.  The cut is at the edge itself: a
+		    little outside, snap() would take the end past the left or
+		    bottom edge.  At the right and top the edge is halfway to the
+		    next pixel, and the end does go there: the viewport is up to
+		    but without right + 0.5 (GL Programming Guide vol. I, 7).  What
+		    a VGX does with that end isn't known.  */
+		float dp = cdist(&p, k), dq = cdist(&q, k);
+		int op = dp < -1e-5f * fabsf(p.w), oq = dq < -1e-5f * fabsf(q.w);
+		if (op && oq)
 			return;
-		if (dp < 0) {
-			lerp(&t, &p, &q, dp / (dp - dq)); p = t;
-		} else if (dq < 0) {
-			lerp(&t, &p, &q, dp / (dp - dq)); q = t;
+		if (op) {
+			lerp(&t, &p, &q, dq > 0? dp / (dp - dq) : 1); p = t;
+		} else if (oq) {
+			lerp(&t, &p, &q, dp > 0? dp / (dp - dq) : 0); q = t;
 		}
 	}
 	project(c, &p, !c->rec);
