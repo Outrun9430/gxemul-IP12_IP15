@@ -130,12 +130,14 @@ struct patch {
 };
 
 struct light {
-	float	col[3], pos[4], dir[3], exp, spread;
-	int	spot, next;
+	float	col[3], pos[4], dir[3];
+	float	scale, start;		/*  for the table  */
+	int	spot, next;		/*  spot: -1 or which table  */
 };
 
 struct mat {
-	float	emission[3], ambient[3], diffuse[4], specular[3], shine;
+	float	emission[3], ambient[3], diffuse[4], specular[3];
+	float	scale, start;		/*  for the table of the highlights  */
 	float	ci[3];			/*  ambient, diffuse, specular  */
 };
 
@@ -177,8 +179,11 @@ struct vcx {
 	int	twoside, backmat;
 	float	ambsum[3], att[3];
 	struct mat mat[2];
-	struct light light[32];
+	struct light light[MAXLIGHTS];
 	int	ltgt;
+	float	hltab[2][256];		/*  see table()  */
+	float	spottab[MAXLIGHTS][32];
+	int	tabno, tabpos;		/*  where command 260 goes on  */
 
 	int	clip_on;
 	float	clip[6][4];
@@ -1462,6 +1467,27 @@ static void point(struct vgx_gl *g, struct vtx *p)
 /*  Vertices  */
 
 
+/*  Highlights and spotlights fall off as a power of a cosine.  libgl works
+    that out (gl_compute_specular_table(), gl_compute_spotlight_table()) and
+    sends tables: 256 values for each side of the material, 32 for a light, that
+    go from a cosine called "start" here, below which there is nothing, to 1.
+    A scale makes steps of the cosine less start: 256 to the end for the
+    material and 30.999 for a light.  So the first is inferred to be looked up
+    as it is and the second with interpolation, as only that never needs a
+    value after the last.  */
+static float table(const float *t, int n, float scale, float start, float x)
+{
+	float p = (x - start) * scale;
+	int i;
+
+	if (!(p >= 0))
+		return 0;
+	i = p < n - 1? (int) p : n - 1;
+	if (n == 32 && i < n - 1)
+		return t[i] + (p - i) * (t[i + 1] - t[i]);
+	return t[i];
+}
+
 /*  out: r, g, b, alpha and the colour index  */
 static void light_side(struct vcx *c, const float *pos, const float *n,
 	const struct mat *m, float *out)
@@ -1490,11 +1516,11 @@ static void light_side(struct vcx *c, const float *pos, const float *n,
 			    c->att[2] * len * len;
 			att = att > 0? 1 / att : 1;
 		}
-		if (li->spot) {
+		if (li->spot >= 0) {
 			float cs = -(d[0] * li->dir[0] + d[1] * li->dir[1] +
 			    d[2] * li->dir[2]);
-			att *= cs <= 0 || cs < li->spread? 0 :
-			    powf(cs, li->exp);
+			att *= table(c->spottab[li->spot], 32, li->scale,
+			    li->start, cs);
 		}
 		if (c->localviewer) {
 			float el = sqrtf(pos[0] * pos[0] + pos[1] * pos[1] +
@@ -1511,8 +1537,8 @@ static void light_side(struct vcx *c, const float *pos, const float *n,
 		for (i = 0; i < 3 && hl > 0; i++)
 			nh += n[i] * h[i] / hl;
 		if (nl > 0) {
-			float s = nh > 0 && m->shine > 0?
-			    att * powf(nh, m->shine) : 0;
+			float s = att * table(c->hltab[m != &c->mat[0]], 256,
+			    m->scale, m->start, nh);
 			for (i = 0; i < 3; i++)
 				out[i] += (att * nl * m->diffuse[i] +
 				    s * m->specular[i]) * li->col[i];
@@ -2647,9 +2673,9 @@ static void cx_reset(struct vcx *c)
 	c->imp[0x1c] = 0xffffff;
 	c->imp[0x26] = 3;
 	for (i = 0; i < 2; i++)
-		c->mat[i].diffuse[3] = 1;
-	for (i = 0; i < 32; i++) {
-		c->light[i].next = -1;
+		c->mat[i].diffuse[3] = c->mat[i].start = 1;
+	for (i = 0; i < MAXLIGHTS; i++) {
+		c->light[i].next = c->light[i].spot = -1;
 		c->light[i].pos[2] = 1;
 		c->light[i].dir[2] = -1;
 	}
@@ -2776,8 +2802,8 @@ static void light_param(struct vcx *c, int what, float v)
 	struct light *l = &c->light[c->ltgt & 31];
 
 	switch (what) {
-	case 0x02: c->mat[0].diffuse[3] = v; break;
-	case 0x03: c->mat[0].shine = v + 8; break;
+	case 0x02: c->mat[0].scale = v; break;
+	case 0x03: c->mat[0].start = v; break;
 	case 0x04: c->first = (int) v; break;
 	case 0x05: c->ltgt = (int) v; break;
 	case 0x06: l->next = (int) v; break;
@@ -2790,12 +2816,30 @@ static void light_param(struct vcx *c, int what, float v)
 		c->mat[0].ci[what - 0x12] = v; break;
 	case 0x15: case 0x16: case 0x17:
 		c->mat[1].ci[what - 0x15] = v; break;
-	case 0x18: c->mat[1].diffuse[3] = v; break;
-	case 0x19: c->mat[1].shine = v + 8; break;
-	case 0x1d: l->exp = v; break;
-	case 0x1e: l->spread = v; break;
-	case 0x1f: l->spot = v != 0; break;
+	case 0x07: c->tabno = to_int(v); c->tabpos = 0; break;
+	case 0x18: c->mat[1].scale = v; break;
+	case 0x19: c->mat[1].start = v; break;
+	case 0x1d: l->scale = v; break;
+	case 0x1e: l->start = v; break;
+	case 0x1f:		/*  the light's number, or -1: not a spotlight  */
+		l->spot = v >= 0 && v < MAXLIGHTS? (int) v : -1;
+		break;
 	}
+}
+
+/*  Command 260: 16 values of a table.  Parameter 7 said which: 0 and 1 for the
+    material's front and back, 2 and up for the lights.  */
+static void load_table(struct vcx *c, const uint32_t *w)
+{
+	int i, t = c->tabno, n = t < 2? 256 : 32;
+	float *d;
+
+	if (t < 0 || t >= 2 + MAXLIGHTS || c->tabpos + 16 > n)
+		return;
+	d = (t < 2? c->hltab[t] : c->spottab[t - 2]) + c->tabpos;
+	for (i = 0; i < 16; i++)
+		d[i] = fl(w[i]);
+	c->tabpos += 16;
 }
 
 static void vec(float *d, const uint32_t *w, int n)
@@ -3301,7 +3345,7 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 		break;
 
 	/*  Lighting:  */
-	case 0x260: break;		/*  a table for the specular power  */
+	case 0x260: load_table(c, w); break;
 	case 0x268: vec(c->mat[0].emission, w, 3); break;
 	case 0x270: vec(c->mat[0].ambient, w, 3); break;
 	case 0x278: vec(c->mat[0].diffuse, w, 4); break;
