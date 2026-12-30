@@ -275,6 +275,7 @@ struct vgx_gl {
 	int		rs_ok;
 	int		nw;
 	enum plane	wr[3];
+	enum plane	zcol;		/*  zsource(ZSRC_COLOR), see below  */
 	int		widtest, wid_cmp, ztest, zfunc, blend, atest;
 
 	/*  To draw each pixel of a polygon and its outline once:  */
@@ -530,7 +531,7 @@ static void tex_state(struct vgx_gl *g)
 static void raster_state(struct vgx_gl *g)
 {
 	struct vcx *c = g->c;
-	int i, e, wrote[4], rd[4], atest = 0;
+	int i, e, wrote[4], rd[4], atest = 0, zcol = 0;
 
 	if (g->rs_ok)
 		return;
@@ -541,6 +542,8 @@ static void raster_state(struct vgx_gl *g)
 		uint32_t w1 = g->c->impcode[e][1];
 		if (g->c->impcode[e][0] == 0x0e180e04)
 			atest = 1;	/*  afunction(0, AF_NOTEQUAL)  */
+		if (g->c->impcode[e][0] == 0x28181d07)
+			zcol = 1;	/*  zsource(ZSRC_COLOR)  */
 		if ((w1 & 0x580) == 0x180)
 			wrote[(w1 >> 12) & 3] = 1;
 		if ((w1 & 0x580) == 0x580)
@@ -562,7 +565,8 @@ static void raster_state(struct vgx_gl *g)
 	g->wid_cmp = c->wid;
 	g->ztest = rd[2] && (c->imp[0x28] & 1);
 	g->zfunc = c->imp[0x26] & 7;
-	g->blend = rd[0];
+	g->zcol = zcol? plane_of(c->imp[0x22]) : PL_NONE;
+	g->blend = rd[0] && !zcol;
 	g->tx_env = TV_NONE;
 	if (c->tx_on)
 		tex_state(g);
@@ -572,6 +576,31 @@ static int z_pass(int f, int32_t z, int32_t old)
 {
 	return ((f & 1) && z < old) || ((f & 2) && z == old) ||
 	    ((f & 4) && z > old);
+}
+
+/*
+ *  zsource(ZSRC_COLOR):  libgl loads two IMP programs of its own for this, for
+ *  one and for two banks, and puts 0xfff in register 0x21 (gl_loadimpwcode()).
+ *  They read the bank of register 0x22, as those for blending do, and don't
+ *  write z.  The VGX supports this in colour index mode only (zsource(3G),
+ *  BUGS).  With blending, or two banks and a writemask, libgl stays with the
+ *  programs that compare z.
+ *  Inferred: that it holds for all that is drawn (libgl loads the programs
+ *  whatever that is, and the page limits only the GT to smooth lines), and
+ *  that register 0x21 says which bits of both values are compared (also in
+ *  RGB mode, where libgl does the same though it isn't supported).
+ */
+static int zcol_pass(struct vgx_gl *g, int o, uint32_t v)
+{
+	uint32_t m = g->c->imp[0x21], old;
+
+	switch (g->zcol) {
+	case PL_A:
+	case PL_B:	old = g->pl[g->zcol == PL_B][o]; break;
+	case PL_Z:	old = g->z[o]; break;		/*  zdraw()  */
+	default:	return 1;
+	}
+	return z_pass(g->zfunc, v & m, old & m);
 }
 
 /*  blendfunction()'s factors, from IMP register 0x10: libgl's value for
@@ -640,7 +669,8 @@ static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
 			return;
 		g->stamp[o] = g->once;
 	}
-	if (g->ztest && !z_pass(g->zfunc, z, g->z[o]))
+	if (g->ztest && !(g->zcol != PL_NONE? zcol_pass(g, o, v) :
+	    z_pass(g->zfunc, z, g->z[o])))
 		return;
 	for (i = 0; i < g->nw; i++)
 		switch (g->wr[i]) {
@@ -1235,7 +1265,15 @@ static void fill_smooth(struct vgx_gl *g, struct vtx *v, int n)
 }
 
 /*  A line, both ends included.  The line style starts anew with each: that
-    is resetls(TRUE), the default (FALSE isn't done).  */
+    is resetls(TRUE), the default (FALSE isn't done).
+
+    A smooth line is always one pixel wide.  The width that comes with it isn't
+    linewidth()'s, which libgl keeps back until linesmooth(SML_OFF), but how many
+    pixels to touch at each step: linesmooth() sends 2, or 3 with SML_SMOOTHER.
+    The coverage is that of a rectangle around the line (GL Programming Guide
+    vol. II, 15.3.2).  Its width is along the minor axis, or with SML_SMOOTHER,
+    where the VGX goes by the slope (linesmooth(3G)), across the line; both, and
+    that the areas are exact, are inferred.  SML_ENDCORRECT isn't done.  */
 static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 {
 	struct vcx *c = g->c;
@@ -1244,7 +1282,8 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 	int i, k, k0, k1, n, w = to_int(c->lw + 0.5f);
 	int x, y, sx, sy, ex, ey, err;
 	int steep = fabsf(dy) > fabsf(dx);
-	int smooth = c->lnsmooth && (c->rmode & 2) && w <= 1;
+	int smooth = c->lnsmooth && (c->rmode & 2);
+	float half = 0.5f;		/*  half a smooth line's width  */
 
 	if (w < 1) w = 1;
 	if (!(l <= 8 * XS))		/*  (or not a number)  */
@@ -1269,15 +1308,21 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 			x0 = p->sx; y0 = p->sy; dx = -dx; dy = -dy;
 		}
 		x = y = sx = sy = ex = ey = err = 0;
+		if (w > 2 && l > 0)
+			half = 0.5f * hypotf(dx, dy) / l;
 		l = steep? floorf(y0 + 0.5f) - y0 : floorf(x0 + 0.5f) - x0;
 		n = to_int(steep? floorf(q->sy + 0.5f) - floorf(y0 + 0.5f) :
 		    floorf(q->sx + 0.5f) - floorf(x0 + 0.5f)) - 1;
 	}
 	g->filled += n + 1;
 	for (i = 0; i <= n; i++) {
-		float f = n? (float) i / n : 0;
+		float f = n? (float) i / n : 0, m = 0;
 		if (smooth) {
 			f = (i + l) / (steep? dy : dx);
+			m = steep? x0 + f * dx : y0 + f * dy;
+			/*  A pixel's centre can be beyond the line's end; the
+			    colour and z there are those of the end:  */
+			f = f < 0? 0 : f > 1? 1 : f;
 			x = to_int(floorf(x0 + 0.5f)) + (steep? 0 : i);
 			y = to_int(floorf(y0 + 0.5f)) + (steep? i : 0);
 		} else if (i > 0) {	/*  Bresenham's  */
@@ -1294,12 +1339,15 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 		for (k = 0; k < NATTR; k++)
 			a[k] = p->a[k] + f * (q->a[k] - p->a[k]);
 		if (smooth) {
-			float m = steep? x0 + f * dx : y0 + f * dy;
-			int im = to_int(floorf(m));
-			for (k = 0; k < 2; k++)
-				plot_cov(g, steep? im + k : x, steep? y :
-				    im + k, p->sz + f * (q->sz - p->sz), a,
-				    k? m - im : 1 - (m - im));
+			int im = to_int(floorf(m - half + 0.5f));
+			g->filled += 2;		/*  (3 pixels a step)  */
+			for (k = im; k < im + 3; k++) {
+				float lo = m - half, hi = m + half;
+				if (lo < k - 0.5f) lo = k - 0.5f;
+				if (hi > k + 0.5f) hi = k + 0.5f;
+				plot_cov(g, steep? k : x, steep? y : k,
+				    p->sz + f * (q->sz - p->sz), a, hi - lo);
+			}
 			continue;
 		}
 		/*  Only what is in the mask of a wide line:  */
@@ -1317,6 +1365,28 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 	}
 }
 
+/*  The part of the circle one pixel across, centred on px, py, that is in the
+    pixel x, y.  */
+static float circle_cover(float px, float py, int x, int y)
+{
+	float lo = y - 0.5f > py - 0.5f? y - 0.5f : py - 0.5f;
+	float hi = y + 0.5f < py + 0.5f? y + 0.5f : py + 0.5f;
+	float h = (hi - lo) / 64, sum = 0;
+	int i;
+
+	if (!(h > 0))
+		return 0;
+	for (i = 0; i < 64; i++) {
+		float d = lo + (i + 0.5f) * h - py, w, l, r;
+		w = sqrtf(d * d < 0.25f? 0.25f - d * d : 0);
+		l = px - w > x - 0.5f? px - w : x - 0.5f;
+		r = px + w < x + 0.5f? px + w : x + 0.5f;
+		if (r > l)
+			sum += r - l;
+	}
+	return sum * h;
+}
+
 static void point(struct vgx_gl *g, struct vtx *p)
 {
 	struct vcx *c = g->c;
@@ -1326,24 +1396,25 @@ static void point(struct vgx_gl *g, struct vtx *p)
 	if (w < 1) w = 1;
 	raster_state(g);
 	memset(g->tx_d, 0, sizeof(g->tx_d));
-	/*  (Only what is in the mask of a large one.)  */
+	/*  A smooth point: a circle one pixel across (GL Programming Guide vol. II,
+	    15.3.1).  As for lines, the size that pntsmooth() sends, 2 or with
+	    SMP_SMOOTHER 3, isn't the circle's; what the latter does isn't
+	    known, so that hint is ignored.  */
 	if (c->ptsmooth && (c->rmode & 1)) {
-		float r = c->ptsize / 2 < 0.5f? 0.5f : c->ptsize / 2;
-		x0 = clampi(to_int(floorf(p->sx - r)), c->mx0, XS);
-		y0 = clampi(to_int(floorf(p->sy - r)), c->my0, YS);
-		x1 = clampi(to_int(ceilf(p->sx + r)), -1, c->mx1);
-		y1 = clampi(to_int(ceilf(p->sy + r)), -1, c->my1);
-		if (x1 >= x0 && y1 >= y0)
-			g->filled += (int64_t) (x1 - x0 + 1) * (y1 - y0 + 1);
-		for (y = y0; y <= y1; y++)
-			for (x = x0; x <= x1; x++) {
-				float d = r + 0.5f - hypotf(x - p->sx,
-				    y - p->sy);
+		float px = c->subpixel? p->sx : x0, py = c->subpixel? p->sy : y0;
+		x0 = to_int(floorf(px)); y0 = to_int(floorf(py));
+		for (y = y0; y <= y0 + 1; y++)
+			for (x = x0; x <= x0 + 1; x++) {
+				if (x < c->mx0 || x > c->mx1 ||
+				    y < c->my0 || y > c->my1)
+					continue;
+				g->filled += 16;	/*  (the time it takes)  */
 				plot_cov(g, x, y, p->sz, p->a,
-				    d > 1? 1 : d);
+				    circle_cover(px, py, x, y));
 			}
 		return;
 	}
+	/*  (Only what is in the mask of a large one.)  */
 	x1 = clampi(x0 + w / 2, -1, c->mx1);
 	y1 = clampi(y0 + w / 2, -1, c->my1);
 	x0 = clampi(x0 - (w - 1) / 2, c->mx0, XS);
