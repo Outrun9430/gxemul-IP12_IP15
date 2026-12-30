@@ -65,6 +65,7 @@ void mips_pc_to_pointers(struct cpu *cpu);
 
 #define	XS		1280
 #define	YS		1024
+#define	MAXWORDS	32		/*  of a command  */
 #define	NCX		16
 #define	CMAPSIZE	4096
 #define	NSTACK		40
@@ -228,6 +229,11 @@ struct vcx {
 	enum record rec;
 	int	hit, nnames;
 	uint16_t names[MAXNAMES];
+
+	/*  What had come of a command at a context switch, see
+	    dev_sgi_vgxgl_write():  */
+	int	cut_op, cut_n, cut_want;
+	uint32_t cut_w[MAXWORDS];
 };
 
 /*  What they have recorded, on its way to the host; by context.  */
@@ -259,7 +265,8 @@ struct vgx_gl {
 
 	/*  The command being received:  */
 	int		op, n, want;
-	uint32_t	w[32];
+	uint32_t	w[MAXWORDS];
+	int		switching;	/*  the kernel changes the context  */
 	uint8_t		count[0x100];	/*  words of each command  */
 
 	/*  Data for the GM (cursors), and the host's pages for a copy:  */
@@ -3147,9 +3154,28 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 
 	switch (op) {
 
-	/*  The kernel's context switches:  */
-	case 0x000: case 0x008: case 0x010: case 0x018: case 0x030:
-	case 0x048:
+	/*  The kernel's context switches (see dev_sgi_vgxgl_write()):  */
+	case 0x1008:			/*  the start  */
+		if (g->switching)
+			break;
+		c->cut_op = g->op;
+		c->cut_n = g->n;
+		c->cut_want = g->want;
+		memcpy(c->cut_w, g->w, sizeof(g->w));
+		g->op = g->n = g->want = 0;
+		g->switching = 1;
+		break;
+	case 0x000:			/*  the end  */
+		if (!g->switching)
+			break;
+		g->op = c->cut_op;
+		g->n = c->cut_n;
+		g->want = c->cut_want;
+		memcpy(g->w, c->cut_w, sizeof(g->w));
+		c->cut_op = c->cut_n = c->cut_want = 0;
+		g->switching = 0;
+		break;
+	case 0x008: case 0x010: case 0x018: case 0x030: case 0x048:
 		break;
 	case 0x020:			/*  a new context  */
 	case 0x028:			/*  another context  */
@@ -3519,6 +3545,20 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
  *  dev_sgi_vgxgl_write():
  *
  *  A word to the pipe, at offset ofs from its start.
+ *
+ *  A program's words come one by one, so IRIX can switch to another context
+ *  in the middle of a command, or of the pixels after 0x620: when the
+ *  program's time is over, or while it waits for a page that the next word is
+ *  in.  The rest comes when it runs again.  The kernel (bn_switch_cx() and
+ *  bn_init_cx() in 3.3.2, which nothing else interrupts for another context)
+ *  begins a switch with 0x1008, and ends it with command 0.  So what had come
+ *  is kept in the context then, and goes on after that.  (0x020, a new
+ *  context, forgets it.)
+ *
+ *  A program can store to 0x1008, too: libgl's gl_forceswitch(), which
+ *  nothing in libgl calls, sends such a sequence, and it works in the same
+ *  way.  If a program doesn't send command 0 after it, the next switch ends
+ *  it, and what had come of the program's own command then is lost, once.
  */
 void dev_sgi_vgxgl_write(struct vgx_gl *g, uint32_t ofs, uint32_t v)
 {
@@ -3547,8 +3587,11 @@ void dev_sgi_vgxgl_write(struct vgx_gl *g, uint32_t ofs, uint32_t v)
 		g->n = 1;
 		g->want = g->count[ofs / 8];
 		g->w[0] = v;
-	} else				/*  0x1008: before a context switch  */
+	} else {
+		if (ofs == 0x1008)
+			execute(g, ofs, &v, 1);
 		return;
+	}
 	if (g->n == g->want) {
 		g->n = g->want = 0;
 		execute(g, g->op, g->w, g->count[g->op / 8]);
@@ -3930,7 +3973,8 @@ void dev_sgi_vgxgl_reset(struct vgx_gl *g)
 	g->shown = 0;
 	g->cur_on = 0;
 	g->swap_wait = 0;
-	g->n = g->want = g->ngmbuf = g->npages = 0;
+	g->op = g->n = g->want = g->ngmbuf = g->npages = 0;
+	g->switching = 0;
 	for (i = 0; i < NCX; i++)
 		cx_reset(&g->cxs[i]);
 	g->c = &g->cxs[g->cx = 0];
