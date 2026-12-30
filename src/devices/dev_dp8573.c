@@ -202,6 +202,12 @@ static void dp_second(struct dp8573_data *d)
 	    ((d->ram[REG_RTMR] + 1) & RTMR_LY);
 }
 
+/*  A stopped clock, or one whose oscillator failed, stands still:  */
+static int dp_running(struct dp8573_data *d)
+{
+	return d->ram[REG_RTMR] & RTMR_CSS && !(d->pfr & PFR_OSF);
+}
+
 /*  Moves the counters forward by the host time that has gone by:  */
 static void dp_update(struct dp8573_data *d)
 {
@@ -222,8 +228,7 @@ static void dp_update(struct dp8573_data *d)
 		d->last.tv_sec ++;
 	}
 
-	/*  A stopped clock, or one whose oscillator failed, stands still:  */
-	if (!(d->ram[REG_RTMR] & RTMR_CSS) || d->pfr & PFR_OSF)
+	if (!dp_running(d))
 		return;
 
 	d->pfr |= PFR_1MS | PFR_10MS;
@@ -248,12 +253,33 @@ static void dp_update(struct dp8573_data *d)
 }
 
 
+/*
+ *  The file has the host's time in whole seconds.  So the counters are saved
+ *  as they were at the last whole second: the clock would else gain the rest
+ *  at the next start of the emulator.  (In the first second of a minute that
+ *  may not be possible.  Then d stays dirty, and the next tick tries again;
+ *  but not while the clock stands still, as the host's was set back.)
+ */
 static void dp_save(struct dp8573_data *d)
 {
 	unsigned char buf[DP_SAVE_SIZE];
 	uint64_t t = d->last.tv_sec;
+	int second = from_bcd(d->ram[REG_SECOND]);
+	int hundredth = from_bcd(d->ram[REG_HUNDREDTH]);
 	FILE *f;
 	int i;
+
+	if (dp_running(d)) {
+		hundredth -= (d->last.tv_usec + 5000) / 10000;
+		if (hundredth < 0 && second > 0) {
+			hundredth += 100;
+			second --;
+		} else if (hundredth < 0) {
+			if (time(NULL) >= d->last.tv_sec)
+				return;
+			hundredth = 0;
+		}
+	}
 
 	d->dirty = 0;
 	d->saved = time(NULL);
@@ -261,6 +287,8 @@ static void dp_save(struct dp8573_data *d)
 		return;
 
 	memcpy(buf, d->ram, DP_RAM_SIZE);
+	buf[REG_SECOND] = to_bcd(second);
+	buf[REG_HUNDREDTH] = to_bcd(hundredth);
 	buf[DP_RAM_SIZE] = d->tscr;
 	buf[DP_RAM_SIZE + 1] = 0xd5;		/*  valid  */
 	for (i = 0; i < 8; i++)
@@ -429,8 +457,10 @@ struct dp8573_data *dev_dp8573_init(struct machine *machine, int has_page1,
 		/*  The clock went on while the emulator was not running:  */
 		dp_update(d);
 	} else {
-		now = time(NULL);
+		gettimeofday(&d->last, NULL);
+		now = d->last.tv_sec;
 		tm = gmtime(&now);
+		d->ram[REG_HUNDREDTH] = to_bcd(d->last.tv_usec / 10000);
 		d->ram[REG_SECOND] = to_bcd(tm->tm_sec);
 		d->ram[REG_MINUTE] = to_bcd(tm->tm_min);
 		d->ram[REG_HOUR] = to_bcd(tm->tm_hour);
@@ -440,7 +470,6 @@ struct dp8573_data *dev_dp8573_init(struct machine *machine, int has_page1,
 		    % 100);
 		d->ram[REG_DAYOFWEEK] = to_bcd(tm->tm_wday + 1);
 		d->ram[REG_RTMR] = RTMR_CSS | ((tm->tm_year + 1900) & 3);
-		gettimeofday(&d->last, NULL);
 	}
 
 	machine_add_tickfunction(machine, dev_dp8573_tick, d, DP_TICK_SHIFT);
