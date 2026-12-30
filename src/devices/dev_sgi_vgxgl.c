@@ -234,6 +234,12 @@ struct vcx {
 	    dev_sgi_vgxgl_write():  */
 	int	cut_op, cut_n, cut_want;
 	uint32_t cut_w[MAXWORDS];
+
+	/*  Data for the GM (cursors), and the host's pages for a copy.  A
+	    program's data come in several commands, and a context switch
+	    can come between them:  */
+	uint32_t gmbuf[GMBUF], pages[GMBUF];
+	int	ngmbuf, npages;
 };
 
 /*  What they have recorded, on its way to the host; by context.  */
@@ -269,11 +275,8 @@ struct vgx_gl {
 	int		switching;	/*  the kernel changes the context  */
 	uint8_t		count[0x100];	/*  words of each command  */
 
-	/*  Data for the GM (cursors), and the host's pages for a copy:  */
-	uint32_t	gmbuf[GMBUF], pages[GMBUF];
-	int		ngmbuf, npages;
-
-	uint32_t	*texram, texptr;	/*  and where data go  */
+	uint32_t	*texram, texptr;	/*  texture memory, and where
+					    its data go  */
 
 	uint32_t	swap_wait;	/*  bit n: context n  */
 	struct recbuf	recbuf[NCX];
@@ -2451,13 +2454,14 @@ static void px_copy(struct vgx_gl *g, uint32_t cfg)
     before (bn_loadmap()).  */
 static void host_write(struct vgx_gl *g, uint32_t ofs, uint8_t *b, int n)
 {
-	uint32_t a = (g->pages[0] & 0xfff) + ofs;
+	struct vcx *c = g->c;
+	uint32_t a = (c->pages[0] & 0xfff) + ofs;
 
-	while (n > 0 && a / 4096 < (uint32_t) g->npages) {
+	while (n > 0 && a / 4096 < (uint32_t) c->npages) {
 		int k = 4096 - (a & 0xfff);	/*  to the page's end  */
 		if (k > n)
 			k = n;
-		g->mem(g->extra, (g->pages[a / 4096] & ~0xfff) + (a & 0xfff),
+		g->mem(g->extra, (c->pages[a / 4096] & ~0xfff) + (a & 0xfff),
 		    b, k, 1);
 		a += k; b += k; n -= k;
 	}
@@ -2474,8 +2478,8 @@ static void px_read(struct vgx_gl *g, uint32_t len)
 	if (size != 8 && size != 16)
 		size = 32;
 	nb = size / 8;
-	if (len > (uint32_t) g->npages * 4096)
-		len = g->npages * 4096;
+	if (len > (uint32_t) c->npages * 4096)
+		len = c->npages * 4096;
 	for (y = 0; y < h && w > 0 && ofs + nb <= len; y++) {
 		for (x = 0; x < w && ofs + nb <= len; x++, ofs += nb) {
 			uint8_t b[4];
@@ -2631,15 +2635,16 @@ static void set_dispmode(struct vgx_gl *g, uint32_t mode)
 
 static void load_cursor(struct vgx_gl *g)
 {
+	struct vcx *c = g->c;
 	int x, y;
 
 	for (y = 0; y < CURSOR; y++)
 		for (x = 0; x < CURSOR; x++) {
 			int i = 2 * y + x / 32;
 			uint32_t b = 0x80000000U >> (x % 32);
-			g->cur[y][x] = (i < g->ngmbuf && (g->gmbuf[i] & b)?
-			    1 : 0) | (128 + i < g->ngmbuf &&
-			    (g->gmbuf[128 + i] & b)? 2 : 0);
+			g->cur[y][x] = (i < c->ngmbuf && (c->gmbuf[i] & b)?
+			    1 : 0) | (128 + i < c->ngmbuf &&
+			    (c->gmbuf[128 + i] & b)? 2 : 0);
 		}
 	g->cur_moved = 1;
 }
@@ -3408,18 +3413,18 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 
 	/*  The GM's:  */
 	case 0x500:
-		for (i = 0; i < 16 && g->ngmbuf < GMBUF; i++)
-			g->gmbuf[g->ngmbuf++] = w[i];
+		for (i = 0; i < 16 && c->ngmbuf < GMBUF; i++)
+			c->gmbuf[c->ngmbuf++] = w[i];
 		break;
 	case 0x530:
 		if (w[0] == 4)
 			load_cursor(g);
-		g->ngmbuf = 0;
+		c->ngmbuf = 0;
 		break;
 	case 0x538:			/*  a part of the kernel's page list  */
-		for (i = 0; i < g->ngmbuf && g->npages < GMBUF; i++)
-			g->pages[g->npages++] = g->gmbuf[i];
-		g->ngmbuf = 0;
+		for (i = 0; i < c->ngmbuf && c->npages < GMBUF; i++)
+			c->pages[c->npages++] = c->gmbuf[i];
+		c->ngmbuf = 0;
 		break;
 	case 0x510: case 0x518: case 0x520: case 0x528:
 		gm_command(g, w, n);
@@ -3516,7 +3521,7 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 		switch (w[0]) {
 		case 0:
 			px_read(g, w[2]);
-			g->npages = 0;
+			c->npages = 0;
 			g->msg(g->extra, GMMSG_COPYDONE, NULL, 0);
 			break;
 		case 1:
@@ -3973,7 +3978,7 @@ void dev_sgi_vgxgl_reset(struct vgx_gl *g)
 	g->shown = 0;
 	g->cur_on = 0;
 	g->swap_wait = 0;
-	g->op = g->n = g->want = g->ngmbuf = g->npages = 0;
+	g->op = g->n = g->want = 0;
 	g->switching = 0;
 	for (i = 0; i < NCX; i++)
 		cx_reset(&g->cxs[i]);
