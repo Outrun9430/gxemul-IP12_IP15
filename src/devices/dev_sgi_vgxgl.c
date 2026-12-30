@@ -3422,7 +3422,12 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 			load_cursor(g);
 		c->ngmbuf = 0;
 		break;
-	case 0x538:			/*  a part of the kernel's page list  */
+	case 0x538:
+		/*  A part of the kernel's page list.  The top byte of the second
+		    word is the part's number (bn_loadmap()), so 0 begins a list;
+		    pages of one whose copy never came aren't this one's.  */
+		if (w[1] >> 24 == 0)
+			c->npages = 0;
 		for (i = 0; i < c->ngmbuf && c->npages < NPAGES; i++)
 			c->pages[c->npages++] = c->gmbuf[i];
 		c->ngmbuf = 0;
