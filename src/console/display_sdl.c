@@ -86,6 +86,9 @@
 #define	UNLOCK_REDRAW_INTERVAL_MS	250
 #define	UNLOCK_REDRAW_TIME_MS		2000
 
+/*  How far apart Direct3D 9's resets are, at least (see size_filter()):  */
+#define	RESET_INTERVAL_MS		900
+
 /*  The menus' colors:  */
 #define	COLOR_BAR		0xe4e4e4
 #define	COLOR_MENU		0xf6f6f6
@@ -123,6 +126,16 @@ struct sdl_window {
 	bool		unlocking;
 	Uint32		unlocked_at;
 	Uint32		last_full;
+
+	/*
+	 *  Direct3D 9 only (see size_filter()):  a new size makes SDL reset
+	 *  the device in the next redraw; or it is held back from SDL, which
+	 *  goes on drawing at the size before, out_w x out_h.
+	 */
+	bool		direct3d9;
+	bool		reset_pending;
+	bool		size_held;
+	int		out_w, out_h;
 
 	/*  The font, and the sizes of things, in output pixels:  */
 	int		scale;		/*  output pixels per window point  */
@@ -450,6 +463,112 @@ void display_sdl_set_icon(SDL_Window *window)
 }
 
 
+/*  Returns the framebuffer window of an SDL window ID, or NULL.  */
+static struct fb_window *fb_window_of(Uint32 window_id)
+{
+	SDL_Window *window = SDL_GetWindowFromID(window_id);
+
+	return window == NULL ? NULL :
+	    (struct fb_window *) SDL_GetWindowData(window, "fb_window");
+}
+
+
+#ifdef _WIN32
+/*
+ *  With Direct3D 9, SDL resets the device for each new size of a window.  That
+ *  takes a few ms, but Windows lets a reset wait until 0.8 s after an earlier
+ *  one (in D3DKMTSetVidPnSourceOwner(), called by d3d9.dll), and the emulator
+ *  with it.
+ *
+ *  So SDL isn't told of a new size that soon after a reset.  Until it is, by
+ *  tell_size(), the window is drawn at the size before, and Windows stretches
+ *  that to the window.
+ */
+static Uint32 last_reset;
+static bool any_reset = false;
+
+
+static bool reset_due(void)
+{
+	return !any_reset || SDL_GetTicks() - last_reset >= RESET_INTERVAL_MS;
+}
+
+
+static void reset_done(void)
+{
+	last_reset = SDL_GetTicks();
+	any_reset = true;
+}
+
+
+/*
+ *  Is this SDL 2 itself?  sdl2-compat, which is SDL 3 with SDL 2's interface,
+ *  counts from 2.x.50.  A size can't be held back from that.
+ */
+static bool real_sdl2(void)
+{
+	SDL_version v;
+
+	SDL_GetVersion(&v);
+	return v.patch < 50;
+}
+
+
+/*  SDL's event filter:  sees events before SDL's renderer does.  */
+static int SDLCALL size_filter(void *userdata, SDL_Event *ev)
+{
+	struct fb_window *win;
+	struct sdl_window *sw;
+
+	/*  (Direct3D 9 only; also after a lost device:)  */
+	if (ev->type == SDL_RENDER_TARGETS_RESET)
+		reset_done();
+
+	if (ev->type != SDL_WINDOWEVENT ||
+	    (ev->window.event != SDL_WINDOWEVENT_SIZE_CHANGED &&
+	    ev->window.event != SDL_WINDOWEVENT_DISPLAY_CHANGED) ||
+	    (win = fb_window_of(ev->window.windowID)) == NULL)
+		return 1;
+
+	/*  On another screen, SDL would take over a held size, too:  */
+	sw = SWIN(win);
+	if (ev->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED)
+		return sw->size_held ? 0 : 1;
+
+	if (!sw->direct3d9)
+		return 1;
+
+	if (sw->reset_pending || reset_due()) {
+		sw->size_held = false;
+		sw->reset_pending = true;
+		reset_done();	/*  (about now; for the other windows)  */
+		return 1;
+	}
+
+	sw->size_held = true;
+	sw->present_pending = true;
+	return 0;
+}
+
+
+/*  Tells SDL of a window's size, if that was held back and may be told now.  */
+static void tell_size(struct sdl_window *sw)
+{
+	SDL_Event ev;
+
+	if (!sw->size_held || !reset_due())
+		return;
+
+	memset(&ev, 0, sizeof(ev));
+	ev.type = SDL_WINDOWEVENT;
+	ev.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+	ev.window.windowID = SDL_GetWindowID(sw->window);
+	SDL_GetWindowSize(sw->window, &ev.window.data1, &ev.window.data2);
+	SDL_PushEvent(&ev);
+}
+#endif	/*  _WIN32  */
+
+
 static bool init_sdl(void)
 {
 	if (sdl_initialized)
@@ -474,20 +593,11 @@ static bool init_sdl(void)
 	SDL_EnableScreenSaver();
 	SDL_StartTextInput();
 #ifdef _WIN32
+	SDL_SetEventFilter(size_filter, NULL);
 	pump_init();
 #endif
 	sdl_initialized = true;
 	return true;
-}
-
-
-/*  Returns the framebuffer window of an SDL window ID, or NULL.  */
-static struct fb_window *fb_window_of(Uint32 window_id)
-{
-	SDL_Window *window = SDL_GetWindowFromID(window_id);
-
-	return window == NULL ? NULL :
-	    (struct fb_window *) SDL_GetWindowData(window, "fb_window");
 }
 
 
@@ -499,7 +609,10 @@ static struct fb_window *fb_window_of(Uint32 window_id)
 
 static void output_size(struct fb_window *win, int *w, int *h)
 {
-	if (SDL_GetRendererOutputSize(SWIN(win)->renderer, w, h) != 0)
+	if (SWIN(win)->size_held) {
+		*w = SWIN(win)->out_w;
+		*h = SWIN(win)->out_h;
+	} else if (SDL_GetRendererOutputSize(SWIN(win)->renderer, w, h) != 0)
 		*w = *h = 0;
 }
 
@@ -524,6 +637,10 @@ static void font_init(struct fb_window *win)
 {
 	struct sdl_window *sw = SWIN(win);
 	int window_w, window_h, out_w, out_h, width, height, zoom;
+
+	/*  (The sizes don't belong together then:)  */
+	if (sw->font != NULL && sw->size_held)
+		return;
 
 	SDL_GetWindowSize(sw->window, &window_w, &window_h);
 	output_size(win, &out_w, &out_h);
@@ -1335,6 +1452,14 @@ static void present(struct fb_window *win)
 	menu_draw(win);
 	SDL_RenderPresent(sw->renderer);
 
+#ifdef _WIN32
+	if (!sw->size_held)
+		output_size(win, &sw->out_w, &sw->out_h);
+	if (sw->reset_pending) {
+		sw->reset_pending = false;
+		reset_done();
+	}
+#endif
 	sw->present_pending = false;
 	sw->last_present = SDL_GetTicks();
 	if (full)
@@ -1481,6 +1606,12 @@ bool display_backend_open(struct fb_window *win)
 #ifdef _WIN32
 	/*  (After the renderer: for OpenGL, SDL makes the window again.)  */
 	pump_add_window(win, sw->window);
+
+	SDL_RendererInfo info;
+	output_size(win, &sw->out_w, &sw->out_h);
+	sw->direct3d9 = real_sdl2() &&
+	    SDL_GetRendererInfo(sw->renderer, &info) == 0 &&
+	    strcmp(info.name, "direct3d") == 0;
 #endif
 
 	if (!create_texture(win))
@@ -1951,6 +2082,9 @@ void display_backend_check_events(struct machine *m)
 		struct sdl_window *sw = SWIN(win);
 		if (sw == NULL)
 			continue;
+#ifdef _WIN32
+		tell_size(sw);
+#endif
 		if (sw->present_pending || unlock_redraw_due(sw)
 		    || sw->menus_drawn != menus->generation
 		    || sw->status_drawn != menus->status_generation)
