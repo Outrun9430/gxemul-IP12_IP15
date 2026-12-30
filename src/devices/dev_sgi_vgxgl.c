@@ -1284,7 +1284,15 @@ static void fill_smooth(struct vgx_gl *g, struct vtx *v, int n)
     The coverage is that of a rectangle around the line (GL Programming Guide
     vol. II, 15.3.2).  Its width is along the minor axis, or with SML_SMOOTHER,
     where the VGX goes by the slope (linesmooth(3G)), across the line; both, and
-    that the areas are exact, are inferred.  SML_ENDCORRECT isn't done.  */
+    that the areas are exact, are inferred.
+
+    Without SML_ENDCORRECT a smooth line has a whole number of steps, from one
+    end's pixel to the one before the other's.  With it, it is as long as its
+    ends say (linesmooth(3G)), in RGB mode only: libgl always sends the hint, so
+    it is the board that ignores it for colour indices.  A step then counts for
+    the part of it that the line goes over; that this is an exact share too, and
+    that the ends are cut along the minor axis, as the sides are measured, is
+    inferred.  */
 static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 {
 	struct vcx *c = g->c;
@@ -1294,6 +1302,7 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 	int x, y, sx, sy, ex, ey, err;
 	int steep = fabsf(dy) > fabsf(dx);
 	int smooth = c->lnsmooth && (c->rmode & 2);
+	int ends = smooth && (c->lnsmooth & 4) && !(c->rmode & 8);
 	float half = 0.5f;		/*  half a smooth line's width  */
 
 	if (w < 1) w = 1;
@@ -1323,13 +1332,23 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 			half = 0.5f * hypotf(dx, dy) / l;
 		l = steep? floorf(y0 + 0.5f) - y0 : floorf(x0 + 0.5f) - x0;
 		n = to_int(steep? floorf(q->sy + 0.5f) - floorf(y0 + 0.5f) :
-		    floorf(q->sx + 0.5f) - floorf(x0 + 0.5f)) - 1;
+		    floorf(q->sx + 0.5f) - floorf(x0 + 0.5f)) - 1 + ends;
 	}
 	g->filled += n + 1;
 	for (i = 0; i <= n; i++) {
-		float f = n? (float) i / n : 0, m = 0;
+		float f = n? (float) i / n : 0, m = 0, part = 1;
 		if (smooth) {
-			f = (i + l) / (steep? dy : dx);
+			float len = steep? dy : dx, at = i + l;
+			if (ends) {	/*  what the line covers of the step  */
+				float lo = at - 0.5f, hi = at + 0.5f;
+				if (lo < 0) lo = 0;
+				if (hi > len) hi = len;
+				part = hi - lo;
+				if (!(part > 0))
+					continue;
+				at = (lo + hi) / 2;
+			}
+			f = at / len;
 			m = steep? x0 + f * dx : y0 + f * dy;
 			/*  A pixel's centre can be beyond the line's end; the
 			    colour and z there are those of the end:  */
@@ -1357,7 +1376,8 @@ static void line(struct vgx_gl *g, struct vtx *p, struct vtx *q)
 				if (lo < k - 0.5f) lo = k - 0.5f;
 				if (hi > k + 0.5f) hi = k + 0.5f;
 				plot_cov(g, steep? k : x, steep? y : k,
-				    p->sz + f * (q->sz - p->sz), a, hi - lo);
+				    p->sz + f * (q->sz - p->sz), a,
+				    hi <= lo? 0 : (hi - lo) * part);
 			}
 			continue;
 		}
@@ -3349,7 +3369,7 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x3a0: vec(c->cr, w, 8); break;
 	case 0x3b8: c->lw = fl(w[0]); break;
 	case 0x3c0: c->ptsize = fl(w[0]); break;
-	case 0x3c8: c->lnsmooth = w[0] != 0; break;
+	case 0x3c8: c->lnsmooth = w[0]; break;	/*  the hints, too  */
 	case 0x3d0: c->ptsmooth = w[0] != 0; break;
 	/*  libgl sends PYSM_OFF while there is a texture or a polymode()  */
 	case 0x3d8: c->pysmooth = w[0] <= PYSM_SHRINK? w[0] : PYSM_OFF; break;
