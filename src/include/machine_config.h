@@ -120,6 +120,7 @@ struct machine_config {
 	int		scale;		/*  window size in percent, 0 = fit  */
 	int		gfx_cards;	/*  -1 = default  */
 	char		*graphics;	/*  SGI IP15: "" = "gt", or "vgx"  */
+	char		*renderer;	/*  what draws the windows, "" = "auto"  */
 	bool		serial_telnet;	/*  serial ports on telnet ports  */
 	bool		serial_vt100;	/*  7-bit VT100 translation on serial console  */
 

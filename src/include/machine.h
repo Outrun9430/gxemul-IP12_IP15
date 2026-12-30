@@ -121,6 +121,7 @@ struct display_md {
 	int	scaledown;
 	int	scaleup;
 	int	zoom;		/*  window size in percent, 0 = fit the screen  */
+	char	*renderer;	/*  SDL's: e.g. "direct3d11", NULL = its choice  */
 	int	n_display_names;		/*  X11 displays (ignored)  */
 	char	**display_names;
 

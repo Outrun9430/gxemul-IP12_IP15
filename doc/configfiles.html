@@ -150,7 +150,7 @@ Drives
 one of DEC's, e.g. an RZ26 disk, which a new disk image gets the size of,
 or say it is any other drive; missing disk images can be created with a
 given size), Display (the framebuffer window, its size, the number of
-graphics cards, and serial ports on telnet ports), Network, and Advanced.  The line above the buttons says what's
+graphics cards, what draws the window, and serial ports on telnet ports), Network, and Advanced.  The line above the buttons says what's
 missing before the machine can be started.  <b>Save</b> writes the file,
 and creates the disk images that are missing; <b>Save and Start</b> also
 starts the machine.  The first time a new machine is saved, a file
@@ -311,7 +311,9 @@ shown here, except for the machine type:
     "enabled": false,           <font color="#2020cf">framebuffer windows (as -X)</font>
     "scale": 0,                 <font color="#2020cf">the window size in percent (e.g. 50, 100, 200), 0 = fit the screen</font>
     "cards": -1,                <font color="#2020cf">graphics cards, -1 = the default (as -Z)</font>
-    "graphics": ""              <font color="#2020cf">SGI IP15 only: "" = "gt", or "vgx" (text console only); needs "enabled"</font>
+    "graphics": "",             <font color="#2020cf">SGI IP15 only: "" = "gt", or "vgx" (text console only); needs "enabled"</font>
+    "renderer": "auto"          <font color="#2020cf">what draws the windows (see <a href="#renderer">below</a>): "auto", "direct3d9",</font>
+                                <font color="#2020cf">  "direct3d11", "opengl", or "software"</font>
   },
   "serial": { "telnet": false, "vt100": false },  <font color="#2020cf">serial ports on telnet ports (as -x); 7-bit VT100 translation (as -7 or --vt100)</font>
   "slots": { "0": "PMAG-BA.bin" },  <font color="#2020cf">option ROM images, by TURBOchannel slot (see <a href="machine_decstation.html#PROM200">the 5000/200's slots 5 and 6</a>)</font>
@@ -352,6 +354,19 @@ shown here, except for the machine type:
 
 <p>(The comments in blue are not part of the file: JSON has no
 comments.)
+
+<p><a name="renderer"></a>
+<tt>"renderer"</tt> in <tt>"display"</tt> says what draws the framebuffer
+windows on the host. <tt>"auto"</tt> leaves the choice to the SDL library; with
+the SDL2.dll of gxemul's Windows releases, that is Direct3D 9 (with MSYS2's,
+Direct3D 11). <tt>"direct3d9"</tt> and <tt>"direct3d11"</tt> are
+for Windows only. If the one asked for isn't there or can't be used, gxemul
+warns and goes on as with <tt>"auto"</tt>. SDL's environment variable
+<tt>SDL_RENDER_DRIVER</tt> (with SDL's own names: <tt>direct3d</tt>,
+<tt>direct3d11</tt>, <tt>opengl</tt>, <tt>software</tt>, ...) comes before the
+configuration file. While a window is being sized, Direct3D 9 shows the screen
+stretched to the new size for up to a second at a time; Direct3D 11 draws it at
+each size.
 
 
 

@@ -61,6 +61,7 @@
 #include <versionhelpers.h>
 #include <wtsapi32.h>
 #include <SDL_syswm.h>
+#include <d3d11.h>
 #endif
 
 #include "display_font.h"
@@ -88,6 +89,12 @@
 
 /*  How far apart Direct3D 9's resets are, at least (see size_filter()):  */
 #define	RESET_INTERVAL_MS		900
+
+/*  Direct3D 11:  more redraws after the last one, this long after each other
+    (see present()), and how often to try to get a lost device back:  */
+static const Uint32 again_ms[] = { 50, 200, 750 };
+#define	N_AGAIN				3
+#define	RENDERER_RETRY_MS		1000
 
 /*  The menus' colors:  */
 #define	COLOR_BAR		0xe4e4e4
@@ -136,6 +143,16 @@ struct sdl_window {
 	bool		reset_pending;
 	bool		size_held;
 	int		out_w, out_h;
+
+	/*
+	 *  Direct3D 11 only:  how many of the redraws after the last one are to
+	 *  come; how often devices had been lost when the renderer was made;
+	 *  and when that was tried last.
+	 */
+	bool		direct3d11;
+	int		redraws_left;
+	unsigned int	devices_lost;
+	Uint32		last_try;
 
 	/*  The font, and the sizes of things, in output pixels:  */
 	int		scale;		/*  output pixels per window point  */
@@ -372,6 +389,8 @@ static void pump_add_window(struct fb_window *win, SDL_Window *window)
 		return;
 
 	HWND hwnd = info.info.win.window;
+	if (GetPropW(hwnd, L"gxemul_sdl_proc") != NULL)
+		return;
 	if (SetPropW(hwnd, L"gxemul_fb_window", (HANDLE) win) &&
 	    SetPropW(hwnd, L"gxemul_sdl_proc",
 	    (HANDLE) GetWindowLongPtrW(hwnd, GWLP_WNDPROC)))
@@ -487,6 +506,11 @@ static struct fb_window *fb_window_of(Uint32 window_id)
 static Uint32 last_reset;
 static bool any_reset = false;
 
+/*
+ *  How often SDL replaced a lost Direct3D 11 device (see device_gone()).
+ */
+static unsigned int devices_lost = 0;
+
 
 static bool reset_due(void)
 {
@@ -514,11 +538,41 @@ static bool real_sdl2(void)
 }
 
 
+/*
+ *  Has a window's Direct3D 11 device been lost (e.g. as the graphics driver was
+ *  updated)?  To be asked before SDL notices, if possible:  SDL 2.32 makes a new
+ *  device then, but uses memory that it has freed, and the textures are gone.
+ *  (sdl2-compat is only asked how often it did that:  its
+ *  SDL_RenderGetD3D11Device() doesn't add a reference, SDL 2's does.)
+ */
+static bool device_gone(struct sdl_window *sw)
+{
+	ID3D11Device *device;
+	bool gone;
+
+	if (!sw->direct3d11 || sw->renderer == NULL)
+		return false;
+	if (sw->devices_lost != devices_lost)
+		return true;
+	if (!real_sdl2())
+		return false;
+	device = SDL_RenderGetD3D11Device(sw->renderer);
+	if (device == NULL)
+		return true;
+	gone = device->lpVtbl->GetDeviceRemovedReason(device) != S_OK;
+	device->lpVtbl->Release(device);
+	return gone;
+}
+
+
 /*  SDL's event filter:  sees events before SDL's renderer does.  */
 static int SDLCALL size_filter(void *userdata, SDL_Event *ev)
 {
 	struct fb_window *win;
 	struct sdl_window *sw;
+
+	if (ev->type == SDL_RENDER_DEVICE_RESET)
+		devices_lost ++;
 
 	/*  (Direct3D 9 only; also after a lost device:)  */
 	if (ev->type == SDL_RENDER_TARGETS_RESET)
@@ -535,6 +589,10 @@ static int SDLCALL size_filter(void *userdata, SDL_Event *ev)
 	if (ev->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED)
 		return sw->size_held ? 0 : 1;
 
+	if (device_gone(sw)) {
+		sw->present_pending = true;
+		return 0;
+	}
 	if (!sw->direct3d9)
 		return 1;
 
@@ -1387,6 +1445,142 @@ static bool screen_locked(void)
 }
 
 
+/*
+ *  Makes a window's renderer with one of SDL's drivers.  Returns false, with
+ *  SDL's error text set, if there is no such driver or it doesn't work.
+ */
+static bool create_renderer_with(struct sdl_window *sw, const char *name)
+{
+	int i, n = SDL_GetNumRenderDrivers();
+	SDL_RendererInfo info;
+
+	SDL_SetError("not available on this computer");
+	for (i = 0; i < n; i++)
+		if (SDL_GetRenderDriverInfo(i, &info) == 0 &&
+		    strcasecmp(info.name, name) == 0) {
+			sw->renderer = SDL_CreateRenderer(sw->window, i, 0);
+			break;
+		}
+	return sw->renderer != NULL;
+}
+
+
+/*  To be called when a window has got a new renderer.  */
+static void renderer_created(struct fb_window *win)
+{
+	struct sdl_window *sw = SWIN(win);
+	SDL_RendererInfo info;
+
+	if (SDL_GetRendererInfo(sw->renderer, &info) != 0)
+		info.name = "?";
+	debugmsg(SUBSYS_DISPLAY, "renderer", VERBOSITY_INFO, "using %s",
+	    strcmp(info.name, "direct3d") == 0 ? "direct3d9" : info.name);
+
+#ifdef _WIN32
+	/*  (After the renderer: for OpenGL, SDL makes the window again.)  */
+	pump_add_window(win, sw->window);
+
+	sw->size_held = false;
+	output_size(win, &sw->out_w, &sw->out_h);
+	sw->direct3d9 = real_sdl2() && strcmp(info.name, "direct3d") == 0;
+	sw->direct3d11 = strcmp(info.name, "direct3d11") == 0;
+	sw->devices_lost = devices_lost;
+#endif
+}
+
+
+/*
+ *  Makes a new window's renderer:  the one that the machine's configuration
+ *  asks for, or if there is none, or it can't be made, SDL's choice.  SDL's
+ *  environment variable SDL_RENDER_DRIVER comes before the configuration.
+ */
+static bool create_renderer(struct fb_window *win)
+{
+	struct sdl_window *sw = SWIN(win);
+	const char *wanted = win->machine->display_md.renderer;
+	const char *hint = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
+	static bool warned = false;
+
+	if (wanted != NULL && hint != NULL && hint[0] != '\0') {
+		if (!warned)
+			fprintf(stderr, "Warning: SDL_RENDER_DRIVER is set, so "
+			    "that the configuration's \"renderer\": \"%s\" "
+			    "has no effect\n", wanted);
+		warned = true;
+		wanted = NULL;
+	}
+
+	/*  (Without vsync, which would make the emulator wait for it.)  */
+	if (wanted != NULL) {
+		/*  As for SDL's own choice; faster with many small parts:  */
+		SDL_SetHint(SDL_HINT_RENDER_BATCHING, "1");
+		if (!create_renderer_with(sw,
+		    strcasecmp(wanted, "direct3d9") == 0 ? "direct3d" : wanted)
+		    && !warned) {
+			fprintf(stderr, "Warning: can't use \"renderer\": "
+			    "\"%s\" (%s); using the default one\n", wanted,
+			    SDL_GetError());
+			warned = true;
+		}
+	}
+	if (sw->renderer == NULL)
+		sw->renderer = SDL_CreateRenderer(sw->window, -1, 0);
+	if (sw->renderer == NULL) {
+		debugmsg(SUBSYS_DISPLAY, "renderer", VERBOSITY_ERROR,
+		    "couldn't create a renderer: %s", SDL_GetError());
+		return false;
+	}
+
+	renderer_created(win);
+	return true;
+}
+
+
+static bool create_texture(struct fb_window *win);
+static void update_texture(struct fb_window *win);
+
+#ifdef _WIN32
+/*
+ *  After a lost Direct3D 11 device:  makes the renderer and its textures again.
+ *  Returns false if that didn't work (yet).
+ *
+ *  Only Direct3D 11 will do:  Windows doesn't show what Direct3D 9 or the
+ *  software renderer draw in a window that Direct3D 11 has drawn in, and SDL
+ *  doesn't tell.
+ */
+static bool restore_device(struct fb_window *win)
+{
+	struct sdl_window *sw = SWIN(win);
+
+	if (sw->renderer != NULL) {
+		if (!device_gone(sw))
+			return true;
+		SDL_DestroyRenderer(sw->renderer);
+		sw->renderer = NULL;
+		sw->texture = sw->font = NULL;
+		sw->last_try = SDL_GetTicks() - RENDERER_RETRY_MS;
+	}
+
+	if (SDL_GetTicks() - sw->last_try < RENDERER_RETRY_MS)
+		return false;
+	sw->last_try = SDL_GetTicks();
+	if (!create_renderer_with(sw, "direct3d11"))
+		return false;
+	renderer_created(win);
+	if (!create_texture(win)) {
+		SDL_DestroyRenderer(sw->renderer);
+		sw->renderer = NULL;
+		return false;
+	}
+
+	update_texture(win);
+	debugmsg(SUBSYS_DISPLAY, "renderer", VERBOSITY_INFO,
+	    "the graphics device was lost; made a new one");
+	return true;
+}
+#endif
+
+
 /*  Copies the part of the screen image that has changed to the texture.  */
 static void update_texture(struct fb_window *win)
 {
@@ -1415,6 +1609,10 @@ static bool unlock_redraw_due(struct sdl_window *sw)
  *  the screen is unlocked.  Then it redraws the whole window, and again for a
  *  while: a redraw may be lost while Windows leaves its lock screen, and SDL
  *  doesn't tell.
+ *
+ *  With Direct3D 11, SDL_RenderPresent() doesn't wait, but drops the redraw
+ *  when earlier ones aren't shown yet, and doesn't tell either.  So there are a
+ *  few more after the last.
  */
 static void present(struct fb_window *win)
 {
@@ -1428,6 +1626,12 @@ static void present(struct fb_window *win)
 		sw->skipped = true;
 		return;
 	}
+#ifdef _WIN32
+	if (!restore_device(win)) {
+		sw->present_pending = true;
+		return;
+	}
+#endif
 	if (sw->skipped) {
 		sw->skipped = false;
 		sw->unlocking = true;
@@ -1450,6 +1654,12 @@ static void present(struct fb_window *win)
 	SDL_RenderClear(sw->renderer);
 	SDL_RenderCopy(sw->renderer, sw->texture, NULL, &r);
 	menu_draw(win);
+#ifdef _WIN32
+	if (device_gone(sw)) {
+		sw->present_pending = true;
+		return;
+	}
+#endif
 	SDL_RenderPresent(sw->renderer);
 
 #ifdef _WIN32
@@ -1461,6 +1671,7 @@ static void present(struct fb_window *win)
 	}
 #endif
 	sw->present_pending = false;
+	sw->redraws_left = sw->direct3d11 ? N_AGAIN : 0;
 	sw->last_present = SDL_GetTicks();
 	if (full)
 		sw->last_full = sw->last_present;
@@ -1596,25 +1807,7 @@ bool display_backend_open(struct fb_window *win)
 	SDL_SetWindowData(sw->window, "fb_window", win);
 	display_sdl_set_icon(sw->window);
 
-	/*  (Without vsync, which would make the emulator wait for it.)  */
-	sw->renderer = SDL_CreateRenderer(sw->window, -1, 0);
-	if (sw->renderer == NULL) {
-		debugmsg(SUBSYS_DISPLAY, "fb_init", VERBOSITY_ERROR,
-		    "couldn't create a renderer: %s", SDL_GetError());
-		return false;
-	}
-#ifdef _WIN32
-	/*  (After the renderer: for OpenGL, SDL makes the window again.)  */
-	pump_add_window(win, sw->window);
-
-	SDL_RendererInfo info;
-	output_size(win, &sw->out_w, &sw->out_h);
-	sw->direct3d9 = real_sdl2() &&
-	    SDL_GetRendererInfo(sw->renderer, &info) == 0 &&
-	    strcmp(info.name, "direct3d") == 0;
-#endif
-
-	if (!create_texture(win))
+	if (!create_renderer(win) || !create_texture(win))
 		return false;
 
 	set_window_size(win);
@@ -1646,6 +1839,13 @@ bool display_backend_open(struct fb_window *win)
 void display_backend_resize(struct fb_window *win)
 {
 	set_window_size(win);
+#ifdef _WIN32
+	/*  (present() makes the texture then.)  */
+	if (SWIN(win)->renderer == NULL || device_gone(SWIN(win))) {
+		SWIN(win)->present_pending = true;
+		return;
+	}
+#endif
 	if (!create_texture(win))
 		fatal_error(SUBSYS_DISPLAY, "display",
 		    "could not create texture for window resize");
@@ -2089,6 +2289,14 @@ void display_backend_check_events(struct machine *m)
 		    || sw->menus_drawn != menus->generation
 		    || sw->status_drawn != menus->status_generation)
 			present(win);
+		else if (sw->redraws_left > 0 &&
+		    SDL_GetTicks() - sw->last_present >=
+		    again_ms[N_AGAIN - sw->redraws_left]) {
+			int left = sw->redraws_left - 1;
+
+			present(win);
+			sw->redraws_left = left;
+		}
 	}
 }
 

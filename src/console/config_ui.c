@@ -2294,6 +2294,15 @@ static void page_display(void)
 	    "Actual size (100%)", "Half size (50%)", "Double size (200%)" };
 	static const int scale_values[] = { 0, 100, 50, 200 };
 	static const char *card_labels[] = { "1", "2", "3" };
+	static const char *renderer_labels[] = { "Automatic", "OpenGL",
+	    "Software", "Direct3D 9", "Direct3D 11" };
+	static const char *renderer_values[] = { "auto", "opengl", "software",
+	    "direct3d9", "direct3d11" };
+#ifdef _WIN32
+	const int n_renderers = 5;
+#else
+	const int n_renderers = 3;
+#endif
 	int i, sel, max_cards = machine_config_max_gfx_cards(c);
 
 	row(1, full);
@@ -2320,6 +2329,18 @@ static void page_display(void)
 		mu_label(ctx, "");
 		mu_text(ctx, "Fit the screen: the largest of double, actual, "
 		    "half, and quarter size that fits the screen.");
+
+		row(2, lw);
+		mu_label(ctx, "Drawn with");
+		sel = c->renderer[0] == '\0' ? 0 : -1;
+		for (i = 0; i < n_renderers; i++)
+			if (strcasecmp(c->renderer, renderer_values[i]) == 0)
+				sel = i;
+		if (dropdown("renderer", renderer_labels, n_renderers, &sel)) {
+			free(c->renderer);
+			CHECK_ALLOCATION(c->renderer = strdup(sel == 0 ? "" :
+			    renderer_values[sel]));
+		}
 	}
 	row(1, full);
 	mu_label(ctx, "");
