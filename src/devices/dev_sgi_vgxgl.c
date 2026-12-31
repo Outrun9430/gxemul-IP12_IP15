@@ -3341,8 +3341,9 @@ static void gm_command(struct vgx_gl *g, const uint32_t *w, int n)
 }
 
 /*  Command 2c8: one of the lighting parameters.  */
-static void light_param(struct vcx *c, int what, float v)
+static void light_param(struct vgx_gl *g, int what, float v)
 {
+	struct vcx *c = g->c;
 	struct light *l = &c->light[c->ltgt & 31];
 
 	switch (what) {
@@ -3351,6 +3352,11 @@ static void light_param(struct vcx *c, int what, float v)
 	case 0x04: c->first = (int) v; break;
 	case 0x05: c->ltgt = (int) v; break;
 	case 0x06: l->next = (int) v; break;
+	/*  lmdef()'s ATTENUATION, for lights with a place; 1c is
+	    ATTENUATION2's, for the square of the distance:  */
+	case 0x08: c->att[0] = v; break;
+	case 0x09: c->att[1] = v; break;
+	case 0x1c: c->att[2] = v; break;
 	case 0x0a: c->nlights = clampi(to_int(v), 0, MAXLIGHTS); break;
 	case 0x0b: c->lit = v != 0; break;
 	case 0x0d: c->localviewer = v != 0; break;
@@ -3368,6 +3374,12 @@ static void light_param(struct vcx *c, int what, float v)
 	case 0x1f:		/*  the light's number, or -1: not a spotlight  */
 		l->spot = v >= 0 && v < MAXLIGHTS? (int) v : -1;
 		break;
+	case 0x0c:		/*  how many lights have a place  */
+	case 0x11: case 0x1a: case 0x1b:	/*  1 while there is light  */
+		break;
+	default:
+		debugmsg(g->subsys, "", VERBOSITY_DEBUG,
+		    "lighting parameter 0x%x (%g) not done", what, v);
 	}
 }
 
@@ -3958,7 +3970,7 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x2b0: vec(c->light[c->ltgt & 31].col, w, 3); break;
 	case 0x2b8: light_vec(c, c->light[c->ltgt & 31].pos, w, 4); break;
 	case 0x2c0: light_vec(c, c->light[c->ltgt & 31].dir, w, 3); break;
-	case 0x2c8: light_param(c, w[0], fl(w[1])); break;
+	case 0x2c8: light_param(g, w[0], fl(w[1])); break;
 	case 0x2d0: c->lmcolor = w[0]; break;
 	case 0x2d8: break;
 
