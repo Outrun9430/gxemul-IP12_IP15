@@ -133,6 +133,9 @@
 #define	GMSTAT_FEEDP		0x58	/*  each context's readback buffer  */
 #define	GMSTAT_RVSTATE		0xac
 #define	GMSTAT_DISPINFO		0xb0
+#define	GMSTAT_BLANK		0x50	/*  IRIX 5.3: the kernel wants no picture  */
+#define	GMSTAT_CURSOR		0x100	/*  IRIX 5.3: flags, number, mode, -;
+					    then three colours  */
 
 /*  Microcode kept, each up to:  */
 #define	VGX_NUCODE		64
@@ -187,6 +190,9 @@ struct sgi_vgx {
 	} ucode[VGX_NUCODE];
 	int		ucode_n;
 	int		ucode_ticks;	/*  to 0xbeef  */
+	int		rel53, new53;	/*  it is IRIX 5.3's; the one that
+					    is being loaded is  */
+	uint32_t	retraces;	/*  how many with IRIX 5.3's so far  */
 
 	/*  The textport:  */
 	int		tx_on;
@@ -633,6 +639,35 @@ static struct vgx_ucode *vgx_ucode_find(struct sgi_vgx *d, uint32_t type,
 static const uint32_t vgx_dispinfo[6] = { 1, 1, VGX_XSIZE, VGX_YSIZE,
 	VGX_SPANS, 0 };
 
+/*  In IRIX 5.3 they are the highest x and y (its gmhost.h; its kernel's
+    VGXinfo() adds 1).  */
+static uint32_t vgx_dispinfo_word(struct sgi_vgx *d, int i)
+{
+	return vgx_dispinfo[i] - ((i == 2 || i == 3) && (d->rel53 || d->new53));
+}
+
+/*
+ *  Is this part of the GM's microcode, at paddr, from IRIX 5.3?  Its kernel
+ *  sends other commands through the pipe (see gm_command53() in
+ *  dev_sgi_vgxgl.c).  Command 0x94, a context's window ID, is one of them; the
+ *  instruction that compares with it is cmpi.l #0x94,d0.  3.3.2's gm3.u has
+ *  none of these.
+ */
+static int vgx_ucode_is53(struct sgi_vgx *d, uint32_t paddr, uint32_t len)
+{
+	static const uint8_t ins[6] = { 0x0c, 0x80, 0, 0, 0, 0x94 };
+	uint8_t b[GM_REPLY_MAX];
+	uint32_t o;
+
+	if (len > sizeof(b))
+		len = sizeof(b);
+	vgx_mem(d, paddr, b, len, 0);
+	for (o = 0; o + sizeof(ins) <= len; o += 2)
+		if (memcmp(b + o, ins, sizeof(ins)) == 0)
+			return 1;
+	return 0;
+}
+
 /*
  *  The requests of commands 51 and 55, from libgl's gl_loaducode(),
  *  gl_verifyucode(), gl_rddata(), gl_wrdata(), gl_waitdata(),
@@ -678,6 +713,12 @@ static void vgx_request(struct sgi_vgx *d, uint32_t arg, uint32_t len)
 		}
 		if (n > GM_REPLY_MAX - 12)
 			n = GM_REPLY_MAX - 12;
+		if (w[0] == GMREQ_LOAD && w[3] == VGX_UCODE_GM) {
+			if (w[6] == 0)		/*  the first part  */
+				d->new53 = 0;
+			if (vgx_ucode_is53(d, arg + 32, n))
+				d->new53 = 1;
+		}
 		u = vgx_ucode_find(d, w[3], w[4], w[0] == GMREQ_LOAD);
 		if (u == NULL || w[6] >= VGX_UCODE_MAX)
 			break;
@@ -715,7 +756,7 @@ static void vgx_request(struct sgi_vgx *d, uint32_t arg, uint32_t len)
 
 	case GMREQ_DISPINFO:
 		for (i = 0; i < 24; i++)
-			reply[12 + i] = vgx_dispinfo[i / 4] >>
+			reply[12 + i] = vgx_dispinfo_word(d, i / 4) >>
 			    (24 - 8 * (i & 3));
 		rlen = 12 + 72;
 		break;
@@ -795,6 +836,28 @@ void dev_sgi_vgx_doorbell(struct sgi_vgx *d)
 /*****************************************************************************/
 
 
+/*  The vertical retrace with IRIX 5.3's microcode (_vbintr_head()).  */
+static void vgx_retrace53(struct sgi_vgx *d)
+{
+	uint32_t s = GMCOMM_ADDR + GMCOMM_ALIVE, w[2], c[4];
+	uint8_t b[8];
+	int i;
+
+	d->retraces ++;
+	w[0] = dev_sgi_vgxgl_retrace53(d->gl, d->retraces,
+	    GM_MSGQ - GM_MSGQ_KEEP - d->msgq_n);
+	w[1] = d->retraces;
+	if (w[0] != 0) {
+		for (i = 0; i < 8; i++)
+			b[i] = w[i / 4] >> (24 - 8 * (i & 3));
+		vgx_msg(d, GMMSG_CXWAKE, b, 8);
+	}
+	for (i = 0; i < 4; i++)
+		c[i] = vgx_rd32(d, s + GMSTAT_CURSOR + 4 * i);
+	dev_sgi_vgxgl_cursor53(d->gl, (c[0] >> 8) & 0xff, (c[0] >> 16) & 0xff,
+	    c + 1, vgx_rd32(d, s + GMSTAT_BLANK) != 0);
+}
+
 /*
  *  dev_sgi_vgx_tick():
  *
@@ -805,6 +868,7 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 	uint8_t b[4];
 	uint32_t w;
 	int i, retrace = 0;
+	int32_t cury;
 
 	if (d->running && d->start_ticks > 0 && --d->start_ticks == 0) {
 		vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE, GM_ALIVE_MAGIC);
@@ -815,9 +879,13 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 		vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_RVSTATE, 1);
 		for (i = 0; i < 6; i++)
 			vgx_wr32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
-			    GMSTAT_DISPINFO + 4 * i, vgx_dispinfo[i]);
+			    GMSTAT_DISPINFO + 4 * i, vgx_dispinfo_word(d, i));
 		vgx_msg(d, GMMSG_UCODEUP, NULL, 0);
-		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running");
+		d->rel53 = d->new53;
+		d->new53 = 0;
+		dev_sgi_vgxgl_rel53(d->gl, d->rel53);
+		debugmsg(d->subsys, "", VERBOSITY_INFO, "microcode running%s",
+		    d->rel53? " (IRIX 5.3's)" : "");
 	}
 	if (d->retrace_ticks < VGX_RETRACE_TICKS)
 		d->retrace_ticks ++;
@@ -825,7 +893,9 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 	    dev_sgi_gm_retrace_due(&d->last_frame)) {
 		retrace = 1;
 		d->retrace_ticks = 0;
-		if (d->msgq_n < GM_MSGQ - GM_MSGQ_KEEP &&
+		if (d->rel53)
+			vgx_retrace53(d);
+		else if (d->msgq_n < GM_MSGQ - GM_MSGQ_KEEP &&
 		    (w = dev_sgi_vgxgl_retrace(d->gl)) != 0) {
 			for (i = 0; i < 4; i++)
 				b[i] = w >> (24 - 8 * i);
@@ -836,11 +906,12 @@ void dev_sgi_vgx_tick(struct sgi_vgx *d)
 		vgx_msg_deliver(d);
 	/*  The image goes to the framebuffer at the retrace only, so that the
 	    window's own tick shows no frame between two retraces: that would
-	    make a program's movement uneven.  */
+	    make a program's movement uneven.  IRIX 5.3's kernel counts the
+	    cursor's y from the top, as X does.  */
+	cury = vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURY);
 	if (!dev_sgi_vgxgl_flush(d->gl, retrace || !d->running,
 	    (int32_t) vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE + GMSTAT_CURX),
-	    VGX_YSIZE - 1 - (int32_t) vgx_rd32(d, GMCOMM_ADDR + GMCOMM_ALIVE +
-	    GMSTAT_CURY)))
+	    d->rel53? cury : VGX_YSIZE - 1 - cury))
 		tx_refresh(d);
 
 	/*  The window's own tick counts instructions, and few are done while
@@ -888,6 +959,8 @@ DEVICE_ACCESS(sgi_vgx)
 		    "reset register: %i", (int) (v & 1));
 		if (!(v & 1)) {
 			d->msgq_n = 0;
+			d->rel53 = d->new53 = 0;
+			dev_sgi_vgxgl_rel53(d->gl, 0);
 			dev_sgi_vgxgl_reset(d->gl);
 		}
 		if (!(v & 1) || !d->running)

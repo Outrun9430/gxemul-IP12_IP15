@@ -71,12 +71,19 @@ void mips_pc_to_pointers(struct cpu *cpu);
 #define	NSTACK		40
 #define	MAXPOLY		260
 #define	CURSOR		64
+#define	NRQ		64
+#define	NSAVED		64	/*  contexts in main memory  */
+#define	STATE_MAGIC	0x56475843
 #define	GMBUF		1024
+#define	KBUF		512	/*  a part of the kernel's page list  */
 #define	NPAGES		4097	/*  the kernel copies less than 16 MB  */
 #define	GMSTAT_FEEDP	(0x1000 + 0x1400 + 0x58)  /*  readback buffers  */
+#define	GMSTAT_VSYNC	0x1148	/*  IRIX 5.3: how many retraces  */
 #define	GMSTAT_PICKREADY (0x1000 + 0x1400 + 0x10)
 #define	GMMSG_FEEDBACK	61
 #define	GMMSG_COPYDONE	66
+#define	GMMSG_RETRACE	67	/*  IRIX 5.3: data: the event's number  */
+#define	GMMSG_VSYNC	71	/*  IRIX 5.3: a retrace, see GMSTAT_VSYNC  */
 #define	MAXNAMES	999		/*  inferred: as on the GT  */
 #define	RECPART		4080		/*  sent at once  */
 #define	RECMAX		(8 << 20)
@@ -162,7 +169,9 @@ struct vcx {
 
 	/*  Colours, 0 to 255:  */
 	float	col[4], ci, st[2];
+	float	lastcol[4];		/*  also if it went to the material  */
 	float	n[3];			/*  the normal, in eye coordinates  */
+	float	n0[3];			/*  and as it came  */
 	int	flat, backface, frontface, concave, subpixel, polymode;
 	uint32_t rmode;
 	uint32_t pat[32];
@@ -172,6 +181,8 @@ struct vcx {
 	int	zbuffer, cue, ptsmooth, lnsmooth, pysmooth;
 	int	fog;			/*  fogvertex()  */
 	float	fogd, fogc[3];
+	int	fogtype;		/*  IRIX 5.3: see fog_factor()  */
+	float	fogp[2];
 	float	cr[8];			/*  lRGBrange(), lshaderange()  */
 
 	/*  Lighting:  */
@@ -246,6 +257,12 @@ struct vcx {
 	    can come between them:  */
 	uint32_t gmbuf[GMBUF], pages[NPAGES];
 	int	ngmbuf, npages;
+
+	/*  IRIX 5.3: the kernel's own part of a page list (0x6b8), and the
+	    window's size, if the kernel has said where it is:  */
+	uint32_t kbuf[KBUF];
+	int	nkbuf, placed, ww, wh;
+	int	nomask;			/*  no screen mask: 0x588  */
 };
 
 /*  What they have recorded, on its way to the host; by context.  */
@@ -266,6 +283,7 @@ struct vgx_gl {
 	int32_t		*z;
 	uint8_t		*aux, *wid, *wid2;
 
+	uint8_t		gamma[3][256];	/*  only 5.3 sets it  */
 	uint8_t		cmap[CMAPSIZE][3], auxmap[16][3], curmap[4][3];
 	uint8_t		ovmap[256][3];
 	uint32_t	widmode[256];
@@ -284,7 +302,27 @@ struct vgx_gl {
 	uint32_t	*texram, texptr;	/*  texture memory, and where
 					    its data go  */
 
-	uint32_t	swap_wait;	/*  bit n: context n  */
+	uint32_t	swap_wait;	/*  bit n: context n; IRIX 5.3: window
+					    ID n  */
+
+	/*  IRIX 5.3, see dev_sgi_vgxgl_rel53():  */
+	int		rel53;
+	struct vgx_rq {			/*  what waits for the retrace  */
+		uint32_t	code, a[3];
+	} rq[NRQ];
+	int		n_rq;
+	uint8_t		curs[256][CURSOR][CURSOR];	/*  the cursors  */
+	int		cur_id;
+	int		blank;		/*  1 of these:  */
+	int		kblank, glblank;
+	int		vsync;		/*  count the retraces for the host  */
+	uint32_t	vsync_count;
+	struct vgx_saved {
+		uint32_t	gen;	/*  0: free  */
+		struct vcx	c;
+		struct recbuf	recbuf;
+	} *saved[NSAVED];
+	uint32_t	savedgen;
 	struct recbuf	recbuf[NCX];
 
 	/*  What the raster state means, made when it has changed:  */
@@ -294,6 +332,7 @@ struct vgx_gl {
 	enum plane	zcol;		/*  zsource(ZSRC_COLOR), see below  */
 	enum plane	rdbank;		/*  what blending reads  */
 	int		widtest, wid_cmp, ztest, zfunc, blend, atest;
+	int		lop;		/*  -1: none, see logic_op()  */
 
 	/*  To draw each pixel of a polygon and its outline once:  */
 	uint32_t	*stamp, once, nstamp;
@@ -407,6 +446,8 @@ static void normal(struct vcx *c, const float *n)
 	float t[9], det, l[3], len = 0, s;
 	int i, j, ortho = 1;
 
+	memcpy(c->n0, n, sizeof(c->n0));
+
 	for (i = 0; i < 3; i++)
 		for (j = 0; j < 3; j++) {
 			int i1 = (i + 1) % 3, i2 = (i + 2) % 3;
@@ -477,8 +518,13 @@ static int to_int(double f)
 /*  The planes that a bank register's value v writes: bits 19 to 26, from
     the values that libgl's drawmode(), frontbuffer(), backbuffer() and
     zdraw() give; what else the bits do is not known.  */
-static enum plane plane_of(uint32_t v)
+static enum plane plane_of(const struct vgx_gl *g, uint32_t v)
 {
+	/*  IRIX 5.3's X server has these for the two banks (vgxPaintWindow-
+	    Background()):  */
+	if (g->rel53 && (v & ~0x200000) == 0xff)
+		return v & 0x200000? PL_B : PL_A;
+
 	switch ((v >> 19) & 0xff) {
 	case 0x01:	return PL_A;
 	case 0x05:	return PL_B;
@@ -508,26 +554,48 @@ enum { TV_NONE, TV_MODULATE, TV_BLEND, TV_DECAL };
 static void tex_state(struct vgx_gl *g)
 {
 	struct vcx *c = g->c;
-	uint32_t (*p)[2] = &c->impcode[0x94], a = p[0][0], b = p[1][0];
+	uint32_t (*p)[2] = &c->impcode[0x94], a, b;
 	int i;
 
 	g->nw = 1;
-	g->wr[0] = plane_of(c->imp[0x22]);
+	g->wr[0] = plane_of(g, c->imp[0x22]);
 	g->ztest = c->imp[0x28] & 1;
 	if (g->ztest)
-		g->wr[g->nw++] = plane_of(c->imp[0x24]);
+		g->wr[g->nw++] = plane_of(g, c->imp[0x24]);
 	g->blend = c->impcode[0x80][1] != 0x003e0000;
 	g->atest = 0;
 	for (i = 0; i < 16; i++) {
-		if ((p[i][0] & 0xf00) == 0xe00)
+		if ((p[i][0] & 0xf00) == 0xe00 &&
+		    !(g->rel53 && p[i][0] == 0xce3e5e0b))
 			g->atest = 1;
 		if ((p[i][1] & 0x00ff0000) == 0x00490000)
 			break;
 	}
+	/*  IRIX 5.3's libgl has another set of programs for use with
+	    fogvertex(), whose colours are the vertices' here as without a
+	    texture.  Most are the usual ones after one more instruction (with
+	    afunction() and three components, three).  */
+	if (g->rel53 && (p[0][0] == 0x03880d09 || p[0][0] == 0x03880004)) {
+		p ++;
+		if (p[2][0] == 0x00041d09)
+			p += 2;
+	}
+	a = p[0][0]; b = p[1][0];
+	if (g->rel53 && a == 0x03880d06)
+		a = 0x00080d06;
 	g->tx_env = TV_MODULATE;
 	switch (a) {
+	case 0x01c84d49: g->tx_nc = 2; break;		/*  with fog  */
+	case 0x01e84d47:
+	case 0x01c81d03:
+		g->tx_env = TV_BLEND;
+		g->tx_nc = p[2][0] == 0x00a80d47? 2 : 1;
+		break;
 	case 0x00860004: g->tx_nc = 2; break;
-	case 0x00041d09: g->tx_nc = b == 0x000c0004? 4 : 3; break;
+	case 0x00041d09:
+		g->tx_nc = b == 0x000c0004 || b == 0x04cc0004 ||
+		    b == 0x04cc0e04? 4 : 3;
+		break;
 	case 0x00a84d47:
 	case 0x00881d03:
 		g->tx_env = TV_BLEND;
@@ -543,6 +611,38 @@ static void tex_state(struct vgx_gl *g)
 	/*  Bilinear samples, for magnifying and for minifying:  */
 	g->tx_lin[0] = (c->impcode[c->entry][0] & 0xff) == 0x1c;
 	g->tx_lin[1] = (c->impcode[c->tx_entmin][0] & 0xff) == 0x1c;
+}
+
+/*
+ *  IRIX 5.3: does the program at entry e do a logic operation with what is
+ *  there?  Then two instructions one after the other have it in bits 6 to 11
+ *  of their first word (patchcop() in its X server puts it there, from a table by
+ *  X's GXclear to GXset).  Returns that number, or -1.
+ */
+static int logic_op(const struct vcx *c, int e)
+{
+	static const uint8_t code[16] = { 0, 0x38, 0x36, 0x34, 0x37, 0x35, 0x3f,
+	    0x3c, 0x39, 0x3e, 0x33, 0x3a, 0x32, 0x3b, 0x3d, 0x30 };
+	int i, k;
+
+	for (i = 0; i < 64 && e < NIMP - 1; i++, e++) {
+		uint32_t a = c->impcode[e][0], b = c->impcode[e + 1][0];
+
+		if ((a & 0xfffff03f) == 0x00085003 &&
+		    (b & 0xfffff03f) == 0x00080007 && !((a ^ b) & 0xfc0))
+			for (k = 0; k < 16; k++)
+				if (code[k] == ((a >> 6) & 0x3f))
+					return k;
+		if ((c->impcode[e][1] & 0x00ff0000) == 0x00490000)
+			break;
+	}
+	return -1;
+}
+
+static uint32_t logic(int op, uint32_t s, uint32_t d)
+{
+	return (op & 1? s & d : 0) | (op & 2? s & ~d : 0) |
+	    (op & 4? ~s & d : 0) | (op & 8? ~s & ~d : 0);
 }
 
 static void raster_state(struct vgx_gl *g)
@@ -572,7 +672,7 @@ static void raster_state(struct vgx_gl *g)
 	g->nw = 0;
 	for (i = 0; i < 3; i++)
 		if (wrote[i]) {
-			enum plane p = plane_of(c->imp[0x22 + i]);
+			enum plane p = plane_of(g, c->imp[0x22 + i]);
 			if (p == PL_Z && i < 2)
 				p = PL_ZCOL;	/*  zdraw()  */
 			if (p != PL_NONE)
@@ -582,9 +682,12 @@ static void raster_state(struct vgx_gl *g)
 	g->wid_cmp = c->wid;
 	g->ztest = rd[2] && (c->imp[0x28] & 1);
 	g->zfunc = c->imp[0x26] & 7;
-	g->zcol = zcol? plane_of(c->imp[0x22]) : PL_NONE;
+	g->zcol = zcol? plane_of(g, c->imp[0x22]) : PL_NONE;
 	g->blend = rd[0] && !zcol;
-	g->rdbank = plane_of(c->imp[0x22]);
+	g->lop = g->rel53 && rd[0]? logic_op(c, c->entry) : -1;
+	if (g->lop >= 0)
+		g->blend = 0;
+	g->rdbank = plane_of(g, c->imp[0x22]);
 	if (g->rdbank == PL_Z)
 		g->rdbank = PL_ZCOL;
 	g->tx_env = TV_NONE;
@@ -677,12 +780,19 @@ static int patbit(struct vcx *c, int x, int y)
 	    ((c->pat[x & 31] >> (y & 31)) & 1);	/*  (transposed)  */
 }
 
+/*  A value for the overlay and popup planes: for the popup planes alone it can
+    also be 0 to 3.  */
+static uint32_t aux_value(const struct vcx *c, uint32_t v)
+{
+	return (c->imp[0x1f] & 3) == 0 && v < 4? v << 2 : v;
+}
+
 /*  One pixel: a value for each of the planes that the IMP writes.  */
 static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
 {
 	struct vcx *c = g->c;
 	int o = (YS - 1 - y) * XS + x, i;
-	uint32_t m, *p, mix = v;
+	uint32_t m, *p, mix = v, aux = aux_value(c, v);
 
 	if (g->widtest && g->wid[o] != g->wid_cmp)
 		return;
@@ -704,6 +814,18 @@ static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
 			break;
 		case PL_ZCOL:		/*  (no alpha there; inferred: 255)  */
 			mix = blend(g, v, (g->z[o] & 0xffffff) | 0xff000000);
+			break;
+		default:
+			break;
+		}
+	if (g->lop >= 0)
+		switch (g->rdbank) {
+		case PL_A:
+		case PL_B:
+			mix = logic(g->lop, v, g->pl[g->rdbank == PL_B][o]);
+			break;
+		case PL_AUX:
+			aux = logic(g->lop, aux, g->aux[o]);
 			break;
 		default:
 			break;
@@ -733,9 +855,7 @@ static void pixel_v(struct vgx_gl *g, int x, int y, int32_t z, uint32_t v)
 			break;
 		case PL_AUX:
 			m = c->imp[0x1f] & 0xf;
-			if ((m & 3) == 0 && v < 4)
-				v <<= 2;	/*  popup planes  */
-			g->aux[o] = (g->aux[o] & ~m) | (v & m);
+			g->aux[o] = (g->aux[o] & ~m) | (aux & m);
 			break;
 		case PL_WID:
 			g->wid[o] = v;
@@ -761,6 +881,17 @@ static uint32_t *tex_at(struct vgx_gl *g, uint32_t base, int o)
 {
 	return &g->texram[(base & ~(TEXBANK - 1)) | ((base + o) &
 	    (TEXBANK - 1))];
+}
+
+/*
+ *  IRIX 5.3: the kernel keeps several textures there.  When it loads one, it
+ *  gives the bank with command 090, and the address in it with 060; libgl
+ *  gives both for the one in use, with IMP register 0x25 and command 698.
+ *  This is where bank v begins.
+ */
+static uint32_t tex_bank53(uint32_t v)
+{
+	return ((v >> 21 & 7) | (v >> 26 & 8)) * TEXBANK;
 }
 
 static int tex_wrap(int i, int n, int clamp)
@@ -1588,6 +1719,24 @@ static int is_lit(const struct vcx *c)
 	return c->lit && (c->litcol || c->lmcolor != LMC_COLOR);
 }
 
+/*  The fog at z in eye coordinates (Graphics Library Programming Guide, vol.
+    II, 13.2.3).  IRIX 3.3 has the first kind only.  5.3's libgl sends the
+    other ones, too, and FG_PIX_... as types 2 and 3; the guide says that only
+    the SkyWriter and the RealityEngine do fog by the pixel.  */
+static float fog_factor(const struct vcx *c, float z)
+{
+	float f;
+
+	switch (c->fogtype) {
+	case 0: return 1 - expf(5.5f * c->fogd * z);
+	case 1: return 1 - expf(5.5f * c->fogp[0] * z * z);	/*  (< 0)  */
+	default:
+		f = c->fogp[1] - c->fogp[0];
+		f = f == 0? 0 : 1 - (c->fogp[1] + z) / f;
+		return f > 1? 1 : f;
+	}
+}
+
 /*  A vertex in object coordinates, with the current attributes.  */
 static void make_vertex(struct vgx_gl *g, struct vtx *v, const float *p)
 {
@@ -1625,10 +1774,10 @@ static void make_vertex(struct vgx_gl *g, struct vtx *v, const float *p)
 			light_side(c, e, n, &c->mat[c->backmat], v->back);
 		}
 	}
-	if (c->fog) {		/*  exponential  */
+	if (c->fog) {
 		float e[4];
 		m_vec(e, p, c->mv[c->mvp]);
-		v->a[A_FOG] = 1 - expf(5.5f * c->fogd * e[2]);
+		v->a[A_FOG] = fog_factor(c, e[2]);
 		if (v->a[A_FOG] < 0)
 			v->a[A_FOG] = 0;
 	}
@@ -1844,6 +1993,7 @@ static void record_send(struct vgx_gl *g, int cx)
 	if (n > 0)
 		g->mem(g->extra, p + 8, r->b + r->pos, n, 1);
 	r->pos += n;
+	r->last = n;
 	r->sent = 1;
 	wr32(g, p + 4, n);
 	wr32(g, ready, 1);
@@ -1852,6 +2002,22 @@ static void record_send(struct vgx_gl *g, int cx)
 	m[3] = cx;
 	m[7] = r->pos == r->n;
 	g->msg(g->extra, GMMSG_FEEDBACK, m, 8);
+}
+
+/*  Context cx is stored, to go on in another one, with another buffer: a part
+    that the host hasn't taken is sent again from there.  */
+static void record_untaken(struct vgx_gl *g, int cx)
+{
+	struct recbuf *r = &g->recbuf[cx];
+	uint32_t p = rd32(g, GMSTAT_FEEDP + 4 * cx);
+
+	if (!r->busy || !r->sent || p == 0 || rd32(g, p) == 0 ||
+	    rd32(g, GMSTAT_PICKREADY + 4 * cx) == 0)
+		return;
+	r->pos -= r->last;
+	r->sent = 0;
+	wr32(g, GMSTAT_PICKREADY + 4 * cx, 0);
+	wr32(g, p, 0);
 }
 
 static void record_start(struct vgx_gl *g, enum record rec)
@@ -2255,7 +2421,7 @@ static uint32_t cur_value(struct vcx *c)
 static void clear(struct vgx_gl *g, const uint32_t *w)
 {
 	struct vcx *c = g->c;
-	enum plane p = plane_of(w[4]);
+	enum plane p = plane_of(g, w[4]);
 	int x0 = to_int(ceilf(c->vcx - fabsf(c->vhx)));
 	int x1 = to_int(ceilf(c->vcx + fabsf(c->vhx))) - 1;
 	int y0 = to_int(ceilf(c->vcy - fabsf(c->vhy)));
@@ -2531,6 +2697,22 @@ static void px_copy(struct vgx_gl *g, uint32_t cfg)
 	px_dirty(g, c->pc[4], c->pc[5], w, h);
 }
 
+static void put32(struct vgx_gl *g, uint32_t paddr, uint32_t v)
+{
+	uint8_t b[4];
+
+	b[0] = v >> 24; b[1] = v >> 16; b[2] = v >> 8; b[3] = v;
+	g->mem(g->extra, paddr, b, 4, 1);
+}
+
+static uint32_t get32(struct vgx_gl *g, uint32_t paddr)
+{
+	uint8_t b[4];
+
+	g->mem(g->extra, paddr, b, 4, 0);
+	return ((uint32_t) b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3];
+}
+
 /*  To the host's memory, in the pages of the list that the kernel sent
     before (bn_loadmap()).  */
 static void host_write(struct vgx_gl *g, uint32_t ofs, uint8_t *b, int n)
@@ -2548,13 +2730,14 @@ static void host_write(struct vgx_gl *g, uint32_t ofs, uint8_t *b, int n)
 	}
 }
 
-/*  rectread() and lrectread()  */
-static void px_read(struct vgx_gl *g, uint32_t len)
+/*  rectread() and lrectread(): returns the number of pixels.  */
+static int px_read(struct vgx_gl *g, uint32_t len)
 {
 	struct vcx *c = g->c;
 	int w = px_w(c), h = px_h(c), size = c->pm[5], x, y, i, nb;
 	int sx = to_int(floorf(c->pc[0] + 1)), sy = to_int(floorf(c->pc[1] + 1));
 	uint32_t ofs = 0, cfg = c->imp[0x23];
+	int npix = 0;
 
 	if (size != 8 && size != 16)
 		size = 32;
@@ -2570,6 +2753,7 @@ static void px_read(struct vgx_gl *g, uint32_t len)
 			for (i = 0; i < nb; i++)
 				b[i] = v >> (8 * (nb - 1 - i));
 			host_write(g, ofs, b, nb);
+			npix ++;
 		}
 		if (c->pm[7] != 1)
 			ofs = (ofs + 3) & ~3;
@@ -2577,6 +2761,33 @@ static void px_read(struct vgx_gl *g, uint32_t len)
 	debugmsg(g->subsys, "", VERBOSITY_DEBUG,
 	    "read %ix%i, %i bits, from %i,%i, planes 0x%x", w, h, size, sx,
 	    sy, cfg);
+	return npix;
+}
+
+/*
+ *  IRIX 5.3: a read of few pixels, for which the kernel sent no page list.
+ *  They go to the two last pages of the context's readback buffer; its first
+ *  one gets the size, with that page, and two words of the command, of which
+ *  libgl's readRGB() takes the first as the number of pixels (what the board's
+ *  microcode puts there is inferred from that).
+ */
+static void px_read_small(struct vgx_gl *g, uint32_t len)
+{
+	struct vcx *c = g->c;
+	uint32_t p = get32(g, GMSTAT_FEEDP + 4 * g->cx);
+	int n;
+
+	if (p == 0)
+		return;
+	c->pages[0] = (p & ~0xfff) + 0x1000;
+	c->pages[1] = c->pages[0] + 0x1000;
+	c->npages = 2;
+	n = px_read(g, len);
+	c->npages = 0;
+	put32(g, p + 4, len + 0x1000);
+	put32(g, p + 8, n);
+	put32(g, p + 12, 0);
+	put32(g, p, 1);
 }
 
 
@@ -2660,6 +2871,21 @@ static void set_view(struct vcx *c)
 	c->my0 = clampi(c->mask[1] + c->oy, 0, YS);
 	c->mx1 = clampi(c->mask[2] + c->ox, -1, XS - 1);
 	c->my1 = clampi(c->mask[3] + c->oy, -1, YS - 1);
+
+	if (c->nomask) {
+		c->mx0 = c->my0 = 0;
+		c->mx1 = XS - 1;
+		c->my1 = YS - 1;
+	}
+
+	/*  No further than the window: also if its ID doesn't count, which
+	    is so when nothing covers it.  */
+	if (c->placed) {
+		c->mx0 = clampi(c->mx0, c->ox, XS);
+		c->my0 = clampi(c->my0, c->oy, YS);
+		c->mx1 = clampi(c->mx1, -1, c->ox + c->ww - 1);
+		c->my1 = clampi(c->my1, -1, c->oy + c->wh - 1);
+	}
 }
 
 static void cx_reset(struct vcx *c)
@@ -2704,17 +2930,22 @@ static void cx_reset(struct vcx *c)
 }
 
 /*  The mode of a window: which buffer is seen, and how.  */
-static void set_dispmode(struct vgx_gl *g, uint32_t mode)
+static void set_widmode(struct vgx_gl *g, int wid, uint32_t mode)
 {
-	g->c->dispmode = mode;
-	if (g->widmode[g->c->wid] != mode) {
-		g->widmode[g->c->wid] = mode;
+	if (g->widmode[wid & 0xff] != mode) {
+		g->widmode[wid & 0xff] = mode;
 		dirty_all(g);
 	}
 	g->shown = 1;
 }
 
-static void load_cursor(struct vgx_gl *g)
+static void set_dispmode(struct vgx_gl *g, uint32_t mode)
+{
+	g->c->dispmode = mode;
+	set_widmode(g, g->c->wid, mode);
+}
+
+static void load_cursor(struct vgx_gl *g, uint8_t cur[CURSOR][CURSOR])
 {
 	struct vcx *c = g->c;
 	int x, y;
@@ -2723,7 +2954,7 @@ static void load_cursor(struct vgx_gl *g)
 		for (x = 0; x < CURSOR; x++) {
 			int i = 2 * y + x / 32;
 			uint32_t b = 0x80000000U >> (x % 32);
-			g->cur[y][x] = (i < c->ngmbuf && (c->gmbuf[i] & b)?
+			cur[y][x] = (i < c->ngmbuf && (c->gmbuf[i] & b)?
 			    1 : 0) | (128 + i < c->ngmbuf &&
 			    (c->gmbuf[128 + i] & b)? 2 : 0);
 		}
@@ -2764,6 +2995,13 @@ static const struct { uint16_t op; uint8_t n; } counts[] = {
 	{ 0x648, 3 }, { 0x688, 2 }, { 0x690, 2 }, { 0x6a0, 2 }, { 0x6b0, 2 },
 };
 
+/*  Those that are only in IRIX 5.3, or not the same there.  */
+static const struct { uint16_t op; uint8_t n; } counts53[] = {
+	{ 0x038, 2 }, { 0x090, 2 }, { 0x3b0, 6 }, { 0x558, 3 }, { 0x698, 2 },
+	{ 0x6b8, 16 }, { 0x6c8, 2 }, { 0x6f0, 2 }, { 0x6f8, 8 }, { 0x700, 5 },
+	{ 0x708, 3 },
+};
+
 /*  mapcolor(), and the maps of the other planes from 0x1000.  */
 static void mapcolor(struct vgx_gl *g, unsigned i, uint32_t v)
 {
@@ -2777,9 +3015,294 @@ static void mapcolor(struct vgx_gl *g, unsigned i, uint32_t v)
 	g->cmap_dirty = 1;
 }
 
+/*  getmcolors(): n colours from the i'th, of the colour map or the overlay's,
+    go to the context's readback buffer, three pages, after its first two
+    words.  (Inferred: that all colours can be read back.)  */
+static void read_map(struct vgx_gl *g, int ov, uint32_t i, uint32_t n)
+{
+	uint32_t k, p = get32(g, GMSTAT_FEEDP + 4 * g->cx);
+
+	if (p == 0)
+		return;
+	if (n > (3 * 4096 - 8) / 4)
+		n = (3 * 4096 - 8) / 4;
+	for (k = 0; k < n; k++, i++) {
+		const uint8_t *q = ov? g->ovmap[i & 255] :
+		    g->cmap[i % CMAPSIZE];
+		put32(g, p + 8 + 4 * k, (q[2] << 16) | (q[1] << 8) | q[0]);
+	}
+	put32(g, p + 4, 4 * n);
+	put32(g, p, 1);
+}
+
+/*
+ *  IRIX 5.3's kernel and X server.
+ *
+ *  Their microcode (gm3.u) has another set of GM commands than 3.3.2's; the
+ *  rest of the pipe is the same, but for a few new commands.  What is done here
+ *  was read in gm3.u's _gmcmd() and _vbintr_head(), which have their symbols,
+ *  and in the kernel's driver (vgx.a):
+ *
+ *  -	Some commands wait for the next vertical retrace, in order
+ *	(_vert_retrace_ops): 1, an event, answered with message 67 and its
+ *	number; 0x0b, a window ID's display mode (3.3.2: the context's);
+ *	2 (pipe command 0x558), a swap: window ID, the number of the retrace
+ *	that it must not come before, and the display mode.  Message 55 then
+ *	has a mask of window IDs, not of contexts, and the retrace's number.
+ *	3 and 6 let the swaps of one ID, or of a mask of them, go at once.
+ *  -	The kernel tells where a window is and how large with 0x6f8 (x, y,
+ *	width, height, ID, covered, and two unused words; <sys/rrm.h>), and
+ *	its ID with GM command 0x94.
+ *  -	Cursors are kept, 256 of them (4: which).  The one to show, its colours
+ *	and whether there is one are in the status block, see
+ *	dev_sgi_vgxgl_cursor53().
+ *  -	0x97 has the retraces counted in the status block, with message 71
+ *	at each.
+ *  -	Page lists come with 0x6b8 and command 0x50 instead of 0x500 and 0x538.
+ *  -	A 17th context: 0x84 stores the state of one in main memory, 0x85 loads
+ *	it into another, both answered with message 66 and the size.  The memory
+ *	only gets a mark here; what a context is made of stays with us until it
+ *	is loaded.  (The state of a program that is killed before that stays,
+ *	too, until NSAVED are waiting: then the oldest goes.)
+ */
+
+static void rq_do(struct vgx_gl *g, const struct vgx_rq *r)
+{
+	uint8_t m[4];
+	int i;
+
+	switch (r->code) {
+	case 0x01:
+		for (i = 0; i < 4; i++)
+			m[i] = r->a[0] >> (24 - 8 * i);
+		g->msg(g->extra, GMMSG_RETRACE, m, 4);
+		break;
+	case 0x02:
+		g->swap_wait |= 1U << (r->a[0] & 31);
+		set_widmode(g, r->a[0], r->a[2]);
+		break;
+	case 0x0b:
+		set_widmode(g, r->a[0], r->a[1]);
+		break;
+	}
+}
+
+static void rq_add(struct vgx_gl *g, uint32_t code, const uint32_t *a, int n)
+{
+	struct vgx_rq r;
+	int i;
+
+	r.code = code;
+	for (i = 0; i < 3; i++)
+		r.a[i] = i < n? a[i] : 0;
+	if (g->n_rq < NRQ)
+		g->rq[g->n_rq++] = r;
+	else
+		rq_do(g, &r);
+}
+
+static void cx_moved(struct vgx_gl *g, uint32_t bytes)
+{
+	uint8_t m[4];
+
+	m[0] = bytes >> 24; m[1] = bytes >> 16; m[2] = bytes >> 8; m[3] = bytes;
+	g->msg(g->extra, GMMSG_COPYDONE, m, 4);
+}
+
+static void cx_store(struct vgx_gl *g, uint32_t cx)
+{
+	int i, slot = 0;
+	uint32_t page = g->c->pages[0];
+
+	if (cx >= NCX || g->c->npages < 1) {
+		cx_moved(g, 0);
+		return;
+	}
+	/*  The list was for this command only: it must not be stored, too, if
+	    this is the current context.  */
+	g->c->npages = 0;
+	record_untaken(g, cx);
+	for (i = 0; i < NSAVED; i++) {
+		if (g->saved[i] == NULL || g->saved[i]->gen == 0) {
+			slot = i;
+			break;
+		}
+		if (g->saved[i]->gen < g->saved[slot]->gen)
+			slot = i;
+	}
+	if (g->saved[slot] == NULL)
+		CHECK_ALLOCATION(g->saved[slot] = (struct vgx_saved *)
+		    calloc(1, sizeof(struct vgx_saved)));
+	if (++g->savedgen == 0)
+		g->savedgen = 1;
+	g->saved[slot]->gen = g->savedgen;
+	g->saved[slot]->c = g->cxs[cx];
+	free(g->saved[slot]->recbuf.b);
+	g->saved[slot]->recbuf = g->recbuf[cx];
+	memset(&g->recbuf[cx], 0, sizeof(g->recbuf[cx]));
+	put32(g, page, STATE_MAGIC);
+	put32(g, page + 4, slot);
+	put32(g, page + 8, g->savedgen);
+	debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i stored (%u)",
+	    (int) cx, (unsigned) g->savedgen);
+	cx_moved(g, 12);
+}
+
+static void cx_load(struct vgx_gl *g, uint32_t cx)
+{
+	uint32_t slot = NSAVED, gen = 0;
+
+	if (g->c->npages > 0 && get32(g, g->c->pages[0]) == STATE_MAGIC) {
+		slot = get32(g, g->c->pages[0] + 4);
+		gen = get32(g, g->c->pages[0] + 8);
+	}
+	if (cx < NCX && slot < NSAVED && gen != 0 && g->saved[slot] != NULL &&
+	    g->saved[slot]->gen == gen) {
+		g->cxs[cx] = g->saved[slot]->c;
+		free(g->recbuf[cx].b);
+		g->recbuf[cx] = g->saved[slot]->recbuf;
+		memset(&g->saved[slot]->recbuf, 0, sizeof(struct recbuf));
+		g->saved[slot]->gen = 0;
+		g->rs_ok = 0;
+		debugmsg(g->subsys, "", VERBOSITY_INFO, "context %i loaded "
+		    "(%u)", (int) cx, (unsigned) gen);
+	} else {
+		debugmsg(g->subsys, "", VERBOSITY_WARNING, "context %i: the "
+		    "state to load (%u) is not known", (int) cx,
+		    (unsigned) gen);
+		/*  At least not what the last program there has left:  */
+		if (cx < NCX) {
+			struct vcx *c = &g->cxs[cx];
+			int placed = c->placed, ww = c->ww, wh = c->wh;
+
+			cx_reset(c);
+			c->placed = placed;
+			c->ww = ww;
+			c->wh = wh;
+			c->entry = 0x80;
+			set_view(c);
+			g->recbuf[cx].busy = 0;
+			g->rs_ok = 0;
+		}
+	}
+	g->c->npages = 0;
+	cx_moved(g, 12);
+}
+
+/*  The commands that are done only for IRIX 5.3: 3.3.2 wasn't seen to send
+    them.  */
+static int only53(int op)
+{
+	switch (op) {
+	case 0x038: case 0x6b8: case 0x6c0: case 0x6c8: case 0x6f0: case 0x6f8:
+	case 0x700: case 0x708: case 0x710: case 0x718: case 0x720: case 0x728:
+		return 1;
+	}
+	return 0;
+}
+
+static void not_done(struct vgx_gl *g, int op, const uint32_t *w, int n)
+{
+	if (g->opwarned[op / 8])
+		return;
+	g->opwarned[op / 8] = 1;
+	debugmsg(g->subsys, "", VERBOSITY_WARNING, "pipe command 0x%03x "
+	    "(0x%08x, %i words) not done", op, w[0], n);
+}
+
+/*  0x6f8: where the current context's window is.  */
+static void window53(struct vgx_gl *g, const uint32_t *w)
+{
+	struct vcx *c = g->c;
+
+	c->ox = (int32_t) w[0];
+	c->oy = (int32_t) w[1];
+	c->ww = (int32_t) w[2];
+	c->wh = (int32_t) w[3];
+	c->placed = 1;
+	set_view(c);
+}
+
+/*  A part of a page list: see 0x538 in execute().  */
+static void page_list(struct vcx *c, uint32_t part, const uint32_t *p, int n)
+{
+	int i;
+
+	if (part == 0)
+		c->npages = 0;
+	for (i = 0; i < n && c->npages < NPAGES; i++)
+		c->pages[c->npages++] = p[i];
+}
+
+/*  Returns 0 if the command is as in 3.3.2.  */
+static int gm_command53(struct vgx_gl *g, const uint32_t *w, int n)
+{
+	int i;
+
+	switch (w[0]) {
+	case 0x01:
+	case 0x0b:
+		rq_add(g, w[0], w + 1, n - 1);
+		return 1;
+	case 0x03:
+	case 0x06:
+		for (i = 0; i < g->n_rq; i++)
+			if (g->rq[i].code == 0x02 && (w[0] == 0x03?
+			    g->rq[i].a[0] == w[1] :
+			    (w[1] >> (g->rq[i].a[0] & 31)) & 1))
+				g->rq[i].a[1] = 0;
+		return 1;
+	case 0x04:
+		load_cursor(g, g->curs[w[1] & 0xff]);
+		if ((int) (w[1] & 0xff) == g->cur_id)
+			g->cur_id = -1;		/*  to be shown anew  */
+		g->c->ngmbuf = 0;
+		return 1;
+	case 0x05:			/*  the gamma table: 256 bytes for r,
+					    for g and for b  */
+		for (i = 0; i < 768 && i < 4 * g->c->ngmbuf; i++)
+			g->gamma[i / 256][i % 256] =
+			    g->c->gmbuf[i / 4] >> (24 - 8 * (i % 4));
+		dirty_all(g);
+		return 1;
+	case 0x50:
+		page_list(g->c, w[1] >> 24, g->c->kbuf, g->c->nkbuf);
+		g->c->nkbuf = 0;
+		return 1;
+	case 0x0a:			/*  blankscreen(); see cursor53()  */
+		g->glblank = w[1] == 0;
+		return 1;
+	case 0x24:
+		read_map(g, w[1] != 0, w[2], w[3]);
+		return 1;
+	case 0x32:			/*  a number that feedback gives  */
+	case 0x63:				/*  nothing: fills the pipe  */
+	case 0x66:				/*  the colour map is loaded  */
+		return 1;
+	case 0x84:
+		cx_store(g, w[1]);
+		return 1;
+	case 0x85:
+		cx_load(g, w[1]);
+		return 1;
+	case 0x97:
+		g->vsync = w[1] != 0xffffffff;
+		g->vsync_count = w[1];
+		put32(g, GMSTAT_VSYNC, w[1]);
+		return 1;
+	case 0x94:
+		g->c->wid = w[1] & 0xff;
+		g->rs_ok = 0;
+		return 1;
+	}
+	return 0;
+}
+
 /*  The GM's own commands (510 to 528): a code and arguments.  */
 static void gm_command(struct vgx_gl *g, const uint32_t *w, int n)
 {
+	if (g->rel53 && gm_command53(g, w, n))
+		return;
 	switch (w[0]) {
 	case 0x03:			/*  the cursor, 0: none  */
 		g->cur_on = w[1] != 0;
@@ -2894,6 +3417,7 @@ static void set_color(struct vcx *c, const float *f)
 	struct mat *m = &c->mat[0];
 	int i, mode = c->lit? c->lmcolor : LMC_COLOR;
 
+	memcpy(c->lastcol, f, sizeof(c->lastcol));
 	if (mode == LMC_COLOR) {
 		memcpy(c->col, f, sizeof(c->col));
 		c->ci_last = 0;
@@ -3136,7 +3660,13 @@ static int exec_draw(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x0d0: begin(g, P_OLDPOLY); break;
 	case 0x0c8:
 	case 0x0d8: end(g); break;
-	case 0x0e0: c->tmp ^= 1; break;		/*  swaptmesh()  */
+	case 0x0e0:			/*  swaptmesh()  */
+		/*  OpenGL's library sends each polygon as a mesh with this
+		    between all vertices, and means a fan: so it has no effect
+		    before there are two.  */
+		if (c->tmn == 2 || !g->rel53)
+			c->tmp ^= 1;
+		break;
 
 	case 0x0e8: vertex(g, fl(w[0]), fl(w[1]), 0, 1); break;
 	case 0x0f0: vertex(g, db(w), db(w + 2), 0, 1); break;
@@ -3265,6 +3795,25 @@ static void scrrect(struct vgx_gl *g, const uint32_t *w)
 		hline(g, w[0], w[2], y, 0, a);
 }
 
+/*  IRIX 5.3's X server: a line, from x, y to x, y, with both ends.  (The fifth
+    word is its length in pixels, less 1.)  */
+static void scrline(struct vgx_gl *g, const uint32_t *w)
+{
+	struct vtx v[2];
+	int i, k;
+
+	memset(v, 0, sizeof(v));
+	for (k = 0; k < 2; k++) {
+		for (i = 0; i < 4; i++)
+			v[k].a[i] = g->c->col[i];
+		v[k].a[A_CI] = g->c->ci;
+		v[k].sx = I32(w[2 * k]);
+		v[k].sy = I32(w[2 * k + 1]);
+	}
+	if (!g->c->rec)
+		line(g, &v[0], &v[1]);
+}
+
 static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 {
 	struct vcx *c = g->c;
@@ -3274,6 +3823,10 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 
 	if (exec_draw(g, op, w, n))
 		return;
+	if (!g->rel53 && only53(op)) {
+		not_done(g, op, w, n);
+		return;
+	}
 
 	switch (op) {
 
@@ -3304,8 +3857,15 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x028:			/*  another context  */
 		g->cx = w[0] % NCX;
 		g->c = &g->cxs[g->cx];
-		if (op == 0x020)
+		if (op == 0x020) {
+			if (g->rel53)
+				g->c->wid = g->c->ox = g->c->oy = 0;
 			cx_reset(g->c);
+			/*  5.3's X server never chooses a program, and has
+			    the one for drawing at 0x80.  */
+			if (g->rel53)
+				g->c->entry = 0x80;
+		}
 		g->rs_ok = 0;
 		g->shown = 1;
 		break;
@@ -3457,6 +4017,18 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x390: c->zbuffer = fl(w[0]) != 0; break;
 	case 0x3a8: c->fog = fl(w[0]) != 0; break;
 	case 0x3b0:
+		if (g->rel53) {
+			/*  Linear: start, end, colour; else the density (or
+			    -density * density), colour, density.  */
+			i = to_int(fl(w[0])) & 1;
+			c->fogtype = i? 2 : fl(w[1]) < 0;
+			c->fogd = c->fogp[0] = fl(w[1]);
+			c->fogp[1] = fl(w[2]);
+			vec(c->fogc, w + 2 + i, 3);
+			for (i = 0; i < 3; i++)
+				c->fogc[i] *= 255;
+			break;
+		}
 		c->fogd = fl(w[0]);
 		for (i = 0; i < 3; i++)
 			c->fogc[i] = (w[1] >> (8 * i)) & 0xff;
@@ -3535,11 +4107,20 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 			c->gmbuf[c->ngmbuf++] = w[i];
 		break;
 	case 0x530:
-		if (w[0] == 4)
-			load_cursor(g);
+		if (g->rel53) {
+			if (w[0] == 0x65)		/*  a sync  */
+				readback(g, NULL, 0);
+			else
+				gm_command(g, w, n);
+		} else if (w[0] == 4)
+			load_cursor(g, g->cur);
 		c->ngmbuf = 0;
 		break;
 	case 0x538:
+		if (g->rel53 && w[0] == 4) {
+			gm_command53(g, w, n);
+			break;
+		}
 		/*  A part of the kernel's page list.  The top byte of the second
 		    word is the part's number (bn_loadmap()), so 0 begins a list;
 		    pages of one whose copy never came aren't this one's.  */
@@ -3553,8 +4134,48 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 		gm_command(g, w, n);
 		break;
 	case 0x558:			/*  swapbuffers()  */
+		if (g->rel53) {
+			rq_add(g, 0x02, w, n);
+			break;
+		}
 		set_dispmode(g, w[0]);
 		g->swap_wait |= 1 << g->cx;
+		break;
+
+	/*  IRIX 5.3 only:  */
+	case 0x6b8:
+		for (i = 0; i < 16 && i < n && c->nkbuf < KBUF; i++)
+			c->kbuf[c->nkbuf++] = w[i];
+		break;
+	case 0x6c0: break;
+	case 0x038: break;		/*  the highest x and y  */
+	case 0x700: scrline(g, w); break;
+	case 0x708:			/*  a span: y, x, width  */
+		v[0] = w[1]; v[1] = v[3] = w[0];
+		v[2] = w[1] + w[2] - 1;
+		if (I32(w[2]) > 0)
+			scrrect(g, v);
+		break;
+	case 0x710: break;		/*  before spans and lines  */
+	case 0x718:	/*  OpenGL's: the current colour, 0 to 1 as it came (libGL
+			    keeps it and sends it again), index and normal  */
+		for (i = 0; i < 4; i++)
+			m[i] = c->lastcol[i] / 255;
+		readback_f(g, m, 4);
+		break;
+	case 0x720: readback_f(g, &c->ci, 1); break;
+	case 0x728: readback_f(g, c->n0, 3); break;
+	/*  RAMs and registers of the boards, IMP programs that the raster boards
+	    keep, how polygons are subdivided: none is needed here.  */
+	case 0x548: case 0x550: case 0x598: case 0x5a0: case 0x5a8: case 0x5b8:
+	case 0x600: case 0x638: case 0x640: case 0x648:
+		break;
+	case 0x6c8: case 0x6f0:
+		gm_command(g, w, n);
+		break;
+	case 0x6f8:
+		if (n >= 4)
+			window53(g, w);
 		break;
 
 	/*  Raster state:  */
@@ -3564,10 +4185,17 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x580:			/*  span processors  */
 		c->tx_wrap = w[0];
 		break;
-	case 0x588: break;
+	case 0x588:			/*  0x40: scrmask() counts  */
+		if (g->rel53) {
+			c->nomask = !(w[0] & 0x40);
+			set_view(c);
+		}
+		break;
 	case 0x5b0:
 		if (w[0] < 64)
 			c->imp[w[0]] = w[1];
+		if (g->rel53 && w[0] == 0x29)	/*  the drawing program  */
+			c->entry = 0x80 + w[1] % (NIMP - 0x80);
 		g->rs_ok = 0;
 		break;
 	/*  Textures:  */
@@ -3578,7 +4206,17 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x060:
 		g->texptr = (g->texptr & ~(TEXBANK - 1)) |
 		    (w[0] & (TEXBANK - 1));
-		c->tx_base = g->texptr;
+		if (!g->rel53)
+			c->tx_base = g->texptr;
+		break;
+	case 0x090:
+		if (g->rel53 && w[0] == 0x35)
+			g->texptr = tex_bank53(w[1]);
+		break;
+	case 0x698:
+		if (g->rel53)
+			c->tx_base = tex_bank53(c->imp[0x25]) |
+			    (w[0] & (TEXBANK - 1));
 		break;
 	case 0x470:
 		c->tx_on = (int) fl(w[0]);
@@ -3628,6 +4266,9 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x610:
 		if (w[0] < 16)
 			c->pc[w[0]] = fl(w[1]);
+		/*  IRIX 5.3's corners count from the window's:  */
+		if (g->rel53 && w[0] < 6)
+			c->pc[w[0]] += w[0] & 1? c->oy : c->ox;
 		c->px_cpos = 0;
 		break;
 	case 0x628:
@@ -3643,6 +4284,10 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 	case 0x618:
 		switch (w[0]) {
 		case 0:
+			if (g->rel53 && c->npages == 0) {
+				px_read_small(g, w[2]);
+				break;
+			}
 			px_read(g, w[2]);
 			c->npages = 0;
 			g->msg(g->extra, GMMSG_COPYDONE, NULL, 0);
@@ -3660,12 +4305,7 @@ static void execute(struct vgx_gl *g, int op, const uint32_t *w, int n)
 		break;
 
 	default:
-		if (!g->opwarned[op / 8]) {
-			g->opwarned[op / 8] = 1;
-			debugmsg(g->subsys, "", VERBOSITY_WARNING,
-			    "pipe command 0x%03x (0x%08x, %i words) not done",
-			    op, w[0], n);
-		}
+		not_done(g, op, w, n);
 	}
 }
 
@@ -3780,6 +4420,22 @@ static int dma_branch(uint32_t iw, uint32_t pc, const uint32_t *r,
 
 struct dma_mark { uint16_t op, n; };
 
+/*  Is iw, with the registers r, a store that arms the DMA?  IRIX 5.3's libgl
+    has the page at 0x6000, and its X server the address in a register: there it
+    is any "sw zero" to the address *arm, which the first one sets.  */
+static int dma_is_arm(const struct vgx_gl *g, uint32_t iw, const uint32_t *r,
+	uint32_t *arm)
+{
+	uint32_t a = r[(iw >> 21) & 31] + (int16_t) iw;
+
+	if (!g->rel53)
+		return iw == DMA_ARM;
+	if ((iw & 0xfc1f0000) != 0xac000000 || (*arm != 0 && a != *arm))
+		return 0;
+	*arm = a;
+	return 1;
+}
+
 static void dma_send(struct vgx_gl *g, const struct dma_mark *m, int nm,
 	const uint32_t *w)
 {
@@ -3814,14 +4470,14 @@ void dev_sgi_vgxgl_dma(struct vgx_gl *g, struct cpu *cpu)
 	static struct dma_mark marks[DMA_MAXMARKS];
 	struct vcx *c = g->c;
 	uint32_t r[32], armr[32], armpc, pc = cpu->pc, iw, v, t = 0;
-	uint32_t first = pc, miss = 0;
+	uint32_t first = pc, miss = 0, arm = 0;
 	int maxsteps = cpu->dyntrans_chunk - cpu->n_translated_instrs;
 	uint64_t paddr;
 	int i, k, nw = 0, nm = 0, armnm = 0, steps, ds = cpu->delay_slot, b = 0;
 
 	for (i = 0; i < 32; i++)
 		r[i] = cpu->cd.mips.gpr[i];
-	if (!vread32(cpu, pc, &iw) || iw != DMA_ARM || (ds &&
+	if (!vread32(cpu, pc, &iw) || !dma_is_arm(g, iw, r, &arm) || (ds &&
 	    (!vread32(cpu, pc - 4, &iw) ||
 	    (b = dma_branch(iw, pc - 4, r, &t)) == 0))) {
 		debugmsg_cpu(cpu, g->subsys, "", VERBOSITY_WARNING,
@@ -3862,11 +4518,11 @@ void dev_sgi_vgxgl_dma(struct vgx_gl *g, struct cpu *cpu)
 		op = iw >> 26; rs = (iw >> 21) & 31; rt = (iw >> 16) & 31;
 		rd = (iw >> 11) & 31; sa = (iw >> 6) & 31; f = iw & 0x3f;
 		imm = (int16_t) iw;
-		if (iw == DMA_ARM && !b) {
+		if (dma_is_arm(g, iw, r, &arm) && !b) {
 			armpc = pc;
 			armnm = nm;
 			memcpy(armr, r, sizeof(r));
-		} else if (iw == 0 || iw == DMA_ARM)
+		} else if (iw == 0 || dma_is_arm(g, iw, r, &arm))
 			;
 		else if (op == 0x09)
 			r[rt] = r[rs] + imm;
@@ -3994,6 +4650,10 @@ static void show(struct vgx_gl *g, int x0, int y0, int x1, int y1)
 	for (y = y0; y <= y1; y++) {
 		int o = y * XS + x0;
 		unsigned char *p = fb->framebuffer + o * 3;
+		if (g->blank) {
+			memset(p, 0, (x1 - x0 + 1) * 3);
+			continue;
+		}
 		for (x = x0; x <= x1; x++, o++, p += 3) {
 			uint32_t mode = g->widmode[g->wid[o]];
 			uint32_t v = g->pl[(mode >> 2) & 1][o];
@@ -4017,7 +4677,8 @@ static void show(struct vgx_gl *g, int x0, int y0, int x1, int y1)
 				q = g->cmap[v];
 			else
 				setmap(rgb, v);
-			memcpy(p, q, 3);
+			for (a = 0; a < 3; a++)
+				p[a] = g->gamma[a][q[a]];
 		}
 	}
 	if (fb->update_x1 == -1 || fb->update_x1 > x0)
@@ -4062,7 +4723,7 @@ int dev_sgi_vgxgl_flush(struct vgx_gl *g, int now, int cx, int cy)
 	g->cur_x = cx; g->cur_y = cy;
 	g->cur_moved = 0;
 	g->cur_drawn = g->cur_on;
-	if (!g->cur_on)
+	if (!g->cur_on || g->blank)
 		return 1;
 	cx -= CURSOR / 2; cy -= CURSOR / 2;
 	show(g, cx, cy, cx + CURSOR - 1, cy + CURSOR - 1);
@@ -4090,6 +4751,99 @@ uint32_t dev_sgi_vgxgl_retrace(struct vgx_gl *g)
 }
 
 /*
+ *  dev_sgi_vgxgl_rel53():
+ *
+ *  The microcode that starts is IRIX 5.3's, or not.
+ */
+void dev_sgi_vgxgl_rel53(struct vgx_gl *g, int on)
+{
+	size_t i;
+
+	g->rel53 = on;
+	for (i = 0; i < 768; i++)
+		g->gamma[i / 256][i % 256] = i;
+	memset(g->count, 1, sizeof(g->count));
+	for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
+		g->count[counts[i].op / 8] = counts[i].n;
+	for (i = 0; on && i < sizeof(counts53) / sizeof(counts53[0]); i++)
+		g->count[counts53[i].op / 8] = counts53[i].n;
+}
+
+/*
+ *  dev_sgi_vgxgl_retrace53():
+ *
+ *  IRIX 5.3's vertical retrace, number count: does what waited for it, and
+ *  returns the mask of the window IDs whose buffers were swapped.  room is how
+ *  many messages the host can be sent now; what needs more waits on.
+ */
+uint32_t dev_sgi_vgxgl_retrace53(struct vgx_gl *g, uint32_t count, int room)
+{
+	int i, n = 0;
+	uint32_t w;
+
+	for (i = 0; i < g->n_rq; i++) {
+		struct vgx_rq r = g->rq[i];
+
+		if (room <= 0 || (r.code == 0x02 && r.a[1] > count)) {
+			g->rq[n++] = r;
+			continue;
+		}
+		if (r.code == 0x01)
+			room --;
+		rq_do(g, &r);
+	}
+	g->n_rq = n;
+	if (g->vsync) {
+		put32(g, GMSTAT_VSYNC, ++g->vsync_count);
+		if (room > 0)
+			g->msg(g->extra, GMMSG_VSYNC, NULL, 0);
+	}
+	w = g->swap_wait;
+	g->swap_wait = 0;
+	return w;
+}
+
+/*
+ *  dev_sgi_vgxgl_cursor53():
+ *
+ *  The cursor's mode (0: none), number and three colours, from the status
+ *  block (struct cursorstuff_s in <sys/gmhost.h>), and if the screen is blank.
+ */
+void dev_sgi_vgxgl_cursor53(struct vgx_gl *g, int mode, int id,
+	const uint32_t *colors, int blank)
+{
+	uint8_t rgb[3];
+	int i;
+
+	if (g->cur_on != (mode != 0)) {
+		g->cur_on = mode != 0;
+		g->cur_moved = 1;
+	}
+	if (id != g->cur_id) {
+		g->cur_id = id;
+		memcpy(g->cur, g->curs[id & 0xff], sizeof(g->cur));
+		g->cur_moved = 1;
+	}
+	for (i = 0; i < 3; i++) {
+		setmap(rgb, colors[i]);
+		if (memcmp(rgb, g->curmap[i + 1], 3) != 0) {
+			memcpy(g->curmap[i + 1], rgb, 3);
+			g->cur_moved = 1;
+		}
+	}
+	/*  The kernel's (blank) or a program's; that the kernel's ends also ends
+	    a program's.  (_do_blank_screen(), and the retrace.)  */
+	if (g->kblank && !blank)
+		g->glblank = 0;
+	g->kblank = blank;
+	blank = blank || g->glblank;
+	if (g->blank != blank) {
+		g->blank = blank;
+		dirty_all(g);
+	}
+}
+
+/*
  *  dev_sgi_vgxgl_reset():
  *
  *  The GM was reset, or shows its textport.
@@ -4101,6 +4855,10 @@ void dev_sgi_vgxgl_reset(struct vgx_gl *g)
 	g->shown = 0;
 	g->cur_on = 0;
 	g->swap_wait = 0;
+	g->n_rq = 0;
+	g->cur_id = -1;
+	g->blank = g->kblank = g->glblank = 0;
+	g->vsync = 0;
 	g->op = g->n = g->want = 0;
 	g->switching = 0;
 	for (i = 0; i < NCX; i++)
@@ -4138,9 +4896,7 @@ struct vgx_gl *dev_sgi_vgxgl_init(struct vfb_data *fb, int subsys,
 	CHECK_ALLOCATION(g->aux = (uint8_t *) calloc(XS * YS, 1));
 	CHECK_ALLOCATION(g->wid = (uint8_t *) calloc(XS * YS, 1));
 	CHECK_ALLOCATION(g->wid2 = (uint8_t *) calloc(XS * YS, 1));
-	memset(g->count, 1, sizeof(g->count));
-	for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
-		g->count[counts[i].op / 8] = counts[i].n;
+	dev_sgi_vgxgl_rel53(g, 0);
 	if (s != NULL)
 		g->trace = fopen(s, "w");
 	dirty_all(g);
