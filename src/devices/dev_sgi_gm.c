@@ -2505,6 +2505,17 @@ static int gm_dma_values(struct cpu *cpu, uint64_t a0, int type, int n,
 	return 1;
 }
 
+/*  The routine goes on in a page that is not in the TLB: the guest takes the
+    miss now, and the store runs again.  (bgnclosedline() of 5.3's libgl.so
+    has its arm at the end of a page.)  */
+static int gm_dma_codemiss(struct cpu *cpu, uint64_t a)
+{
+	uint64_t paddr;
+
+	cpu->translate_v2p(cpu, a, &paddr, 0);
+	return 1;
+}
+
 /*  Returns 0 if the code is not of that sort.  */
 static int gm_dma53(struct cpu *cpu, struct sgi_gm_data *d)
 {
@@ -2530,8 +2541,10 @@ static int gm_dma53(struct cpu *cpu, struct sgi_gm_data *d)
 	for (step = 0, t = 0; !last; step++) {
 		uint64_t jump = t;
 		t = 0;
-		if (step >= GM_DMAFN_MAXI || !gm_dma_insn(cpu, a, &iw))
+		if (step >= GM_DMAFN_MAXI)
 			return 0;
+		if (!gm_dma_insn(cpu, a, &iw))
+			return gm_dma_codemiss(cpu, a);
 		op = iw >> 26; rs = (iw >> 21) & 31; rt = (iw >> 16) & 31;
 		imm = (int16_t) (iw & 0xffff);
 		if (iw == 0 || iw == GM_DMA_ARM53)
@@ -2541,7 +2554,7 @@ static int gm_dma53(struct cpu *cpu, struct sgi_gm_data *d)
 				return 0;
 			a += 4;
 			if (!gm_dma_insn(cpu, a, &iw))
-				return 0;
+				return gm_dma_codemiss(cpu, a);
 			last = 1;
 			if (iw == 0)
 				break;
