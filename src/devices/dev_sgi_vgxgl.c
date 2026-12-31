@@ -565,23 +565,22 @@ static void tex_state(struct vgx_gl *g)
 	g->blend = c->impcode[0x80][1] != 0x003e0000;
 	g->atest = 0;
 	for (i = 0; i < 16; i++) {
-		if ((p[i][0] & 0xf00) == 0xe00 &&
-		    !(g->rel53 && p[i][0] == 0xce3e5e0b))
+		if ((p[i][0] & 0xf00) == 0xe00 && p[i][0] != 0xce3e5e0b)
 			g->atest = 1;
 		if ((p[i][1] & 0x00ff0000) == 0x00490000)
 			break;
 	}
-	/*  IRIX 5.3's libgl has another set of programs for use with
-	    fogvertex(), whose colours are the vertices' here as without a
-	    texture.  Most are the usual ones after one more instruction (with
-	    afunction() and three components, three).  */
-	if (g->rel53 && (p[0][0] == 0x03880d09 || p[0][0] == 0x03880004)) {
+	/*  libgl has another set of programs for use with fogvertex(),
+	    whose colours are the vertices' here as without a texture.  Most
+	    are the usual ones after one more instruction (with afunction()
+	    and three components, three).  */
+	if (p[0][0] == 0x03880d09 || p[0][0] == 0x03880004) {
 		p ++;
 		if (p[2][0] == 0x00041d09)
 			p += 2;
 	}
 	a = p[0][0]; b = p[1][0];
-	if (g->rel53 && a == 0x03880d06)
+	if (a == 0x03880d06)
 		a = 0x00080d06;
 	g->tx_env = TV_MODULATE;
 	switch (a) {
