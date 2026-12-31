@@ -2971,6 +2971,17 @@ static int gt_readraw(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 	return 0;
 }
 
+/*  A colour plane pixel as a 32-bit read gets it, 0xAABBGGRR.  Its bits come
+    as they are: where an index was drawn, that is the index, in the low 12
+    bits (5.3's gl_readdisplay() looks it up in the colour map itself).  Bits
+    12 to 23 are 0 then and the top byte is 0xff as for RGB, both inferred:
+    on a GT, bits without bitplanes are undefined (lrectread(3G)).  */
+static uint32_t gt_read32(const uint8_t *e, unsigned ix)
+{
+	return 0xff000000 | (ix != GT_NOCI? ix : e[0] | e[1] << 8 |
+	    (uint32_t) e[2] << 16);
+}
+
 /*
  *  The screen mask (the GM's command 0xf; y comes with 0x400 added),
  *  for the current context.
@@ -2992,12 +3003,16 @@ void dev_sgi_gt_readpixel(struct sgi_gt *g, int x, int y, uint8_t *p)
 			p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
 			return;
 		}
-		uint8_t *e = GT_READSRC(c) == GT_READB? g->imgb[fy][x] :
-		    g->img[fy][x];
-		p[0] = 255; p[1] = e[2]; p[2] = e[1]; p[3] = e[0];
+		v = GT_READSRC(c) == GT_READB?
+		    gt_read32(g->imgb[fy][x], g->cib[fy][x]) :
+		    gt_read32(g->img[fy][x], g->cia[fy][x]);
+		p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
 	}
 }
 
+/*  The same for writing.  In colour map mode the colour banks get the low 12
+    bits as an index, so that what lrectread() saved can be put back; z
+    (zdraw()) gets all bits in either mode.  */
 void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 {
 	struct gt_cx *c = &g->c[g->cx];
@@ -3015,17 +3030,23 @@ void dev_sgi_gt_writepixel(struct sgi_gt *g, int x, int y, const uint8_t *p)
 	}
 	if (c->wid >= 0 && g->wid[fy][x] != c->wid)
 		return;
+	if (c->cimode && (c->reg_a & 3)) {
+		uint32_t reg_a = c->reg_a;
+		c->reg_a &= ~4;
+		dev_sgi_gt_writeindex(g, x, y, (p[2] << 8 | p[3]) &
+		    (GT_CMAPSIZE - 1));
+		c->reg_a = reg_a;
+	}
 	s[0] = p[3]; s[1] = p[2]; s[2] = p[1]; s[3] = p[0];
 	if (c->reg_5 & GT_BLEND_ON)
 		gt_blend(g, c, x, fy, s);
 	for (i = 0; i < 2; i++) {
 		uint8_t *e = i? g->imgb[fy][x] : g->img[fy][x];
 		int k;
-		if (!(c->reg_a & (1 << i)))
+		if (c->cimode || !(c->reg_a & (1 << i)))
 			continue;
-		/*  (The RGB writemask is an RGB program's.)  */
 		for (k = 0; k < 3; k++) {
-			unsigned m = c->cimode? 0xff : c->mask[k];
+			unsigned m = c->mask[k];
 			e[k] = (e[k] & ~m) | (s[k] & m);
 		}
 		gt_ci_set(g, i? &g->cib[fy][x] : &g->cia[fy][x], GT_NOCI, fy);
@@ -3177,7 +3198,8 @@ static int gt_readbank(struct sgi_gt *g, struct gt_cx *c, int x, int fy,
 }
 
 /*  A pixel for rectread() and readpixels() (its colour index; 0 where an
-    RGB colour was drawn) or readRGB() (0xAABBGGRR, alpha 1.0).  Of z, the
+    RGB colour was drawn) or readRGB() (0xAABBGGRR, alpha 1.0; where an index
+    was drawn, the index: see gt_read32()).  Of z, the
     16-bit reads get the low bits.  */
 uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
 {
@@ -3190,8 +3212,7 @@ uint32_t dev_sgi_gt_readpix(struct sgi_gt *g, int x, int y, int rgb)
 	if (gt_readraw(g, &g->c[g->cx], x, GT_YSIZE - 1 - y, &v))
 		return rgb? v : v & 0xffff;
 	if (rgb)
-		return e[0] | (e[1] << 8) | ((uint32_t) e[2] << 16) |
-		    0xff000000;
+		return gt_read32(e, *ip);
 	return *ip == GT_NOCI? 0 : *ip;
 }
 
